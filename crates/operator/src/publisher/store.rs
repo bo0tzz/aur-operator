@@ -5,6 +5,8 @@
 //! {root}/repo/key.asc             the public signing key
 //! {root}/logs/{package}/{build}.log
 //! {root}/staging/{build}/{pod}/   uploads before finish
+//! {root}/publishing/{build}/{pod}/ uploads while finish checks them
+//! {root}/quarantine/              published files whose digest changed
 //! ```
 
 use std::collections::HashMap;
@@ -70,6 +72,30 @@ impl Store {
         self.staging_build_dir(build).join(pod_uid)
     }
 
+    /// Where `finish` moves a pod's uploads before checking them, out of
+    /// reach of further uploads.
+    pub fn publishing_build_dir(&self, build: &str) -> PathBuf {
+        self.root.join("publishing").join(build)
+    }
+
+    pub fn publishing_dir(&self, build: &str, pod_uid: &str) -> PathBuf {
+        self.publishing_build_dir(build).join(pod_uid)
+    }
+
+    pub fn staging_root(&self) -> PathBuf {
+        self.root.join("staging")
+    }
+
+    pub fn publishing_root(&self) -> PathBuf {
+        self.root.join("publishing")
+    }
+
+    /// Where the audit moves published files whose digest changed, so a
+    /// rebuild of the same version can take their place.
+    pub fn quarantine_dir(&self) -> PathBuf {
+        self.root.join("quarantine")
+    }
+
     pub fn log_dir(&self, package: &str) -> PathBuf {
         self.root.join("logs").join(package)
     }
@@ -119,8 +145,16 @@ impl Store {
 
     /// Deletes all but the current and the previous file of each of
     /// `pkgnames` in a repo directory, with their signatures. `current` are the
-    /// files just published. Returns the deleted file names.
-    pub async fn prune(&self, dir: &Path, pkgnames: &[&str], current: &[String]) -> std::io::Result<Vec<String>> {
+    /// files just published, `previous` the files of the publication before
+    /// (the database hosts may still have). A pkgname with no previous file
+    /// keeps its newest other file. Returns the deleted file names.
+    pub async fn prune(
+        &self,
+        dir: &Path,
+        pkgnames: &[&str],
+        current: &[String],
+        previous: &[String],
+    ) -> std::io::Result<Vec<String>> {
         let mut by_name: HashMap<&str, Vec<(String, String)>> = HashMap::new();
         let mut entries = tokio::fs::read_dir(dir).await?;
         let mut files = Vec::new();
@@ -138,15 +172,14 @@ impl Store {
         }
         let mut deleted = Vec::new();
         for (_, mut versions) in by_name {
-            // Newest first; keep the current file and the newest other one.
+            versions.retain(|(f, _)| !current.contains(f));
             versions.sort_by(|a, b| vercmp(&b.1, &a.1));
-            let mut kept_previous = false;
+            let keep = match versions.iter().find(|(f, _)| previous.contains(f)) {
+                Some((f, _)) => f.clone(),
+                None => versions.first().map(|(f, _)| f.clone()).unwrap_or_default(),
+            };
             for (file, _) in versions {
-                if current.contains(&file) {
-                    continue;
-                }
-                if !kept_previous {
-                    kept_previous = true;
+                if file == keep {
                     continue;
                 }
                 remove_if_exists(&dir.join(&file)).await?;
@@ -255,7 +288,7 @@ mod tests {
             std::fs::write(dir.path().join(format!("{f}.sig")), f).unwrap();
         }
         let deleted = store
-            .prune(dir.path(), &["foo"], &["foo-1.10-1-x86_64.pkg.tar.zst".into()])
+            .prune(dir.path(), &["foo"], &["foo-1.10-1-x86_64.pkg.tar.zst".into()], &[])
             .await
             .unwrap();
         // 1.10 is current, 1.9 the previous; foo-bar and other are other pkgnames.
@@ -266,6 +299,30 @@ mod tests {
         assert!(!dir.path().join("foo-1.0-1-x86_64.pkg.tar.zst.sig").exists());
         assert!(dir.path().join("foo-1.9-1-x86_64.pkg.tar.zst.sig").exists());
         assert!(dir.path().join("foo-bar-0.1-1-x86_64.pkg.tar.zst").exists());
+    }
+
+    #[tokio::test]
+    async fn keeps_the_previous_publication_after_a_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        for f in [
+            "foo-3-1-any.pkg.tar.zst",
+            "foo-2-1-any.pkg.tar.zst",
+            "foo-1-1-any.pkg.tar.zst",
+        ] {
+            std::fs::write(dir.path().join(f), f).unwrap();
+        }
+        // 2 was published before 1; 3 is older still, though newer by version.
+        let deleted = store
+            .prune(
+                dir.path(),
+                &["foo"],
+                &["foo-1-1-any.pkg.tar.zst".into()],
+                &["foo-2-1-any.pkg.tar.zst".into()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted, ["foo-3-1-any.pkg.tar.zst"]);
     }
 
     #[tokio::test]

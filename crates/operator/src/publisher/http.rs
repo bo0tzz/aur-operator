@@ -69,6 +69,7 @@ impl IntoResponse for PublishError {
     fn into_response(self) -> Response {
         match self {
             PublishError::Rejected(m) => text(StatusCode::UNPROCESSABLE_ENTITY, format!("rejected: {m}")),
+            PublishError::Forbidden(m) => text(StatusCode::FORBIDDEN, format!("forbidden: {m}")),
             PublishError::Internal(e) => {
                 tracing::error!("publishing: {e:#}");
                 text(StatusCode::INTERNAL_SERVER_ERROR, format!("publishing failed: {e:#}"))

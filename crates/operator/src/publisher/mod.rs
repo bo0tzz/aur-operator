@@ -74,6 +74,9 @@ pub enum PublishError {
     /// The build's output fails a check; the build is marked Failed.
     #[error("{0}")]
     Rejected(String),
+    /// The upload may no longer commit (checked again under the lock).
+    #[error("forbidden: {0}")]
+    Forbidden(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -176,6 +179,17 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
     pub async fn finish(&self, up: &Uploader, req: FinishRequest) -> Result<Vec<Artifact>, PublishError> {
         let build = build_name(&up.build).to_owned();
         tracing::info!(build, pod = up.pod_name, result = ?req.result, files = ?req.files, "finish");
+        // One finish at a time, and only for a build that is still Running
+        // with this pod as its newest: an earlier finish may have committed.
+        let _guard = self.lock.lock().await;
+        let up = auth::authorize(&self.cluster, &self.config.namespace, &up.token, &build)
+            .await
+            .map_err(|e| match e {
+                auth::AuthError::Internal(e) => PublishError::Internal(e),
+                e => PublishError::Forbidden(e.to_string()),
+            })?;
+        let uid = up.build.metadata.uid.clone().unwrap_or_default();
+        let frozen = self.store.publishing_dir(&build, &up.pod_uid);
         let result = match req.result {
             BuildResult::Failed => {
                 let message = if req.message.is_empty() {
@@ -183,12 +197,16 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                 } else {
                     req.message.clone()
                 };
-                self.record_failure(&build, &message).await?;
+                self.record_failure(&build, &uid, &message).await?;
                 Ok(Vec::new())
             }
-            BuildResult::Succeeded => {
-                let _guard = self.lock.lock().await;
-                match self.publish(up, &req.files).await {
+            BuildResult::Succeeded => match self.committed(&up).await? {
+                // A retry after the Package was written but the build wasn't.
+                Some(artifacts) => {
+                    self.record_build_success(&build, &uid, &artifacts).await?;
+                    Ok(artifacts)
+                }
+                None => match self.publish(&up, &frozen, &req.files).await {
                     Ok((artifacts, version)) => {
                         self.record_success(&up.build, &artifacts, &version).await?;
                         Ok(artifacts)
@@ -196,43 +214,85 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                     Err(e) => {
                         let message = match &e {
                             PublishError::Rejected(m) => format!("rejected: {m}"),
-                            PublishError::Internal(e) => format!("publishing failed: {e:#}"),
+                            e => format!("publishing failed: {e:#}"),
                         };
-                        if let Err(re) = self.record_failure(&build, &message).await {
+                        if let Err(re) = self.record_failure(&build, &uid, &message).await {
                             tracing::warn!(build, "recording the failure: {re:#}");
                         }
                         Err(e)
                     }
-                }
-            }
+                },
+            },
         };
-        if let Err(e) = tokio::fs::remove_dir_all(self.store.staging_build_dir(&build)).await
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(build, "removing staging: {e}");
+        for dir in [
+            self.store.staging_build_dir(&build),
+            self.store.publishing_build_dir(&build),
+        ] {
+            if let Err(e) = tokio::fs::remove_dir_all(&dir).await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(build, "removing {}: {e}", dir.display());
+            }
         }
         result
     }
 
+    /// The artifacts, when the Package already records this build as published.
+    async fn committed(&self, up: &Uploader) -> anyhow::Result<Option<Vec<Artifact>>> {
+        let published = self
+            .cluster
+            .package(&up.build.spec.package)
+            .await?
+            .and_then(|p| p.status)
+            .and_then(|s| s.published);
+        Ok(published
+            .filter(|p| p.build == build_name(&up.build))
+            .map(|p| p.artifacts))
+    }
+
     /// Checks the staged files, moves them into the repo, signs them and runs
     /// repo-add. Returns the artifacts and the published version.
-    async fn publish(&self, up: &Uploader, files: &[String]) -> Result<(Vec<Artifact>, String), PublishError> {
+    async fn publish(
+        &self,
+        up: &Uploader,
+        frozen: &Path,
+        files: &[String],
+    ) -> Result<(Vec<Artifact>, String), PublishError> {
         let spec = &up.build.spec;
         if files.is_empty() {
             return Err(reject("the build reported no files"));
         }
-        let published_version = match is_vcs(&spec.pkgbase) {
-            true => self
-                .cluster
-                .package(&spec.package)
-                .await?
-                .and_then(|p| p.status)
-                .and_then(|s| s.published)
-                .map(|p| p.state.version),
-            false => None,
-        };
+        let previous = self
+            .cluster
+            .package(&spec.package)
+            .await?
+            .and_then(|p| p.status)
+            .and_then(|s| s.published);
+        let published_version = previous
+            .as_ref()
+            .filter(|_| is_vcs(&spec.pkgbase))
+            .map(|p| p.state.version.clone());
+        let previous_files: Vec<String> = previous
+            .iter()
+            .flat_map(|p| &p.artifacts)
+            .map(|a| a.file.clone())
+            .collect();
 
-        let staging = self.store.staging_dir(build_name(&up.build), &up.pod_uid);
+        // Take the uploads away from the upload path first, so a concurrent
+        // PUT can't change a file between its check and its signature.
+        let staging = frozen;
+        if let Some(parent) = frozen.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .context("creating publishing directory")?;
+        }
+        match tokio::fs::rename(self.store.staging_dir(build_name(&up.build), &up.pod_uid), frozen).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(reject("nothing was uploaded"));
+            }
+            Err(e) => return Err(anyhow::Error::from(e).context("taking the uploads").into()),
+        }
         let mut checked = Vec::new();
         let mut seen = HashSet::new();
         for name in files {
@@ -312,7 +372,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
 
         let current: Vec<String> = checked.iter().map(|c| c.file.clone()).collect();
         let names: Vec<&str> = checked.iter().map(|c| c.info.pkgname.as_str()).collect();
-        match self.store.prune(&dir, &names, &current).await {
+        match self.store.prune(&dir, &names, &current, &previous_files).await {
             Ok(deleted) if !deleted.is_empty() => tracing::info!(?deleted, "pruned old packages"),
             Ok(_) => {}
             Err(e) => tracing::warn!("pruning {}: {e}", dir.display()),
@@ -377,7 +437,13 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         })
         .await
         .context("recording the published state")?;
-        self.update_build(name, |s| {
+        self.record_build_success(name, build.metadata.uid.as_deref().unwrap_or_default(), artifacts)
+            .await
+    }
+
+    async fn record_build_success(&self, name: &str, uid: &str, artifacts: &[Artifact]) -> anyhow::Result<()> {
+        let now = Time(Timestamp::now());
+        self.update_build(name, uid, |s| {
             s.phase = Phase::Succeeded;
             s.artifacts = artifacts.to_vec();
             s.finished_at = Some(now.clone());
@@ -388,9 +454,9 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         .context("recording the build result")
     }
 
-    async fn record_failure(&self, build: &str, message: &str) -> anyhow::Result<()> {
+    async fn record_failure(&self, build: &str, uid: &str, message: &str) -> anyhow::Result<()> {
         let now = Time(Timestamp::now());
-        self.update_build(build, |s| {
+        self.update_build(build, uid, |s| {
             s.phase = Phase::Failed;
             s.finished_at = Some(now.clone());
             s.message = message.to_owned();
@@ -399,11 +465,20 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         .await
     }
 
-    async fn update_build(&self, name: &str, f: impl Fn(&mut PackageBuildStatus)) -> anyhow::Result<()> {
+    /// Updates a build's status, but only the build with this UID and only
+    /// while it is Running: the result of a build is written once.
+    async fn update_build(&self, name: &str, uid: &str, f: impl Fn(&mut PackageBuildStatus)) -> anyhow::Result<()> {
         for _ in 0..5 {
             let Some(mut build) = self.cluster.build(name).await? else {
                 anyhow::bail!("build {name} is gone");
             };
+            if build.metadata.uid.as_deref() != Some(uid) {
+                anyhow::bail!("build {name} was replaced");
+            }
+            let phase = build.status.as_ref().map(|s| s.phase).unwrap_or_default();
+            if phase != Phase::Running {
+                anyhow::bail!("build {name} is already {phase:?}");
+            }
             f(build.status.get_or_insert_default());
             match self.cluster.replace_build_status(&build).await {
                 Ok(()) => return Ok(()),
@@ -470,6 +545,9 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
     /// sets `ArtifactMissing`, so the controller rebuilds it.
     pub async fn audit(&self) -> anyhow::Result<()> {
         let _guard = self.lock.lock().await;
+        if let Err(e) = self.collect_staging().await {
+            tracing::warn!("cleaning up staging: {e:#}");
+        }
         for package in self.cluster.packages().await? {
             let Some(name) = package.metadata.name.as_deref() else {
                 continue;
@@ -506,6 +584,34 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         Ok(())
     }
 
+    /// Removes the uploads of builds that are gone or no longer Running, i.e.
+    /// that will never call `finish`, and anything a crash left in
+    /// `publishing/` (no finish runs while the lock is held).
+    async fn collect_staging(&self) -> anyhow::Result<()> {
+        remove_dir_if_exists(&self.store.publishing_root()).await?;
+        let mut entries = match tokio::fs::read_dir(self.store.staging_root()).await {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        while let Some(e) = entries.next_entry().await? {
+            let Some(build) = e.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let running = self
+                .cluster
+                .build(&build)
+                .await?
+                .and_then(|b| b.status)
+                .is_some_and(|s| s.phase == Phase::Running);
+            if !running {
+                tracing::info!(build, "removing uploads of a build that will not finish");
+                remove_dir_if_exists(&e.path()).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn missing_artifacts(&self, package: &Package) -> anyhow::Result<Vec<String>> {
         let Some(published) = package.status.as_ref().and_then(|s| s.published.as_ref()) else {
             return Ok(Vec::new());
@@ -518,12 +624,27 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             };
             match self.store.digest(&path).await {
                 Ok((digest, _)) if digest == a.digest => {}
-                Ok((digest, _)) => problems.push(format!("{}: digest is {digest}, not {}", a.file, a.digest)),
+                Ok((digest, _)) => {
+                    problems.push(format!("{}: digest is {digest}, not {}", a.file, a.digest));
+                    // Move it aside, so the rebuild of this version can take its name.
+                    let quarantine = self.store.quarantine_dir();
+                    tokio::fs::create_dir_all(&quarantine).await?;
+                    let stamp = Timestamp::now().as_second();
+                    tokio::fs::rename(&path, quarantine.join(format!("{}.{stamp}", a.file))).await?;
+                    remove_if_exists(&sig_path(&path)).await?;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => problems.push(format!("{}: missing", a.file)),
                 Err(e) => return Err(e.into()),
             }
         }
         Ok(problems)
+    }
+}
+
+async fn remove_dir_if_exists(path: &Path) -> std::io::Result<()> {
+    match tokio::fs::remove_dir_all(path).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 

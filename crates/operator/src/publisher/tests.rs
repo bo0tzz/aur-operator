@@ -235,7 +235,7 @@ async fn rejects_non_packages_and_missing_uploads() {
     let up = e.uploader("znver4.paru.7", "znver4.paru.7-a").await;
     let err = e.p.finish(&up, succeeded(&["never.pkg.tar.zst"])).await.unwrap_err();
     assert!(
-        matches!(err, PublishError::Rejected(ref m) if m.contains("was not uploaded")),
+        matches!(err, PublishError::Rejected(ref m) if m.contains("nothing was uploaded")),
         "{err}"
     );
 
@@ -489,6 +489,79 @@ async fn audit_notices_changed_files() {
         status.conditions[0].message.contains("digest is"),
         "{}",
         status.conditions[0].message
+    );
+
+    // The bad file is quarantined, so the rebuild of the same version publishes.
+    assert!(!e.repo().join("paru-2.0.4-1-x86_64.pkg.tar.zst").exists());
+    assert_eq!(std::fs::read_dir(e.root.join("quarantine")).unwrap().count(), 1);
+    let name = e.add_paru_build(8, "2.0.4-1");
+    let up = e.uploader(&name, &format!("{name}-a")).await;
+    e.upload(&up, "a", &pkginfo("paru", "paru", "2.0.4-1", "x86_64")).await;
+    e.p.finish(&up, succeeded(&["a"])).await.unwrap();
+    assert!(e.package("znver4.paru").status.unwrap().published.is_some());
+}
+
+#[tokio::test]
+async fn a_second_finish_cannot_undo_the_first() {
+    let e = env();
+    let up = e.uploader("znver4.paru.7", "znver4.paru.7-a").await;
+    e.upload(&up, "a", &pkginfo("paru", "paru", "2.0.4-1", "x86_64")).await;
+    // Both authenticated while the build was Running.
+    let again = up.clone();
+    e.p.finish(&up, succeeded(&["a"])).await.unwrap();
+    let err = e.p.finish(&again, succeeded(&["a"])).await.unwrap_err();
+    assert!(matches!(err, PublishError::Forbidden(_)), "{err}");
+    let failed = FinishRequest {
+        result: BuildResult::Failed,
+        files: vec![],
+        message: "late".into(),
+    };
+    assert!(matches!(
+        e.p.finish(&again, failed).await,
+        Err(PublishError::Forbidden(_))
+    ));
+    assert_eq!(e.build("znver4.paru.7").status.unwrap().phase, Phase::Succeeded);
+}
+
+#[tokio::test]
+async fn completes_a_build_whose_package_was_already_written() {
+    let e = env();
+    let up = e.uploader("znver4.paru.7", "znver4.paru.7-a").await;
+    e.upload(&up, "a", &pkginfo("paru", "paru", "2.0.4-1", "x86_64")).await;
+    let artifacts = e.p.finish(&up, succeeded(&["a"])).await.unwrap();
+    // As if the build status write had failed after the Package's succeeded.
+    {
+        let mut builds = e.p.cluster.builds.lock().unwrap();
+        let s = builds[0].status.as_mut().unwrap();
+        s.phase = Phase::Running;
+        s.artifacts.clear();
+    }
+    let retried = e.p.finish(&up, succeeded(&["a"])).await.unwrap();
+    assert_eq!(retried, artifacts);
+    let status = e.build("znver4.paru.7").status.unwrap();
+    assert_eq!((status.phase, status.artifacts), (Phase::Succeeded, artifacts));
+}
+
+#[tokio::test]
+async fn audit_removes_uploads_of_builds_that_never_finish() {
+    let e = env();
+    let up = e.uploader("znver4.paru.7", "znver4.paru.7-a").await;
+    e.upload(&up, "a", &pkginfo("paru", "paru", "2.0.4-1", "x86_64")).await;
+    let name = e.add_paru_build(8, "2.0.4-1");
+    let running = e.uploader(&name, &format!("{name}-a")).await;
+    e.upload(&running, "a", &pkginfo("paru", "paru", "2.0.4-1", "x86_64"))
+        .await;
+    std::fs::create_dir_all(e.root.join("staging/znver4.gone.1/pod")).unwrap();
+    std::fs::create_dir_all(e.root.join("publishing/znver4.crashed.1/pod")).unwrap();
+    e.p.cluster.builds.lock().unwrap()[0].status.as_mut().unwrap().phase = Phase::Failed;
+
+    e.p.audit().await.unwrap();
+    assert!(!e.root.join("staging/znver4.paru.7").exists());
+    assert!(!e.root.join("staging/znver4.gone.1").exists());
+    assert!(!e.root.join("publishing").exists());
+    assert!(
+        e.root.join("staging/znver4.paru.8").exists(),
+        "a Running build keeps its uploads"
     );
 }
 

@@ -623,7 +623,9 @@ The publisher receives builds, checks them, signs them, and serves the repo.
   mounts into builder pods at `/config/keys/`. Clients import it with
   `pacman-key --add` and `pacman-key --lsign-key`.
 - **Pruning.** It keeps the current and the previous file of each package, so
-  a host that has not refreshed its database yet can still download. Older
+  a host that has not refreshed its database yet can still download. The
+  previous file is the one the last publication listed, even when it is not
+  the newest by version. Older
   files and their `.sig` are deleted after each publish, separately from
   `repo-add`.
 - **Logs.** It keeps build logs at `/api/v1/builds/{build}/log`: the last 10
@@ -635,7 +637,12 @@ The publisher receives builds, checks them, signs them, and serves the repo.
   `message`, and `finish` answers `422`. A failure while publishing (signing,
   `repo-add`) answers `500` and also fails the build. Files a failed publish
   moved into the repo are removed again, so a retry is not refused as an
-  overwrite.
+  overwrite. `finish` runs one at a time, and checks the pod and the build
+  again once it has the lock. It then moves the pod's uploads out of
+  `staging/`, so a later upload can't change them between the checks and
+  the signature. A build's result is written only while it is `Running`.
+  A `finish` retried after the Package was written but the build was not
+  only completes the build.
 
 ### Artifacts and storage
 
@@ -651,6 +658,8 @@ what exists.
   /data/repo/{profile}/{arch}/   aur-operator.db, .files, packages, .sig files
   /data/logs/{package}/{build}.log
   /data/staging/{build}/{pod}/   uploads before finish
+  /data/publishing/{build}/{pod}/ uploads while finish checks them
+  /data/quarantine/              published files whose digest changed
   ```
 
   The `repo/` tree is the pacman repo, served as static files. pacman needs
@@ -663,7 +672,11 @@ what exists.
   startup, and every hour, the publisher checks each Package's
   `status.published.artifacts` against the disk (that the file exists and
   its digest matches). For a Package with a missing or changed file, it
-  clears `status.published` and sets an `ArtifactMissing` condition. The
+  clears `status.published` and sets an `ArtifactMissing` condition. A
+  changed file is moved to `quarantine/`, so the rebuild can publish the
+  same version under the same name. The same pass removes the uploads of
+  builds that are gone or no longer `Running`, which will never call
+  `finish`. The
   upstream state then differs from the empty published state, so a build
   becomes due under the normal rule. After a lost PVC, the publisher first
   creates empty repo databases, and everything is rebuilt in dependency

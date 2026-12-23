@@ -18,8 +18,10 @@ const POD_NAME_KEY: &str = "authentication.kubernetes.io/pod-name";
 const POD_UID_KEY: &str = "authentication.kubernetes.io/pod-uid";
 
 /// An authenticated upload: the pod that sent it and its build.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Uploader {
+    /// The token it authenticated with, to check it again when committing.
+    pub token: String,
     pub pod_name: String,
     pub pod_uid: String,
     pub build: PackageBuild,
@@ -122,10 +124,21 @@ pub async fn authorize<C: Cluster>(
         return Err(forbidden(format!("build {build_name} is {phase:?}, not Running")));
     }
     Ok(Uploader {
+        token: token.to_owned(),
         pod_name,
         pod_uid,
         build,
     })
+}
+
+impl std::fmt::Debug for Uploader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Uploader")
+            .field("pod_name", &self.pod_name)
+            .field("pod_uid", &self.pod_uid)
+            .field("build", &self.build.metadata.name)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The most recently created pod; ties go to the later name.
