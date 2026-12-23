@@ -168,9 +168,21 @@ pub fn decide<'a>(
             build: running.name_any(),
         };
     }
+    if status.observed_generation != package.metadata.generation {
+        return Decision::Blocked {
+            reason: "SourceChanged",
+            message: "waiting for the planner to read the new spec.source".into(),
+        };
+    }
     let Some(reason) = due_reason(package) else {
         return Decision::UpToDate;
     };
+    if !status.unresolved_depends.is_empty() {
+        return Decision::Blocked {
+            reason: "UnresolvedDependencies",
+            message: format!("nothing provides {}", status.unresolved_depends.join(", ")),
+        };
+    }
     if let Some(review) = &package.spec.review
         && review.required
         && review.approved_commit != up.commit
@@ -668,6 +680,37 @@ pub(crate) mod tests {
         assert!(matches!(d, Decision::Due { .. }), "{d:?}");
         let d = decide(&p, &[], |_| None, true, Retries::default(), ts(NOW));
         assert!(matches!(d, Decision::Blocked { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn unresolved_dependencies_block_the_build() {
+        let mut p = package("bar", Some(state("a", "1-1")), None);
+        p.status.as_mut().unwrap().unresolved_depends = vec!["missing-thing".into()];
+        let d = decide_simple(&p, &[]);
+        assert!(
+            matches!(&d, Decision::Blocked { reason: "UnresolvedDependencies", message } if message.contains("missing-thing")),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn a_changed_source_blocks_until_the_planner_reads_it() {
+        let mut p = package("foo", Some(state("a", "1-1")), None);
+        p.metadata.generation = Some(2);
+        p.status.as_mut().unwrap().observed_generation = Some(1);
+        let d = decide_simple(&p, &[]);
+        assert!(
+            matches!(
+                d,
+                Decision::Blocked {
+                    reason: "SourceChanged",
+                    ..
+                }
+            ),
+            "{d:?}"
+        );
+        p.status.as_mut().unwrap().observed_generation = Some(2);
+        assert!(matches!(decide_simple(&p, &[]), Decision::Due { .. }));
     }
 
     #[test]

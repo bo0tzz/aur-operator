@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 const MAX_NAME: usize = 253;
 /// Longest label value. A Job's name is copied into its pods' `job-name` label.
 const MAX_LABEL: usize = 63;
+/// Longest BuildProfile name the controller plans for. Generated names
+/// embed it, so it has to leave them room.
+pub const MAX_PROFILE: usize = 63;
 
 /// The first `len` hex digits of the SHA-256 of `s`.
 fn short_hash(s: &str, len: usize) -> String {
@@ -47,7 +50,7 @@ pub fn package_name(profile: &str, pkgbase: &str) -> String {
             }
         })
         .collect();
-    let max = MAX_NAME - 11 - profile.len() - 1 - 5;
+    let max = (MAX_NAME - 11 - 1 - 5).saturating_sub(profile.len());
     cleaned.truncate(max);
     let cleaned = cleaned.trim_matches(|c| c == '-' || c == '.');
     let hash = short_hash(pkgbase, 4);
@@ -92,6 +95,15 @@ mod tests {
     fn plain_names_pass_through() {
         assert_eq!(package_name("znver4", "paru"), "znver4.paru");
         assert_eq!(package_name("x86-64", "python-foo.bar"), "x86-64.python-foo.bar");
+    }
+
+    #[test]
+    fn long_profiles_and_pkgbases_still_fit() {
+        let profile = "p".repeat(MAX_PROFILE);
+        let name = package_name(&profile, &"X".repeat(300));
+        assert!(name.len() <= MAX_NAME - 11, "{}", name.len());
+        assert!(is_subdomain(&build_name(&name, u64::from(u32::MAX))));
+        assert!(profile_config_map(&profile).len() <= MAX_NAME);
     }
 
     #[test]

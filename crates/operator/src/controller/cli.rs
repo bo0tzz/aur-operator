@@ -43,13 +43,6 @@ pub struct ControllerArgs {
         default_value = "http://aur-operator-publisher:8080"
     )]
     publisher_url: String,
-    /// The build pods' service account. It needs no RBAC.
-    #[arg(
-        long,
-        env = "CONTROLLER_BUILDER_SERVICE_ACCOUNT",
-        default_value = "aur-operator-builder"
-    )]
-    builder_service_account: String,
     /// A ReadWriteMany PVC for the builds' source and ccache caches. Unset: no caches.
     #[arg(long, env = "CONTROLLER_CACHE_CLAIM")]
     cache_claim: Option<String>,
@@ -157,7 +150,6 @@ pub async fn run(args: ControllerArgs) -> anyhow::Result<()> {
         job: JobConfig {
             builder_image: args.builder_image,
             publisher_url: args.publisher_url,
-            service_account: args.builder_service_account,
             cache_claim: args.cache_claim,
         },
         retries: Retries {
@@ -174,7 +166,7 @@ pub async fn run(args: ControllerArgs) -> anyhow::Result<()> {
         client: client.clone(),
         namespace: namespace.clone(),
         tokens_secret: args.tokens_secret,
-        stores: stores_rx,
+        stores: stores_rx.clone(),
     });
     let intake_app = intake::router(backend).layer(tower_http::trace::TraceLayer::new_for_http());
     let intake_listener = tokio::net::TcpListener::bind(args.listen).await?;
@@ -182,7 +174,20 @@ pub async fn run(args: ControllerArgs) -> anyhow::Result<()> {
     let m = metrics.clone();
     let metrics_app = axum::Router::new()
         .route("/metrics", get(move || async move { m.encode() }))
-        .route("/healthz", get(|| async { "ok" }));
+        .route("/healthz", get(|| async { "ok" }))
+        .route(
+            "/readyz",
+            get(move || {
+                let ready = stores_rx.borrow().is_some();
+                async move {
+                    if ready {
+                        (axum::http::StatusCode::OK, "ok")
+                    } else {
+                        (axum::http::StatusCode::SERVICE_UNAVAILABLE, "waiting for the watches\n")
+                    }
+                }
+            }),
+        );
     let metrics_listener = tokio::net::TcpListener::bind(args.metrics_listen).await?;
 
     tokio::select! {

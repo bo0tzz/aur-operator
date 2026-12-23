@@ -354,6 +354,8 @@ status:
   dependsOn:                  # AUR/source dependencies, from .SRCINFO at upstream.commit
     - package: znver4.foo
       requirement: foo>=2     # as written in depends/makedepends/checkdepends
+  unresolvedDepends: []      # requirements nothing provides; blocks the build
+  observedGeneration: 3       # the spec generation the fields above were read for
   upstream:                   # latest seen in the source
     commit: 0123abcd...
     version: 2.0.4-1
@@ -382,8 +384,8 @@ Rules for the controller:
   paru's crates (`aur-depends`, `raur`, `alpm`, `srcinfo`). Official repo
   packages are not Packages.
 - When `wantedBy` becomes empty, the controller sets `unwantedSince`. After a
-  grace period (default 14 days) it deletes the Package. That deletion is the
-  request to the publisher to drop its files from the repo. If it is wanted
+  grace period (default 14 days) it deletes the Package. The publisher is to
+  drop its files from the repo then; until it does, they stay. If it is wanted
   again before then, the controller clears `unwantedSince`. An unwanted
   Package is not rebuilt.
 - The **upstream state** is `(commit, version, vcsRef)`, with `vcsRef`

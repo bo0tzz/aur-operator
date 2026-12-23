@@ -173,6 +173,14 @@ spec:
                 - name
                 - phase
                 type: object
+              observedGeneration:
+                description: |-
+                  The `metadata.generation` whose `spec.source` `pkgnames`, `dependsOn`,
+                  `unresolvedDepends` and `upstream` were read from. The Package isn't
+                  built while it lags.
+                format: int64
+                nullable: true
+                type: integer
               pkgnames:
                 description: From `.SRCINFO` at `upstream.commit`.
                 items:
@@ -232,6 +240,13 @@ spec:
                 - commit
                 - version
                 type: object
+              unresolvedDepends:
+                description: |-
+                  Requirements from `.SRCINFO` that no official repo package, Package or
+                  source meets. The Package isn't built while any remain.
+                items:
+                  type: string
+                type: array
               unwantedSince:
                 description: Set when `wantedBy` becomes empty; the Package is deleted after a grace period.
                 format: date-time

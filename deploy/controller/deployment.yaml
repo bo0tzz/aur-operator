@@ -43,7 +43,7 @@ spec:
               containerPort: 9090
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: metrics
           volumeMounts:
             - name: state

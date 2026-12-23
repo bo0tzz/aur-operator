@@ -36,7 +36,9 @@ async fn git(args: &[&str], cwd: Option<&Path>) -> anyhow::Result<String> {
 /// The commit a ref points to on a remote. `git_ref` is `HEAD`, a branch, a
 /// tag or a full ref name. For an annotated tag this is the commit it tags.
 pub async fn ls_remote(url: &str, git_ref: &str) -> anyhow::Result<String> {
-    let patterns: Vec<String> = if git_ref == "HEAD" || git_ref.starts_with("refs/") {
+    let patterns: Vec<String> = if git_ref.starts_with("refs/tags/") {
+        vec![git_ref.to_owned(), format!("{git_ref}^{{}}")]
+    } else if git_ref == "HEAD" || git_ref.starts_with("refs/") {
         vec![git_ref.to_owned()]
     } else {
         vec![
@@ -60,6 +62,9 @@ fn pick_ref(out: &str, git_ref: &str) -> Option<String> {
         .map(|(sha, name)| (sha.trim(), name.trim()))
         .collect();
     let find = |name: &str| refs.iter().find(|(_, n)| *n == name).map(|(sha, _)| (*sha).to_owned());
+    if git_ref.starts_with("refs/tags/") {
+        return find(&format!("{git_ref}^{{}}")).or_else(|| find(git_ref));
+    }
     if git_ref == "HEAD" || git_ref.starts_with("refs/") {
         return find(git_ref);
     }
@@ -114,7 +119,8 @@ pub(crate) mod tests {
         assert_eq!(pick_ref(OUT, "main").unwrap(), "1".repeat(40));
         assert_eq!(pick_ref(OUT, "v1").unwrap(), "3".repeat(40));
         assert_eq!(pick_ref(OUT, "HEAD").unwrap(), "4".repeat(40));
-        assert_eq!(pick_ref(OUT, "refs/tags/v1").unwrap(), "2".repeat(40));
+        assert_eq!(pick_ref(OUT, "refs/tags/v1").unwrap(), "3".repeat(40));
+        assert_eq!(pick_ref(OUT, "refs/heads/v1"), None);
         assert_eq!(pick_ref(OUT, "nope"), None);
     }
 
@@ -169,5 +175,18 @@ pub(crate) mod tests {
         assert_eq!(shown.as_deref(), Some("pkgbase = a\n"));
         let bare = tempfile::tempdir().unwrap();
         assert_eq!(show_file(&url, &commit, ".SRCINFO", bare.path()).await.unwrap(), None);
+
+        let id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        run(repo.path(), &[&id[..], &["tag", "-a", "rel", "-m", "rel"]].concat()).await;
+        run(
+            repo.path(),
+            &[&id[..], &["commit", "--quiet", "--allow-empty", "-m", "2"]].concat(),
+        )
+        .await;
+        run(repo.path(), &["branch", "rel"]).await;
+        let second = ls_remote(&url, "main").await.unwrap();
+        assert_ne!(second, commit);
+        assert_eq!(ls_remote(&url, "refs/tags/rel").await.unwrap(), commit);
+        assert_eq!(ls_remote(&url, "refs/heads/rel").await.unwrap(), second);
     }
 }

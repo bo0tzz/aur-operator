@@ -107,8 +107,8 @@ pub fn parse_git_source(entry: &str) -> Option<VcsSource> {
     let url = url.split_once('?').map_or(url, |(u, _)| u);
     let fragment = fragment.split_once('?').map_or(fragment, |(f, _)| f);
     let git_ref = match fragment.split_once('=') {
-        Some(("branch", b)) => b.to_owned(),
-        Some(("tag", t)) => t.to_owned(),
+        Some(("branch", b)) => format!("refs/heads/{b}"),
+        Some(("tag", t)) => format!("refs/tags/{t}"),
         Some(("commit", _)) => return None,
         _ => "HEAD".to_owned(),
     };
@@ -138,17 +138,18 @@ pub fn source_ref(origin: &Origin, pkgbase: &str, aur_url: &str, source_url: Opt
 
 /// Dependency edges: for each pkgbase, the Packages that meet its
 /// dependencies. Dependencies met by the official repos (`official`) or by
-/// the pkgbase itself are skipped. Returns the edges and the dependency
-/// strings no known pkgbase meets.
+/// the pkgbase itself are skipped. Also returns, for each pkgbase, the
+/// dependency strings no known pkgbase meets.
 pub fn edges(
     profile: &str,
     facts: &BTreeMap<String, BaseFacts>,
     official: &BTreeSet<String>,
-) -> (BTreeMap<String, Vec<Dependency>>, BTreeSet<String>) {
+) -> (BTreeMap<String, Vec<Dependency>>, BTreeMap<String, Vec<String>>) {
     let mut edges = BTreeMap::new();
-    let mut unmet = BTreeSet::new();
+    let mut unmet = BTreeMap::new();
     for (pkgbase, f) in facts {
         let mut deps = Vec::new();
+        let mut missing = Vec::new();
         for req in &f.deps {
             if official.contains(req) || f.satisfies(req) {
                 continue;
@@ -164,14 +165,13 @@ pub fn edges(
                     package: package_name(profile, &o.pkgbase),
                     requirement: req.clone(),
                 }),
-                None => {
-                    unmet.insert(req.clone());
-                }
+                None => missing.push(req.clone()),
             }
         }
         deps.sort_by(|a, b| (&a.package, &a.requirement).cmp(&(&b.package, &b.requirement)));
         deps.dedup();
         edges.insert(pkgbase.clone(), deps);
+        unmet.insert(pkgbase.clone(), missing);
     }
     (edges, unmet)
 }
@@ -263,8 +263,8 @@ mod tests {
                 git_ref: "HEAD".into()
             })
         );
-        assert_eq!(s("git+https://x/y.git#branch=dev").unwrap().git_ref, "dev");
-        assert_eq!(s("git+https://x/y.git#tag=v1?signed").unwrap().git_ref, "v1");
+        assert_eq!(s("git+https://x/y.git#branch=dev").unwrap().git_ref, "refs/heads/dev");
+        assert_eq!(s("git+https://x/y.git#tag=v1?signed").unwrap().git_ref, "refs/tags/v1");
         assert_eq!(s("git+https://x/y.git?signed#tag=v1").unwrap().url, "https://x/y.git");
         assert_eq!(s("git+https://x/y.git#commit=abc"), None);
         assert_eq!(s("https://x/y.tar.gz"), None);
@@ -304,7 +304,8 @@ mod tests {
             }]
         );
         assert!(edges["bar"].is_empty());
-        assert_eq!(unmet, ["missing-thing".to_owned()].into());
+        assert_eq!(unmet["bar"], ["missing-thing"]);
+        assert!(unmet["foo"].is_empty());
     }
 
     #[test]

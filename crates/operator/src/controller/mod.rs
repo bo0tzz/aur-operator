@@ -225,6 +225,7 @@ pub async fn run(
 
 /// The most often the reconciler runs without a change.
 const RESYNC: Duration = Duration::from_secs(30);
+const RETRY: Duration = Duration::from_secs(5);
 
 impl Controller {
     /// One reconciler pass. Returns when to run again at the latest.
@@ -248,7 +249,7 @@ impl Controller {
 
     async fn profile_configs(&self, s: &Stores) -> anyhow::Result<()> {
         let api: Api<ConfigMap> = Api::namespaced(self.client.clone(), &self.namespace);
-        for profile in s.profiles.state() {
+        for profile in usable_profiles(&s.profiles) {
             let cm = profile_config(&profile, &self.namespace, &self.settings.job.publisher_url);
             let name = cm.name_any();
             if let Ok(Some(old)) = api.get_opt(&name).await
@@ -276,13 +277,26 @@ impl Controller {
                 continue;
             }
             let job_name = crate::names::job_name(&build.name_any());
-            let job = jobs.get(&job_name).filter(|j| owned_by(j.as_ref(), build.as_ref()));
+            let cached = jobs.get(&job_name).filter(|j| owned_by(j.as_ref(), build.as_ref()));
+            // The Job watch can lag behind the build's status.job.
+            let mut fetched = None;
+            if cached.is_none() && build.status.as_ref().is_some_and(|s| s.job.is_some()) {
+                match jobs_api.get_opt(&job_name).await {
+                    Ok(j) => fetched = j.filter(|j| owned_by(j, build.as_ref())),
+                    Err(e) => {
+                        tracing::warn!(build = build.name_any(), "getting Job {job_name}: {e:#}");
+                        requeue = Some(requeue.map_or(RETRY, |r: Duration| r.min(RETRY)));
+                        continue;
+                    }
+                }
+            }
+            let job = cached.map(|j| j.as_ref()).or(fetched.as_ref());
             let pods: Vec<&Pod> = pods
                 .iter()
-                .filter(|p| job.is_some_and(|j| owned_by(p.as_ref(), j.as_ref())))
+                .filter(|p| job.is_some_and(|j| owned_by(p.as_ref(), j)))
                 .map(|p| p.as_ref())
                 .collect();
-            let observed = builds::observe(&build, job.map(|j| j.as_ref()), &pods, Timestamp::now());
+            let observed = builds::observe(&build, job, &pods, Timestamp::now());
             if let Some(d) = observed.requeue {
                 requeue = Some(requeue.map_or(d, |r: Duration| r.min(d)));
             }
@@ -364,7 +378,7 @@ impl Controller {
         for b in &all_builds {
             builds_of.entry(b.spec.package.as_str()).or_default().push(b.as_ref());
         }
-        let profiles = s.profiles.state();
+        let profiles = usable_profiles(&s.profiles);
         let now = Timestamp::now();
         let now_t = Time(now);
         let retries = self.settings.retries;
@@ -493,4 +507,24 @@ fn owned_by<A: Resource, B: Resource>(obj: &A, owner: &B) -> bool {
     obj.owner_references()
         .iter()
         .any(|r| r.controller == Some(true) && Some(r.uid.as_str()) == uid)
+}
+
+/// The BuildProfiles the controller plans for: those whose names leave room
+/// in the names generated from them.
+pub(crate) fn usable_profiles(store: &Store<BuildProfile>) -> Vec<Arc<BuildProfile>> {
+    store
+        .state()
+        .into_iter()
+        .filter(|p| {
+            let ok = p.name_any().len() <= crate::names::MAX_PROFILE;
+            if !ok {
+                tracing::warn!(
+                    profile = p.name_any(),
+                    "ignoring a BuildProfile with a name over {} characters",
+                    crate::names::MAX_PROFILE
+                );
+            }
+            ok
+        })
+        .collect()
 }

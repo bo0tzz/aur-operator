@@ -18,6 +18,7 @@ use kube::api::ObjectMeta;
 use super::resolve::OFFICIAL_REPOS;
 use super::schedule::label_value;
 use crate::names::{job_name, profile_config_map};
+use crate::publisher::auth::BUILDER_SERVICE_ACCOUNT;
 
 /// The audience of the builder's upload token.
 pub const PUBLISHER_AUDIENCE: &str = "aur-operator-publisher";
@@ -34,7 +35,6 @@ pub struct JobConfig {
     pub builder_image: String,
     /// The publisher's in-cluster base URL, for uploads and the repo.
     pub publisher_url: String,
-    pub service_account: String,
     /// A ReadWriteMany PVC for the source and ccache caches.
     pub cache_claim: Option<String>,
 }
@@ -194,7 +194,7 @@ pub fn build_job(build: &PackageBuild, profile: &BuildProfile, config: &JobConfi
                 spec: Some(PodSpec {
                     restart_policy: Some("Never".into()),
                     host_users: Some(false),
-                    service_account_name: Some(config.service_account.clone()),
+                    service_account_name: Some(BUILDER_SERVICE_ACCOUNT.into()),
                     automount_service_account_token: Some(false),
                     enable_service_links: Some(false),
                     node_selector: Some(node_selector),
@@ -278,7 +278,6 @@ mod tests {
         JobConfig {
             builder_image: "ghcr.io/bo0tzz/aur-operator-builder:latest".into(),
             publisher_url: "http://aur-operator-publisher:8080/".into(),
-            service_account: "aur-operator-builder".into(),
             cache_claim: cache.then(|| "aur-operator-cache".into()),
         }
     }

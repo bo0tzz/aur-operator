@@ -236,9 +236,7 @@ impl Backend for KubeBackend {
 
     async fn profile(&self, name: &str) -> anyhow::Result<Option<BuildProfile>> {
         let stores = self.stores().await?;
-        Ok(stores
-            .profiles
-            .state()
+        Ok(crate::controller::usable_profiles(&stores.profiles)
             .into_iter()
             .find(|p| p.name_any() == name)
             .map(|p| p.as_ref().clone()))

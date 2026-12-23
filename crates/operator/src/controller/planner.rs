@@ -92,7 +92,7 @@ impl Planner {
         let Some(scanned) = self.scan_sources(sources).await else {
             anyhow::bail!("a PKGBUILD repo couldn't be read and has no earlier scan; not planning until it can");
         };
-        let profiles = profiles.state();
+        let profiles = super::usable_profiles(profiles);
         let sets = sets.state();
         let packages = packages.state();
         let now = Timestamp::now();
@@ -261,7 +261,11 @@ impl Planner {
                     official.insert(dep);
                 }
             }
-            let (_, missing) = edges(&profile_name, &facts, &official);
+            let missing: BTreeSet<String> = edges(&profile_name, &facts, &official)
+                .1
+                .into_values()
+                .flatten()
+                .collect();
             let to_resolve: Vec<String> = missing.difference(&unmet).cloned().collect();
             if to_resolve.is_empty() || round + 1 == MAX_ROUNDS {
                 break;
@@ -288,8 +292,8 @@ impl Planner {
             .filter_map(|(b, p)| Some((b.clone(), p.facts.clone()?)))
             .collect();
         let (edges, unmet) = edges(&profile_name, &facts, &official);
-        if !unmet.is_empty() {
-            tracing::warn!(profile = profile_name, ?unmet, "dependencies found nowhere");
+        for (pkgbase, missing) in unmet.iter().filter(|(_, m)| !m.is_empty()) {
+            tracing::warn!(profile = profile_name, pkgbase, ?missing, "dependencies found nowhere");
         }
         let mut wanted = wanted_by(&profile_name, reported, &target_map, &edges);
         if builtin && let Some(pkgbase) = target_map.get(REPORTER) {
@@ -321,7 +325,14 @@ impl Planner {
                 review: None,
             };
             let result = self
-                .write_package(&name, spec, wanted_by.clone(), p, edges.get(pkgbase).cloned())
+                .write_package(
+                    &name,
+                    spec,
+                    wanted_by.clone(),
+                    p,
+                    edges.get(pkgbase).cloned().unwrap_or_default(),
+                    unmet.get(pkgbase).cloned().unwrap_or_default(),
+                )
                 .await;
             if let Err(e) = result {
                 tracing::warn!(package = name, "writing: {e:#}");
@@ -454,7 +465,8 @@ impl Planner {
         spec: PackageSpec,
         wanted_by: Vec<WantedBy>,
         planned: &Planned,
-        depends_on: Option<Vec<aur_operator_api::crd::Dependency>>,
+        depends_on: Vec<aur_operator_api::crd::Dependency>,
+        unresolved: Vec<String>,
     ) -> anyhow::Result<()> {
         let api = self.packages_api();
         let mut obj = Package::new(name, spec);
@@ -474,9 +486,9 @@ impl Planner {
                 version: f.version.clone(),
                 vcs_ref: planned.vcs_ref.clone().unwrap_or_default(),
             });
-        }
-        if let Some(d) = depends_on.filter(|_| planned.facts.is_some()) {
-            status.depends_on = d;
+            status.depends_on = depends_on;
+            status.unresolved_depends = unresolved;
+            status.observed_generation = applied.metadata.generation;
         }
         if next.status != applied.status {
             api.replace_status(name, &PostParams::default(), &next)
