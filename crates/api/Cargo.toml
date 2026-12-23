@@ -1,0 +1,20 @@
+[package]
+name = "aur-operator-api"
+description = "aur-operator's custom resource types and report format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+k8s-openapi.workspace = true
+kube.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
