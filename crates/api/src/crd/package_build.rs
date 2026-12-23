@@ -85,7 +85,7 @@ pub struct PackageBuildStatus {
     pub log_url: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
-    /// E.g. `NoNodes` while no node has the build's arch.
+    /// `PodScheduled`, copied from the build pod.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<Condition>,
 }

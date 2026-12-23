@@ -46,8 +46,9 @@ pub mod condition {
     pub const BLOCKED: &str = "Blocked";
     /// A published file is missing from the publisher's disk or its digest changed.
     pub const ARTIFACT_MISSING: &str = "ArtifactMissing";
-    /// On a `PackageBuild`: no node has the build's arch, so it stays `Pending`.
-    pub const NO_NODES: &str = "NoNodes";
+    /// On a `PackageBuild`: the build pod's own condition, copied as is. `False`
+    /// with reason `Unschedulable` while no node fits (arch, node selector, resources).
+    pub const POD_SCHEDULED: &str = "PodScheduled";
 }
 
 /// Every CRD, in a stable order.
