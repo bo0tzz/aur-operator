@@ -449,6 +449,7 @@ spec:
     commit: 0123abcd...       # always a full commit hash, never a branch
     path: ""
   version: 2.0.4-1            # expected, from .SRCINFO
+  vcsRef: ""                  # VCS packages: Package.status.upstream.vcsRef when created
   pkgnames: [paru, paru-debug]   # the only package names the publisher accepts
   reason: update              # new | update | vcs | retry | manual
 status:
@@ -599,6 +600,11 @@ The publisher receives builds, checks them, signs them, and serves the repo.
   PKGBUILD could upload a package named `glibc` and have it signed. VCS
   packages (`-git` and the like) set their version in `pkgver()` at build
   time, so for them the version only has to be newer than the published one.
+  A package is VCS when its pkgbase ends in one of paru's default devel
+  suffixes (`-git`, `-cvs`, `-svn`, `-bzr`, `-darcs`, `-always`, `-hg`,
+  `-fossil`). For these, `published.version` is the version that was built,
+  not the one in `.SRCINFO`, so the controller decides whether a VCS build is
+  due by `commit` and `vcsRef`, not by version.
 - **It names the files itself.** The upload's filename is ignored. The
   publisher names each file
   `{pkgname}-{epoch:pkgver-pkgrel}-{arch}.pkg.tar.zst` from the checked
@@ -612,7 +618,9 @@ The publisher receives builds, checks them, signs them, and serves the repo.
   repo never shows half a build. The repo database is signed too.
 - **Serving.** It serves `/repo/{profile}/{arch}/` as static files: the
   `aur-operator.db`/`.files` databases and their `.sig`, plus the packages and
-  their `.sig`. The public key is at `/repo/key.asc`. Clients import it with
+  their `.sig`. The public key is at `/repo/key.asc`. It is also in the
+  ConfigMap `aur-operator-repo-key` (key `key.asc`), which the controller
+  mounts into builder pods at `/config/keys/`. Clients import it with
   `pacman-key --add` and `pacman-key --lsign-key`.
 - **Pruning.** It keeps the current and the previous file of each package, so
   a host that has not refreshed its database yet can still download. Older
@@ -621,7 +629,13 @@ The publisher receives builds, checks them, signs them, and serves the repo.
 - **Logs.** It keeps build logs at `/api/v1/builds/{build}/log`: the last 10
   per Package, including those of deleted PackageBuilds.
 - It records the result in the PackageBuild's status (`artifacts`, `phase`)
-  and the Package's `published`.
+  and the Package's `published`. The Package goes first, so a build shown as
+  `Succeeded` is always published. `published.vcsRef` comes from the build's
+  `spec.vcsRef`. A rejected build gets `phase: Failed` with the reason in
+  `message`, and `finish` answers `422`. A failure while publishing (signing,
+  `repo-add`) answers `500` and also fails the build. Files a failed publish
+  moved into the repo are removed again, so a retry is not refused as an
+  overwrite.
 
 ### Artifacts and storage
 

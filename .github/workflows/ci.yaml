@@ -15,7 +15,11 @@ env:
 jobs:
   rust:
     runs-on: ubuntu-latest
+    # Arch Linux, so the publisher's tests run the real gpg and repo-add
+    # (pacman), and the operator links the same libraries as its image.
+    container: archlinux:latest
     steps:
+      - run: pacman -Syu --noconfirm --needed base-devel git gnupg rustup
       - uses: actions/checkout@v7
       # rust-toolchain.toml pins the toolchain; rustup installs it on first use.
       - run: rustup show active-toolchain || rustup toolchain install
@@ -23,3 +27,5 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+      # The real-tools test skips itself when a tool is missing; make sure it ran.
+      - run: cargo test --locked -p aur-operator real_tools -- --nocapture 2>&1 | tee real-tools.log && ! grep -q skipped real-tools.log

@@ -1,0 +1,635 @@
+//! The publisher (`docs/design.md` § 4): receives builds from builder pods,
+//! checks and signs them, runs `repo-add`, and serves the repo.
+
+pub mod auth;
+pub mod cluster;
+pub mod http;
+pub mod pkginfo;
+pub mod store;
+pub mod tools;
+pub mod vercmp;
+
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use aur_operator_api::crd::{
+    Artifact, Condition, Package, PackageBuild, PackageBuildStatus, PackageStatus, Phase, Published, Time,
+    UpstreamState, condition,
+};
+use futures_util::{Stream, StreamExt};
+use k8s_openapi::jiff::Timestamp;
+use serde::Deserialize;
+use tokio::io::AsyncWriteExt;
+
+use self::auth::Uploader;
+use self::cluster::{Cluster, WriteError};
+use self::pkginfo::{PKGEXT, PkgInfo};
+use self::store::{Store, remove_if_exists, safe_segment};
+use self::tools::RepoTools;
+use self::vercmp::vercmp;
+
+/// pkgbase suffixes of VCS packages, whose version is set by `pkgver()` at
+/// build time. The same list as paru's default `--develsuffixes`.
+pub const VCS_SUFFIXES: &[&str] = &["-git", "-cvs", "-svn", "-bzr", "-darcs", "-always", "-hg", "-fossil"];
+
+/// The ConfigMap holding the repo's public key (`key.asc`), which the
+/// controller mounts into builder pods so they trust the repo.
+pub const REPO_KEY_CONFIG_MAP: &str = "aur-operator-repo-key";
+
+pub fn is_vcs(pkgbase: &str) -> bool {
+    VCS_SUFFIXES.iter().any(|s| pkgbase.ends_with(s))
+}
+
+/// The body of `POST /api/v1/builds/{build}/finish`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct FinishRequest {
+    pub result: BuildResult,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BuildResult {
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum UploadError {
+    #[error("invalid file name {0:?}")]
+    BadName(String),
+    #[error("upload larger than {0} bytes")]
+    TooLarge(u64),
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PublishError {
+    /// The build's output fails a check; the build is marked Failed.
+    #[error("{0}")]
+    Rejected(String),
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+
+fn reject(msg: impl Into<String>) -> PublishError {
+    PublishError::Rejected(msg.into())
+}
+
+pub struct Config {
+    /// The namespace of the operator, its builds and their pods.
+    pub namespace: String,
+    /// The public base URL, for `/setup`. Without it, the request's Host is used.
+    pub base_url: Option<String>,
+    /// The largest single upload.
+    pub max_upload_bytes: u64,
+    /// The signing key's fingerprint, for `/setup`.
+    pub fingerprint: String,
+}
+
+pub struct Publisher<C, T> {
+    pub cluster: C,
+    pub tools: T,
+    pub store: Store,
+    pub config: Config,
+    /// Serializes publishing and auditing: repo-add must not run twice on one
+    /// database, and the audit must not see a half-written publish.
+    lock: tokio::sync::Mutex<()>,
+}
+
+/// A checked package, ready to move into the repo.
+struct Checked {
+    staged: PathBuf,
+    info: PkgInfo,
+    file: String,
+    digest: String,
+    size: u64,
+}
+
+impl<C: Cluster, T: RepoTools> Publisher<C, T> {
+    pub fn new(cluster: C, tools: T, store: Store, config: Config) -> Self {
+        Publisher {
+            cluster,
+            tools,
+            store,
+            config,
+            lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Stages one uploaded file for the uploader's pod. Discards whatever
+    /// earlier pods of the same build staged.
+    pub async fn put_file<S, E>(&self, up: &Uploader, name: &str, body: S) -> Result<(), UploadError>
+    where
+        S: Stream<Item = Result<axum::body::Bytes, E>> + Unpin,
+        E: Into<axum::BoxError>,
+    {
+        if !safe_segment(name) {
+            return Err(UploadError::BadName(name.to_owned()));
+        }
+        let build = build_name(&up.build);
+        let build_dir = self.store.staging_build_dir(build);
+        discard_other_pods(&build_dir, &up.pod_uid).await?;
+        let dir = self.store.staging_dir(build, &up.pod_uid);
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .context("creating staging directory")?;
+        write_stream(&dir.join(name), body, self.config.max_upload_bytes).await
+    }
+
+    /// Stores the build log, replacing an earlier upload of it, and keeps the
+    /// last [`store::LOGS_PER_PACKAGE`] logs of the Package.
+    pub async fn put_log<S, E>(&self, up: &Uploader, body: S) -> Result<(), UploadError>
+    where
+        S: Stream<Item = Result<axum::body::Bytes, E>> + Unpin,
+        E: Into<axum::BoxError>,
+    {
+        let package = &up.build.spec.package;
+        let dir = self.store.log_dir(package);
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .context("creating log directory")?;
+        write_stream(
+            &self.store.log_path(package, build_name(&up.build)),
+            body,
+            self.config.max_upload_bytes,
+        )
+        .await?;
+        self.store.prune_logs(package).await.context("pruning logs")?;
+        Ok(())
+    }
+
+    /// The path of a build's log. Builds are named `{package}.{n}`.
+    pub fn log_path(&self, build: &str) -> Option<PathBuf> {
+        let (package, n) = build.rsplit_once('.')?;
+        (safe_segment(build) && n.bytes().all(|c| c.is_ascii_digit())).then(|| self.store.log_path(package, build))
+    }
+
+    /// Handles `finish`: publishes a succeeded build, or records a failed one.
+    /// Either way the staged files are dropped.
+    pub async fn finish(&self, up: &Uploader, req: FinishRequest) -> Result<Vec<Artifact>, PublishError> {
+        let build = build_name(&up.build).to_owned();
+        tracing::info!(build, pod = up.pod_name, result = ?req.result, files = ?req.files, "finish");
+        let result = match req.result {
+            BuildResult::Failed => {
+                let message = if req.message.is_empty() {
+                    "build failed".to_owned()
+                } else {
+                    req.message.clone()
+                };
+                self.record_failure(&build, &message).await?;
+                Ok(Vec::new())
+            }
+            BuildResult::Succeeded => {
+                let _guard = self.lock.lock().await;
+                match self.publish(up, &req.files).await {
+                    Ok((artifacts, version)) => {
+                        self.record_success(&up.build, &artifacts, &version).await?;
+                        Ok(artifacts)
+                    }
+                    Err(e) => {
+                        let message = match &e {
+                            PublishError::Rejected(m) => format!("rejected: {m}"),
+                            PublishError::Internal(e) => format!("publishing failed: {e:#}"),
+                        };
+                        if let Err(re) = self.record_failure(&build, &message).await {
+                            tracing::warn!(build, "recording the failure: {re:#}");
+                        }
+                        Err(e)
+                    }
+                }
+            }
+        };
+        if let Err(e) = tokio::fs::remove_dir_all(self.store.staging_build_dir(&build)).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(build, "removing staging: {e}");
+        }
+        result
+    }
+
+    /// Checks the staged files, moves them into the repo, signs them and runs
+    /// repo-add. Returns the artifacts and the published version.
+    async fn publish(&self, up: &Uploader, files: &[String]) -> Result<(Vec<Artifact>, String), PublishError> {
+        let spec = &up.build.spec;
+        if files.is_empty() {
+            return Err(reject("the build reported no files"));
+        }
+        let published_version = match is_vcs(&spec.pkgbase) {
+            true => self
+                .cluster
+                .package(&spec.package)
+                .await?
+                .and_then(|p| p.status)
+                .and_then(|s| s.published)
+                .map(|p| p.state.version),
+            false => None,
+        };
+
+        let staging = self.store.staging_dir(build_name(&up.build), &up.pod_uid);
+        let mut checked = Vec::new();
+        let mut seen = HashSet::new();
+        for name in files {
+            if !safe_segment(name) || !seen.insert(name) {
+                return Err(reject(format!("invalid or repeated file name {name:?}")));
+            }
+            let staged = staging.join(name);
+            if !tokio::fs::try_exists(&staged).await.unwrap_or(false) {
+                return Err(reject(format!("{name} was not uploaded")));
+            }
+            let path = staged.clone();
+            let info = tokio::task::spawn_blocking(move || PkgInfo::read(&path))
+                .await
+                .context("reading .PKGINFO")?
+                .map_err(|e| reject(format!("{name}: {e}")))?;
+            check_package(&up.build, published_version.as_deref(), &info)
+                .map_err(|e| reject(format!("{name}: {e}")))?;
+            let (digest, size) = self.store.digest(&staged).await.context("hashing upload")?;
+            checked.push(Checked {
+                file: info.file_name(),
+                staged,
+                info,
+                digest,
+                size,
+            });
+        }
+        let mut pkgnames = HashSet::new();
+        for c in &checked {
+            if !pkgnames.insert(c.info.pkgname.as_str()) {
+                return Err(reject(format!("more than one package named {}", c.info.pkgname)));
+            }
+        }
+
+        let arch = spec.arch.pacman();
+        let dir = self.store.repo_dir(&spec.profile, arch);
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .context("creating repo directory")?;
+        // Never overwrite a published file with different content.
+        let mut is_new = Vec::new();
+        for c in &checked {
+            let target = dir.join(&c.file);
+            let new = match self.store.digest(&target).await {
+                Ok((digest, _)) if digest == c.digest => false,
+                Ok(_) => {
+                    return Err(reject(format!(
+                        "{} is already published with different content; rebuilding a published version needs a new pkgrel",
+                        c.file
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(e) => return Err(anyhow::Error::from(e).context("hashing published file").into()),
+            };
+            is_new.push(new);
+        }
+
+        let targets: Vec<PathBuf> = checked.iter().map(|c| dir.join(&c.file)).collect();
+        let moved = self.install(&checked, &targets, &is_new).await;
+        let result = match moved {
+            Ok(()) => self
+                .tools
+                .repo_add(&self.store.db_path(&spec.profile, arch), &targets)
+                .await
+                .context("updating the repo database"),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            // Leave the repo as it was: the database never saw these files.
+            for (target, new) in targets.iter().zip(&is_new) {
+                if *new {
+                    let _ = remove_if_exists(target).await;
+                    let _ = remove_if_exists(&sig_path(target)).await;
+                }
+            }
+            return Err(e.into());
+        }
+
+        let current: Vec<String> = checked.iter().map(|c| c.file.clone()).collect();
+        let names: Vec<&str> = checked.iter().map(|c| c.info.pkgname.as_str()).collect();
+        match self.store.prune(&dir, &names, &current).await {
+            Ok(deleted) if !deleted.is_empty() => tracing::info!(?deleted, "pruned old packages"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("pruning {}: {e}", dir.display()),
+        }
+
+        let artifacts = checked
+            .iter()
+            .map(|c| Artifact {
+                url: Store::artifact_url(&spec.profile, arch, &c.file),
+                file: c.file.clone(),
+                digest: c.digest.clone(),
+                size: c.size,
+            })
+            .collect();
+        // Every package of a pkgbase shares its version; prefer the one named
+        // after the pkgbase.
+        let version = checked
+            .iter()
+            .find(|c| c.info.pkgname == spec.pkgbase)
+            .unwrap_or(&checked[0])
+            .info
+            .pkgver
+            .clone();
+        Ok((artifacts, version))
+    }
+
+    /// Moves new files into the repo and signs any without a signature.
+    async fn install(&self, checked: &[Checked], targets: &[PathBuf], is_new: &[bool]) -> anyhow::Result<()> {
+        for ((c, target), new) in checked.iter().zip(targets).zip(is_new) {
+            if *new {
+                tokio::fs::rename(&c.staged, target)
+                    .await
+                    .with_context(|| format!("moving {} into the repo", c.file))?;
+            }
+            if *new || !tokio::fs::try_exists(sig_path(target)).await.unwrap_or(false) {
+                self.tools
+                    .sign(target)
+                    .await
+                    .with_context(|| format!("signing {}", c.file))?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn record_success(&self, build: &PackageBuild, artifacts: &[Artifact], version: &str) -> anyhow::Result<()> {
+        let name = build_name(build);
+        let now = Time(Timestamp::now());
+        let published = Published {
+            state: UpstreamState {
+                commit: build.spec.source.commit.clone(),
+                version: version.to_owned(),
+                vcs_ref: build.spec.vcs_ref.clone(),
+            },
+            build: name.to_owned(),
+            at: now.clone(),
+            artifacts: artifacts.to_vec(),
+        };
+        // The Package first: a build that shows Succeeded must be published.
+        self.update_package(&build.spec.package, |s| {
+            s.published = Some(published.clone());
+            s.conditions.retain(|c| c.type_ != condition::ARTIFACT_MISSING);
+        })
+        .await
+        .context("recording the published state")?;
+        self.update_build(name, |s| {
+            s.phase = Phase::Succeeded;
+            s.artifacts = artifacts.to_vec();
+            s.finished_at = Some(now.clone());
+            s.message.clear();
+            s.log_url.get_or_insert_with(|| log_url(name));
+        })
+        .await
+        .context("recording the build result")
+    }
+
+    async fn record_failure(&self, build: &str, message: &str) -> anyhow::Result<()> {
+        let now = Time(Timestamp::now());
+        self.update_build(build, |s| {
+            s.phase = Phase::Failed;
+            s.finished_at = Some(now.clone());
+            s.message = message.to_owned();
+            s.log_url.get_or_insert_with(|| log_url(build));
+        })
+        .await
+    }
+
+    async fn update_build(&self, name: &str, f: impl Fn(&mut PackageBuildStatus)) -> anyhow::Result<()> {
+        for _ in 0..5 {
+            let Some(mut build) = self.cluster.build(name).await? else {
+                anyhow::bail!("build {name} is gone");
+            };
+            f(build.status.get_or_insert_default());
+            match self.cluster.replace_build_status(&build).await {
+                Ok(()) => return Ok(()),
+                Err(WriteError::Conflict) => continue,
+                Err(WriteError::Other(e)) => return Err(e),
+            }
+        }
+        anyhow::bail!("build {name} kept changing")
+    }
+
+    async fn update_package(&self, name: &str, f: impl Fn(&mut PackageStatus)) -> anyhow::Result<()> {
+        for _ in 0..5 {
+            let Some(mut package) = self.cluster.package(name).await? else {
+                anyhow::bail!("package {name} is gone");
+            };
+            f(package.status.get_or_insert_default());
+            match self.cluster.replace_package_status(&package).await {
+                Ok(()) => return Ok(()),
+                Err(WriteError::Conflict) => continue,
+                Err(WriteError::Other(e)) => return Err(e),
+            }
+        }
+        anyhow::bail!("package {name} kept changing")
+    }
+
+    /// Publishes the public key: at `/repo/key.asc` for hosts, and in
+    /// ConfigMap [`REPO_KEY_CONFIG_MAP`] for the builder pods' `/config/keys/`.
+    pub async fn publish_key(&self, armored: &str) -> anyhow::Result<()> {
+        tokio::fs::create_dir_all(self.store.repo_root()).await?;
+        tokio::fs::write(self.store.key_path(), armored)
+            .await
+            .context("writing key.asc")?;
+        self.cluster
+            .apply_config_map(REPO_KEY_CONFIG_MAP, [("key.asc".to_owned(), armored.to_owned())].into())
+            .await
+            .context("writing the repo key ConfigMap")
+    }
+
+    /// Creates an empty signed database for every profile that has none, so
+    /// pacman can sync a repo before its first build (and after a lost volume).
+    pub async fn ensure_repos(&self) -> anyhow::Result<()> {
+        let _guard = self.lock.lock().await;
+        for profile in self.cluster.profiles().await? {
+            let Some(name) = profile.metadata.name.as_deref() else {
+                continue;
+            };
+            let arch = profile.spec.arch.pacman();
+            let db = self.store.db_path(name, arch);
+            if tokio::fs::try_exists(&db).await.unwrap_or(false) {
+                continue;
+            }
+            tokio::fs::create_dir_all(self.store.repo_dir(name, arch)).await?;
+            self.tools
+                .repo_add(&db, &[])
+                .await
+                .with_context(|| format!("creating the {name}/{arch} database"))?;
+            tracing::info!(profile = name, arch, "created an empty repo database");
+        }
+        Ok(())
+    }
+
+    /// Checks every Package's published artifacts against the disk. For a
+    /// Package with a missing or changed file, clears `status.published` and
+    /// sets `ArtifactMissing`, so the controller rebuilds it.
+    pub async fn audit(&self) -> anyhow::Result<()> {
+        let _guard = self.lock.lock().await;
+        for package in self.cluster.packages().await? {
+            let Some(name) = package.metadata.name.as_deref() else {
+                continue;
+            };
+            let problems = match self.missing_artifacts(&package).await {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(package = name, "checking artifacts: {e:#}");
+                    continue;
+                }
+            };
+            if problems.is_empty() {
+                continue;
+            }
+            let message = problems.join("; ");
+            tracing::warn!(package = name, "published artifacts are missing: {message}");
+            let now = Time(Timestamp::now());
+            self.update_package(name, |s| {
+                s.published = None;
+                set_condition(
+                    &mut s.conditions,
+                    Condition {
+                        type_: condition::ARTIFACT_MISSING.to_owned(),
+                        status: "True".to_owned(),
+                        reason: "ArtifactMissing".to_owned(),
+                        message: message.clone(),
+                        last_transition_time: now.clone(),
+                        observed_generation: package.metadata.generation,
+                    },
+                );
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn missing_artifacts(&self, package: &Package) -> anyhow::Result<Vec<String>> {
+        let Some(published) = package.status.as_ref().and_then(|s| s.published.as_ref()) else {
+            return Ok(Vec::new());
+        };
+        let mut problems = Vec::new();
+        for a in &published.artifacts {
+            let Some(path) = self.store.artifact_path(&a.url) else {
+                problems.push(format!("{}: invalid URL {}", a.file, a.url));
+                continue;
+            };
+            match self.store.digest(&path).await {
+                Ok((digest, _)) if digest == a.digest => {}
+                Ok((digest, _)) => problems.push(format!("{}: digest is {digest}, not {}", a.file, a.digest)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => problems.push(format!("{}: missing", a.file)),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(problems)
+    }
+}
+
+fn build_name(build: &PackageBuild) -> &str {
+    build.metadata.name.as_deref().unwrap_or_default()
+}
+
+pub fn log_url(build: &str) -> String {
+    format!("/api/v1/builds/{build}/log")
+}
+
+fn sig_path(file: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.sig", file.display()))
+}
+
+/// The checks before signing (`docs/design.md` § 4): the package must be one
+/// of the build's pkgnames, from its pkgbase, for its arch (or `any`), at the
+/// expected version. A VCS package only has to be newer than the published one.
+fn check_package(build: &PackageBuild, published_version: Option<&str>, info: &PkgInfo) -> Result<(), String> {
+    let spec = &build.spec;
+    if !spec.pkgnames.contains(&info.pkgname) {
+        return Err(format!(
+            "pkgname {} is not one of this build's pkgnames ({})",
+            info.pkgname,
+            spec.pkgnames.join(", ")
+        ));
+    }
+    if info.pkgbase != spec.pkgbase {
+        return Err(format!("pkgbase is {}, not {}", info.pkgbase, spec.pkgbase));
+    }
+    if info.arch != spec.arch.pacman() && info.arch != "any" {
+        return Err(format!("arch is {}, not {} or any", info.arch, spec.arch));
+    }
+    if is_vcs(&spec.pkgbase) {
+        if let Some(published) = published_version
+            && vercmp(&info.pkgver, published) != Ordering::Greater
+        {
+            return Err(format!(
+                "version {} is not newer than the published {published}",
+                info.pkgver
+            ));
+        }
+    } else if info.pkgver != spec.version {
+        return Err(format!("version is {}, not {}", info.pkgver, spec.version));
+    }
+    debug_assert!(info.file_name().ends_with(PKGEXT));
+    Ok(())
+}
+
+/// Sets a condition, keeping its transition time when the status is unchanged.
+fn set_condition(conditions: &mut Vec<Condition>, mut new: Condition) {
+    if let Some(old) = conditions.iter_mut().find(|c| c.type_ == new.type_) {
+        if old.status == new.status {
+            new.last_transition_time = old.last_transition_time.clone();
+        }
+        *old = new;
+    } else {
+        conditions.push(new);
+    }
+}
+
+/// Removes the staging directories of every other pod of the build.
+async fn discard_other_pods(build_dir: &Path, pod_uid: &str) -> anyhow::Result<()> {
+    let mut entries = match tokio::fs::read_dir(build_dir).await {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    while let Some(e) = entries.next_entry().await? {
+        if e.file_name() != pod_uid {
+            tokio::fs::remove_dir_all(e.path()).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes a request body to `path` through a temporary file, so a broken
+/// upload never leaves a partial file under the real name.
+async fn write_stream<S, E>(path: &Path, mut body: S, max: u64) -> Result<(), UploadError>
+where
+    S: Stream<Item = Result<axum::body::Bytes, E>> + Unpin,
+    E: Into<axum::BoxError>,
+{
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("upload");
+    let tmp = path.with_file_name(format!(".{name}.part"));
+    let result = async {
+        let mut file = tokio::fs::File::create(&tmp).await.context("creating upload file")?;
+        let mut written = 0u64;
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.map_err(|e| anyhow::anyhow!("reading the upload: {}", e.into()))?;
+            written += chunk.len() as u64;
+            if written > max {
+                return Err(UploadError::TooLarge(max));
+            }
+            file.write_all(&chunk).await.context("writing upload")?;
+        }
+        file.sync_all().await.context("writing upload")?;
+        tokio::fs::rename(&tmp, path).await.context("storing upload")?;
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        let _ = remove_if_exists(&tmp).await;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests;

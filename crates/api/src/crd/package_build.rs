@@ -33,6 +33,11 @@ pub struct PackageBuildSpec {
     pub source: BuildSource,
     /// Expected version, from `.SRCINFO`. VCS packages may build a newer one.
     pub version: String,
+    /// For VCS packages: the upstream ref (`git ls-remote`) this build is for,
+    /// copied from `Package.status.upstream.vcsRef`. The publisher records it
+    /// in `Package.status.published`. Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vcs_ref: String,
     /// The only package names the publisher accepts from this build.
     pub pkgnames: Vec<String>,
     pub reason: BuildReason,
