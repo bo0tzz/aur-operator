@@ -42,6 +42,10 @@ impl Log {
         }
     }
 
+    pub fn writer(&self) -> Result<PipeWriter> {
+        Ok(self.writer.as_ref().context("the log is closed")?.try_clone()?)
+    }
+
     /// Runs `expr` with its stdout and stderr in the log.
     pub fn run(&self, expr: Expression) -> Result<()> {
         let w = self.writer.as_ref().context("the log is closed")?;

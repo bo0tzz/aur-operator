@@ -1,11 +1,10 @@
 use anyhow::{Result, bail};
 use srcinfo::Srcinfo;
 
-/// The dependencies to install for building `info` on `carch`, each checked
-/// with [`check_dependency`]. Runtime dependencies on the pkgbase's own
+/// The dependencies to install for building `info` on `carch`. Runtime dependencies on the pkgbase's own
 /// packages, or on what they provide, are left out: a split package may depend
 /// on an unpublished sibling.
-pub fn dependencies(info: &Srcinfo, carch: &str) -> Result<Vec<String>> {
+pub fn dependencies(info: &Srcinfo, carch: &str) -> Vec<String> {
     let pkgs = std::iter::once(&info.pkg).chain(&info.pkgs);
     let siblings: Vec<&str> = pkgs
         .clone()
@@ -19,14 +18,14 @@ pub fn dependencies(info: &Srcinfo, carch: &str) -> Result<Vec<String>> {
         .makedepends
         .arch(carch)
         .chain(info.base.checkdepends.arch(carch));
-    let mut deps = Vec::new();
-    for dep in runtime.chain(build).filter(|d| !d.is_empty()) {
-        check_dependency(dep)?;
-        deps.push(dep.to_owned());
-    }
+    let mut deps: Vec<String> = runtime
+        .chain(build)
+        .filter(|d| !d.is_empty())
+        .map(str::to_owned)
+        .collect();
     deps.sort();
     deps.dedup();
-    Ok(deps)
+    deps
 }
 
 /// The fingerprints in `validpgpkeys`, for verifying signed sources.
@@ -45,30 +44,6 @@ pub fn pgp_keys(info: &Srcinfo) -> Result<Vec<String>> {
 
 fn dependency_name(dep: &str) -> &str {
     &dep[..dep.find(['<', '>', '=']).unwrap_or(dep.len())]
-}
-
-/// A dependency is a package name with an optional version constraint
-/// (`foo`, `foo>=1.2`, `foo=1:2.0-1`). Anything else is refused, so nothing
-/// from the repository can reach pacman as an option.
-pub fn check_dependency(dep: &str) -> Result<()> {
-    let name = dependency_name(dep);
-    let constraint = &dep[name.len()..];
-    let name_ok = name
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric() || "@_+".contains(c))
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || "@._+-".contains(c));
-    let version = constraint
-        .strip_prefix(">=")
-        .or_else(|| constraint.strip_prefix("<="))
-        .or_else(|| constraint.strip_prefix(['<', '>', '=']))
-        .unwrap_or(constraint);
-    let version_ok = constraint.is_empty()
-        || (!version.is_empty() && version.bytes().all(|c| c.is_ascii_graphic() && !b"<>=/".contains(&c)));
-    if !name_ok || !version_ok {
-        bail!("invalid dependency {dep:?} in .SRCINFO");
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -108,38 +83,9 @@ pkgname = example-data
     #[test]
     fn collects_all_sections_for_the_arch() {
         assert_eq!(
-            dependencies(&parse(SRCINFO), "x86_64").unwrap(),
+            dependencies(&parse(SRCINFO), "x86_64"),
             ["diffutils", "example-data", "nasm", "ninja", "zlib>=1.2"]
         );
-    }
-
-    #[test]
-    fn accepts_names_and_constraints() {
-        for dep in [
-            "zlib>=1.2",
-            "pacman>6.1",
-            "gcc-libs",
-            "qt6-base=1:6.5-2",
-            "lib32-glibc<2",
-            "libc++",
-            "python-foo<=2.0~rc1",
-            "foo=1.0#rc1-1",
-        ] {
-            check_dependency(dep).unwrap();
-        }
-    }
-
-    #[test]
-    fn refuses_options_and_junk() {
-        for dep in ["--config=/x", "-Sdd", "a b", "foo>=", "foo>=1 bar", ""] {
-            assert!(check_dependency(dep).is_err(), "{dep:?}");
-        }
-    }
-
-    #[test]
-    fn a_bad_dependency_fails() {
-        let info = parse("pkgbase = x\n\tpkgver = 1\n\tpkgrel = 1\n\tdepends = --overwrite=*\n\npkgname = x\n");
-        assert!(dependencies(&info, "x86_64").is_err());
     }
 
     #[test]

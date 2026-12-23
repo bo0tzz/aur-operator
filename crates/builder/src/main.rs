@@ -3,6 +3,7 @@
 //! the build and the upload succeeded.
 
 mod deps;
+mod install;
 mod keys;
 mod log;
 mod upload;
@@ -255,7 +256,7 @@ impl Build {
 
     fn install_dependencies(&mut self, info: &Srcinfo) -> Result<()> {
         self.stage("installing dependencies");
-        let deps = deps::dependencies(info, std::env::consts::ARCH)?;
+        let deps = deps::dependencies(info, std::env::consts::ARCH);
         self.log.line(format_args!(
             "dependencies: {}",
             if deps.is_empty() {
@@ -264,13 +265,7 @@ impl Build {
                 deps.join(" ")
             }
         ));
-        // A full upgrade with the install, so the pod never has a partial
-        // upgrade. pacman -S takes version constraints and provides.
-        let args = ["-Syu", "--noconfirm", "--needed", "--"]
-            .into_iter()
-            .map(String::from)
-            .chain(deps);
-        self.log.run(duct::cmd("pacman", args))
+        install::install(&deps, self.log.writer()?)
     }
 
     /// Puts the keys in `validpgpkeys` into the build user's keyring, so

@@ -332,9 +332,12 @@ dependencies = [
 name = "aur-operator-builder"
 version = "0.1.0"
 dependencies = [
+ "alpm",
+ "alpm-utils",
  "anyhow",
  "duct",
  "nix",
+ "pacmanconf",
  "pgp",
  "procfs",
  "serde_json",

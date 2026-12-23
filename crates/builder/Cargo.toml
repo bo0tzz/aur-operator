@@ -12,9 +12,12 @@ name = "aur-operator-build"
 path = "src/main.rs"
 
 [dependencies]
+alpm = "5.0.2"
+alpm-utils = "5.0.0"
 anyhow = "1.0.105"
 duct = "1.1.2"
 nix = { version = "0.32.0", features = ["user", "fs", "process", "signal"] }
+pacmanconf = "3.1.0"
 pgp = "0.23.1"
 procfs = "0.18.0"
 serde_json.workspace = true

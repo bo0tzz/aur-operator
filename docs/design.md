@@ -598,7 +598,8 @@ podman run --env-file build.env -v ./config:/config:ro ghcr.io/bo0tzz/aur-operat
 1. As the `builder` user: clone `BUILD_SOURCE_URL`, check out
    `BUILD_SOURCE_COMMIT`, change to `BUILD_SOURCE_PATH`.
 2. As root: install `depends`, `makedepends` and `checkdepends` from
-   `.SRCINFO` with pacman, using `/config/pacman.conf`. Without a committed
+   `.SRCINFO` with libalpm, in one full-upgrade transaction (like `pacman -Syu
+   --needed`), using `/config/pacman.conf`. Without a committed
    `.SRCINFO`, the builder first generates it with `makepkg --printsrcinfo`
    as the `builder` user, which sources the PKGBUILD.
 3. As the build user, import the keys in `validpgpkeys`, from
