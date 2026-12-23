@@ -201,7 +201,13 @@ impl Build {
         if shallow.is_err() {
             self.log.line("shallow fetch of the commit failed, fetching everything");
             git(self)
-                .args(["fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"])
+                .args([
+                    "fetch",
+                    "--quiet",
+                    "origin",
+                    "+refs/heads/*:refs/remotes/origin/*",
+                    "+refs/tags/*:refs/tags/*",
+                ])
                 .run(&self.log)?;
         }
         git(self)
@@ -423,17 +429,31 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
-    fs::DirBuilder::new().mode(0o700).recursive(true).create(STATE)?;
+    let upload = upload_from_env();
     let log_path = Path::new(STATE).join("build.log");
+    let log = fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(STATE)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| Log::create(&log_path));
+    let log = match (log, &upload) {
+        (Ok(log), _) => log,
+        (Err(err), Ok(Some((url, token)))) => {
+            let message = format!("failed while starting: creating the log: {err:#}");
+            Publisher::new(url, token.clone()).finish(false, &[], &message)?;
+            bail!("{message}");
+        }
+        (Err(err), _) => return Err(err.context("creating the log")),
+    };
     let mut build = Build {
-        log: Log::create(&log_path)?,
+        log,
         stage: "checking inputs",
         env: Vec::new(),
         dir: PathBuf::from(SRC),
         files: Vec::new(),
     };
 
-    let upload = upload_from_env();
     let inputs = Inputs::from_env();
     let result = match (&upload, &inputs) {
         (Ok(upload), Ok(inputs)) => build.run(inputs, upload.as_ref()),

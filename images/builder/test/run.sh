@@ -210,11 +210,10 @@ grep -q Passed < <(grep -A1 'Verifying source file signatures' "$work/out/signed
 	fail "signed: the log shows no signature check"
 echo "ok"
 
-# aur PKGBASE: build the AUR's current HEAD of PKGBASE, with no upload.
+# aur PKGBASE COMMIT: build PKGBASE from the AUR at COMMIT, with no upload.
 aur() {
-	local name=$1 url=https://aur.archlinux.org/$1.git commit out=$work/out/$1
-	echo "=== $name: a real AUR package, no upload, artifacts in /out"
-	commit=$(git ls-remote "$url" refs/heads/master | cut -f1)
+	local name=$1 commit=$2 url=https://aur.archlinux.org/$1.git out=$work/out/$1
+	echo "=== $name: a real AUR package at a known-good commit, no upload, artifacts in /out"
 	mkdir -p "$out" "$work/cache/$name/srcdest"
 	ln -s /etc/shadow "$out/build.log"
 	builder \
@@ -229,7 +228,7 @@ aur() {
 	echo "ok"
 }
 
-aur yay
-aur paru
+aur yay 3df9b5e64de9f1bc1a39f7ad5c90e7efb650dc95
+aur paru f8bb12fcd306aef6a6a8f8790d63e729a76849c9
 
 echo "all builder tests passed"

@@ -69,10 +69,7 @@ pub fn check_dependency(dep: &str) -> Result<()> {
         .or_else(|| constraint.strip_prefix(['<', '>', '=']))
         .unwrap_or(constraint);
     let version_ok = constraint.is_empty()
-        || (!version.is_empty()
-            && version
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "@._+:~-".contains(c)));
+        || (!version.is_empty() && version.bytes().all(|c| c.is_ascii_graphic() && !b"<>=/".contains(&c)));
     if !name_ok || !version_ok {
         bail!("invalid dependency {dep:?} in .SRCINFO");
     }
@@ -121,6 +118,7 @@ pkgname = example-data
             "lib32-glibc<2",
             "libc++",
             "python-foo<=2.0~rc1",
+            "foo=1.0#rc1-1",
         ] {
             check_dependency(dep).unwrap();
         }
