@@ -1,0 +1,17 @@
+# The aur-operator builder: builds one pkgbase at one commit with makepkg.
+# Contract: docs/design.md § 3 "Builder image".
+FROM docker.io/archlinux/archlinux:base-devel
+
+RUN pacman -Syu --noconfirm --needed ccache git jq \
+ && pacman -Scc --noconfirm \
+ && rm -rf /var/lib/pacman/sync/* /etc/pacman.d/gnupg
+
+# The unprivileged user makepkg runs as. Its fixed UID makes cache ownership
+# predictable across images.
+RUN useradd --create-home --uid 1000 --user-group builder \
+ && install -d -o builder -g builder /build /out
+
+COPY makepkg.conf /etc/makepkg.conf.d/10-aur-operator.conf
+COPY build.sh /usr/local/bin/aur-operator-build
+
+ENTRYPOINT ["/usr/local/bin/aur-operator-build"]

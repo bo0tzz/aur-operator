@@ -1,0 +1,15 @@
+# Test package for the builder image: build() fails.
+pkgname=aur-operator-broken
+pkgver=1.0
+pkgrel=1
+arch=(any)
+license=(MIT)
+
+build() {
+	echo "this build fails on purpose"
+	false
+}
+
+package() {
+	:
+}

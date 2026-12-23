@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Tests for the builder image, run with plain podman as the contract says.
+#
+#   images/builder/test/run.sh [IMAGE]
+#
+# Builds the image unless IMAGE is given. Needs podman, git, python3, jq and
+# network access (the official repos and aur.archlinux.org).
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+image=${1:-}
+if [[ -z $image ]]; then
+	image=localhost/aur-operator-builder:test
+	podman build -t "$image" "$here/.."
+fi
+
+work=$(mktemp -d)
+cleanup() {
+	[[ -z ${server:-} ]] || kill "$server" 2>/dev/null || true
+	# The container's builder user owns some of these files.
+	podman unshare rm -rf "$work"
+}
+trap cleanup EXIT
+
+port=18080
+token=test-token-$RANDOM
+printf '%s\n' "$token" >"$work/token"
+
+fail() {
+	echo "FAIL: $*" >&2
+	exit 1
+}
+
+# Each fixture as a git repo served over dumb HTTP, so the builder's shallow
+# fetch by hash fails and it falls back to fetching everything.
+fixture_repo() {
+	local name=$1 repo=$work/git/$1.git src=$work/src/$1
+	mkdir -p "$src"
+	cp -R "$here/fixtures/$name/." "$src"
+	git -C "$src" init --quiet
+	git -C "$src" add -A
+	git -C "$src" -c user.name=test -c user.email=test@example.com commit --quiet -m "$name"
+	git clone --quiet --bare "$src" "$repo"
+	git -C "$repo" update-server-info
+	git -C "$src" rev-parse HEAD
+}
+
+# start_publisher DIR: a fake publisher recording uploads into DIR.
+start_publisher() {
+	[[ -z ${server:-} ]] || kill "$server"
+	mkdir -p "$1"
+	python3 "$here/publisher.py" --port "$port" --git "$work/git" --out "$1" --token "$token" &
+	server=$!
+	for _ in $(seq 50); do
+		curl -s -o /dev/null "http://127.0.0.1:$port/" && return
+		sleep 0.1
+	done
+	fail "the fake publisher didn't start"
+}
+
+# builder ARGS...: run the image. The env and mounts are the test's.
+builder() {
+	podman run --rm --network host \
+		-v "$work/token:/run/secrets/upload-token:ro" \
+		"$@" "$image"
+}
+
+echo "=== hello: split package from a subdirectory, with upload and ccache"
+commit=$(fixture_repo hello)
+start_publisher "$work/hello"
+mkdir -p "$work/cache/hello/ccache" "$work/cache/hello/srcdest"
+builder \
+	-e BUILD_SOURCE_URL="http://127.0.0.1:$port/git/hello.git" \
+	-e BUILD_SOURCE_COMMIT="$commit" \
+	-e BUILD_SOURCE_PATH=pkg \
+	-e BUILD_UPLOAD_URL="http://127.0.0.1:$port/api/v1/builds/test" \
+	-e BUILD_UPLOAD_TOKEN_FILE=/run/secrets/upload-token \
+	-v "$work/cache/hello/ccache:/cache/ccache" \
+	-v "$work/cache/hello/srcdest:/cache/srcdest" ||
+	fail "hello: the builder failed"
+jq -e '.result == "succeeded"' "$work/hello/finish.json" >/dev/null ||
+	fail "hello: finish says $(cat "$work/hello/finish.json")"
+for pkg in aur-operator-test-1.0-1-x86_64 aur-operator-test-data-1.0-1-any; do
+	jq -e --arg f "$pkg.pkg.tar.zst" 'any(.files[]; . == $f)' "$work/hello/finish.json" >/dev/null ||
+		fail "hello: $pkg missing from finish"
+	[[ -f $work/hello/files/$pkg.pkg.tar.zst ]] || fail "hello: $pkg was not uploaded"
+done
+[[ $(jq -r '.files | sort | join(" ")' "$work/hello/finish.json") == "$(find "$work/hello/files" -type f -printf "%f\n" | sort | paste -sd" ")" ]] ||
+	fail "hello: finish's files don't match the uploads"
+grep -q "Starting check()" "$work/hello/log" || fail "hello: the log shows no check()"
+[[ $(podman unshare find "$work/cache/hello/ccache" -type f -name "*R" | wc -l) -gt 0 ]] ||
+	fail "hello: ccache stored nothing"
+echo "ok"
+
+echo "=== broken: a failing build still uploads its log and finishes as failed"
+commit=$(fixture_repo broken)
+start_publisher "$work/broken"
+if builder \
+	-e BUILD_SOURCE_URL="http://127.0.0.1:$port/git/broken.git" \
+	-e BUILD_SOURCE_COMMIT="$commit" \
+	-e BUILD_UPLOAD_URL="http://127.0.0.1:$port/api/v1/builds/test" \
+	-e BUILD_UPLOAD_TOKEN_FILE=/run/secrets/upload-token; then
+	fail "broken: the builder exited 0"
+fi
+jq -e '.result == "failed" and .files == [] and (.message | test("building"))' \
+	"$work/broken/finish.json" >/dev/null ||
+	fail "broken: finish says $(cat "$work/broken/finish.json")"
+grep -q 'this build fails on purpose' "$work/broken/log" || fail "broken: the log is incomplete"
+[[ ! -d $work/broken/files ]] || fail "broken: uploaded files"
+echo "ok"
+
+echo "=== yay: a real AUR package, no upload, artifacts in /out"
+url=https://aur.archlinux.org/yay.git
+commit=$(git ls-remote "$url" refs/heads/master | cut -f1)
+mkdir -p "$work/out" "$work/cache/yay/srcdest"
+builder \
+	-e BUILD_SOURCE_URL="$url" \
+	-e BUILD_SOURCE_COMMIT="$commit" \
+	-v "$work/out:/out" \
+	-v "$work/cache/yay/srcdest:/cache/srcdest" ||
+	fail "yay: the builder failed"
+compgen -G "$work/out/yay-[0-9]*-x86_64.pkg.tar.zst" >/dev/null || fail "yay: no package in /out"
+[[ -f $work/out/build.log ]] || fail "yay: no build.log in /out"
+[[ -n $(podman unshare ls "$work/cache/yay/srcdest") ]] || fail "yay: SRCDEST stayed empty"
+echo "ok"
+
+echo "all builder tests passed"
