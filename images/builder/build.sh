@@ -143,7 +143,7 @@ dependencies() {
 		{ sub(/^[ \t]+/, "") }
 		match($0, /^[a-z_0-9]+ = /) {
 			key = substr($0, 1, RLENGTH - 3); value = substr($0, RLENGTH + 1)
-			if (key ~ "^(depends|makedepends|checkdepends)(_" carch ")?$") print value
+			if (value != "" && key ~ "^(depends|makedepends|checkdepends)(_" carch ")?$") print value
 		}' "$srcinfo" | sort -u
 }
 

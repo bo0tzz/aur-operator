@@ -498,7 +498,7 @@ spec:
 ```
 
 `hostUsers: false` needs volumes that support idmapped mounts. NFS doesn't.
-The builder item has to check this against the cache volume's storage class
+The cache volume's storage class must support them
 (see [The shared caches](#the-shared-caches)).
 
 So a Job can still run more than one pod, after an eviction. The publisher
@@ -690,7 +690,22 @@ later build trusts. To prevent that:
 
 `subPath` mounts of one `ReadWriteMany` volume need RWX storage. With only
 `ReadWriteOnce`, the controller can instead pin builds to the cache's node.
-That choice belongs to the builder and controller items.
+
+**Decision: one RWX volume with `subPath`s, no node pinning.** The
+reference cluster (bo0tzz/clusterfuck) has Rook-Ceph with `ssd-fs`
+(CephFS, RWX) and `ssd-block` (RBD with ext4, RWO). Its ceph-csi mounts
+CephFS with the kernel client, and its nodes run Linux 6.18. The kernel
+CephFS client supports idmapped mounts since Linux 6.7, if the MDS supports
+the owner UID/GID protocol fields (Ceph Squid, 19, and later; the cluster
+runs Rook 1.21, which deploys Squid or newer). ext4 has supported them
+since 5.12. So the cache volume is a CephFS PVC, and builds schedule
+anywhere. The first real build in the cluster confirms that `hostUsers:
+false` mounts it. If it doesn't, the fallback is an RBD volume and node
+pinning. In other clusters, any storage class with idmapped-mount support
+and RWX works. NFS is RWX but has no idmapped-mount support.
+
+The builder `chown`s `/cache/srcdest` and `/cache/ccache` to its build
+user (UID 1000 in the pod) at start, so a new directory needs no setup.
 
 ## Repository layout
 
