@@ -42,3 +42,28 @@ jobs:
           podman login ghcr.io -u "${{ github.actor }}" --password-stdin <<<"${{ secrets.GITHUB_TOKEN }}"
           podman push "$IMAGE:latest"
           podman push "$IMAGE:sha-${GITHUB_SHA::12}"
+
+  reporter-package:
+    runs-on: ubuntu-24.04
+    container: archlinux:base-20261220.0.641360@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
+    steps:
+      - run: pacman -Syu --noconfirm --needed base-devel git rust
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          useradd --create-home builder
+          chown -R builder: .
+      - working-directory: packaging/reporter
+        run: |
+          su builder -c 'makepkg --printsrcinfo' | diff -u .SRCINFO -
+          su builder -c 'makepkg --noconfirm'
+          pacman -U --noconfirm aur-operator-reporter-*.pkg.tar.zst
+      - run: |
+          cat > /etc/aur-operator/reporter.conf <<'CONF'
+          server = "http://127.0.0.1:9"
+          token = "t"
+          profile = "x86-64"
+          host = "ci"
+          CONF
+          [[ $(aur-operator-report --dry-run) == "aur-operator-reporter $(pacman -Q aur-operator-reporter | cut -d' ' -f2)" ]]
+          pacman -S --noconfirm which 2>&1 | tee hook.log
+          grep -q 'warning: aur-operator: not reported' hook.log
