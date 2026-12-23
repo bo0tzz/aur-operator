@@ -82,15 +82,17 @@ pub async fn ls_remote_untrusted(url: &str, git_ref: &str) -> anyhow::Result<Str
     ls_remote_with(&config, url, git_ref).await
 }
 
+/// Whether `ls_remote_untrusted` follows URLs of this scheme at all.
+pub fn is_followed_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
 /// Checks `url` and returns the `http.curloptResolve` setting that pins its
 /// host to the addresses checked.
 async fn check_public_url(url: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(is_followed_url(url), "{url}: only https and http URLs are followed");
     let (scheme, rest) = url.split_once("://").context("not a URL")?;
-    let default_port = match scheme {
-        "https" => 443,
-        "http" => 80,
-        _ => bail!("{url}: only https and http URLs are followed"),
-    };
+    let default_port = if scheme == "https" { 443 } else { 80 };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let (host, port) = match host_port.strip_prefix('[') {

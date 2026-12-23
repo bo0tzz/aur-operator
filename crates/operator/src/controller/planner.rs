@@ -26,7 +26,7 @@ use srcinfo::Srcinfo;
 
 use super::plan::{BaseFacts, edges, source_ref, wanted_by};
 use super::resolve::{FoundBase, Origin, Resolver};
-use super::sources::{self, BUILTIN, ScannedSource, SourceSpec};
+use super::sources::{self, BUILTIN, FoundPkgbuild, ScannedSource, SourceSpec};
 use super::{FIELD_MANAGER, git};
 use crate::names::package_name;
 use crate::publisher::is_vcs;
@@ -191,7 +191,14 @@ impl Planner {
         let mut ok = true;
         for (spec, result) in results {
             match result {
-                Ok(scan) => {
+                Ok(mut scan) => {
+                    // Keep masking the AUR with a PKGBUILD whose .SRCINFO broke.
+                    if let Some(old) = scans.get(&spec.name).filter(|s| s.spec == spec) {
+                        let kept = old.pkgbuilds.iter().filter(|p| scan.broken.contains(&p.path));
+                        scan.pkgbuilds
+                            .extend(kept.cloned().map(|p| FoundPkgbuild { stale: true, ..p }));
+                        scan.pkgbuilds.sort_by(|a, b| a.path.cmp(&b.path));
+                    }
                     scans.insert(spec.name.clone(), scan.clone());
                     out.push(scan);
                 }
@@ -455,6 +462,10 @@ impl Planner {
                     .iter()
                     .find(|p| &p.path == path && p.srcinfo.base.pkgbase == found.pkgbase)
                     .context("the PKGBUILD is gone")?;
+                anyhow::ensure!(
+                    !found_pkgbuild.stale,
+                    "{path}/.SRCINFO in {source} is missing or unreadable; keeping the last state read"
+                );
                 let source_ref = source_ref(
                     &found.origin,
                     &found.pkgbase,
@@ -560,10 +571,12 @@ struct ProfileResult {
     targets: BTreeMap<String, String>,
 }
 
-/// The upstream refs of a VCS package's git sources, joined by `,`.
+/// The upstream refs of a VCS package's http(s) git sources, joined by `,`.
+/// Sources over other protocols aren't followed (`git::ls_remote_untrusted`).
 async fn vcs_ref(facts: &BaseFacts) -> anyhow::Result<String> {
     let mut refs = Vec::new();
-    for s in &facts.vcs_sources {
+    let followed = facts.vcs_sources.iter().filter(|s| git::is_followed_url(&s.url));
+    for s in followed {
         refs.push(git::ls_remote_untrusted(&s.url, &s.git_ref).await?);
     }
     Ok(refs.join(","))

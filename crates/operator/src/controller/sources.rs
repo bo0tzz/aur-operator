@@ -34,6 +34,8 @@ pub struct ScannedSource {
     /// The commit the scan saw.
     pub commit: String,
     pub pkgbuilds: Vec<FoundPkgbuild>,
+    /// Directories with a PKGBUILD but no readable `.SRCINFO`.
+    pub broken: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -41,6 +43,8 @@ pub struct FoundPkgbuild {
     /// The directory, relative to the repo root.
     pub path: String,
     pub srcinfo: Srcinfo,
+    /// From an earlier scan: this scan couldn't read the `.SRCINFO`.
+    pub stale: bool,
 }
 
 impl From<&aur_operator_api::crd::PackageSource> for SourceSpec {
@@ -65,16 +69,18 @@ pub async fn scan(spec: &SourceSpec, scratch: &Path) -> anyhow::Result<ScannedSo
         .with_context(|| format!("cloning {} at {}", spec.url, spec.git_ref))?;
     let root = clone.clone();
     let spec2 = spec.clone();
-    let pkgbuilds = tokio::task::spawn_blocking(move || scan_tree(&root, &spec2.path, spec2.depth)).await??;
+    let (pkgbuilds, broken) = tokio::task::spawn_blocking(move || scan_tree(&root, &spec2.path, spec2.depth)).await??;
     Ok(ScannedSource {
         spec: spec.clone(),
         commit,
         pkgbuilds,
+        broken,
     })
 }
 
-/// Scans a checked-out tree. `sub` is the subdirectory to start in.
-pub fn scan_tree(root: &Path, sub: &str, depth: u32) -> anyhow::Result<Vec<FoundPkgbuild>> {
+/// Scans a checked-out tree. `sub` is the subdirectory to start in. Returns
+/// the PKGBUILDs found and the directories whose `.SRCINFO` is missing or bad.
+pub fn scan_tree(root: &Path, sub: &str, depth: u32) -> anyhow::Result<(Vec<FoundPkgbuild>, Vec<String>)> {
     let sub = sub.trim_matches('/');
     let start = if sub.is_empty() {
         root.to_path_buf()
@@ -85,24 +91,32 @@ pub fn scan_tree(root: &Path, sub: &str, depth: u32) -> anyhow::Result<Vec<Found
     let real_root = root.canonicalize()?;
     let real_start = match start.canonicalize() {
         Ok(p) => p,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
         Err(e) => return Err(e.into()),
     };
     anyhow::ensure!(real_start.starts_with(&real_root), "path {sub:?} leaves the repo");
 
     let mut found = Vec::new();
+    let mut broken = Vec::new();
     let mut queue: Vec<(PathBuf, u32)> = vec![(real_start, 0)];
     while let Some((dir, level)) = queue.pop() {
         let srcinfo_path = dir.join(".SRCINFO");
-        if dir.join("PKGBUILD").is_file() && srcinfo_path.is_file() {
+        if dir.join("PKGBUILD").is_file() {
             let rel = dir
                 .strip_prefix(&real_root)
                 .unwrap_or(&dir)
                 .to_string_lossy()
                 .into_owned();
             match Srcinfo::from_path(&srcinfo_path) {
-                Ok(srcinfo) => found.push(FoundPkgbuild { path: rel, srcinfo }),
-                Err(e) => tracing::warn!(path = rel, "skipping a bad .SRCINFO: {e}"),
+                Ok(srcinfo) => found.push(FoundPkgbuild {
+                    path: rel,
+                    srcinfo,
+                    stale: false,
+                }),
+                Err(e) => {
+                    tracing::warn!(path = rel, "no readable .SRCINFO: {e}");
+                    broken.push(rel);
+                }
             }
             continue;
         }
@@ -121,7 +135,8 @@ pub fn scan_tree(root: &Path, sub: &str, depth: u32) -> anyhow::Result<Vec<Found
         }
     }
     found.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(found)
+    broken.sort();
+    Ok((found, broken))
 }
 
 /// Sources by priority, highest first; the built-in source wins over all.
@@ -165,17 +180,19 @@ mod tests {
         let paths = |depth| -> Vec<String> {
             scan_tree(root, "", depth)
                 .unwrap()
+                .0
                 .into_iter()
                 .map(|f| f.path)
                 .collect()
         };
         assert_eq!(paths(2), ["foo", "group/bar"]);
         assert_eq!(paths(4), ["a/b/c/deep", "foo", "group/bar"]);
-        let found = scan_tree(root, "group", 1).unwrap();
+        assert_eq!(scan_tree(root, "", 2).unwrap().1, ["nosrcinfo"]);
+        let (found, _) = scan_tree(root, "group", 1).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, "group/bar");
         assert_eq!(found[0].srcinfo.base.pkgbase, "bar");
-        assert!(scan_tree(root, "missing", 3).unwrap().is_empty());
+        assert!(scan_tree(root, "missing", 3).unwrap().0.is_empty());
         assert!(scan_tree(root, "..", 3).is_err());
     }
 
@@ -184,7 +201,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("PKGBUILD"), "").unwrap();
         std::fs::write(dir.path().join(".SRCINFO"), SRCINFO_FOO).unwrap();
-        let found = scan_tree(dir.path(), "", 0).unwrap();
+        let (found, _) = scan_tree(dir.path(), "", 0).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, "");
     }
@@ -220,6 +237,7 @@ mod tests {
             },
             commit: String::new(),
             pkgbuilds: vec![],
+            broken: vec![],
         };
         let mut v = vec![s("low", 0), s(BUILTIN, -5), s("high", 10), s("also-high", 10)];
         by_priority(&mut v);

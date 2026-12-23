@@ -390,7 +390,9 @@ mod tests {
             pkgbuilds: vec![FoundPkgbuild {
                 path: "libs/libfoo".into(),
                 srcinfo,
+                stale: false,
             }],
+            broken: vec![],
         };
         let targets = ["foo-app", "bar", "pacman", "nowhere"].map(String::from).to_vec();
         let resolved = r.resolve(Arch::X86_64, targets, vec![], vec![source]).await.unwrap();

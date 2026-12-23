@@ -28,14 +28,23 @@ fn short_hash(s: &str, len: usize) -> String {
     hex::encode(digest)[..len].to_owned()
 }
 
-/// True for a name made only of `[a-z0-9.-]` that starts and ends with `[a-z0-9]`.
+/// True for a DNS subdomain: dot-separated labels of `[a-z0-9-]` that start
+/// and end with `[a-z0-9]`.
 fn is_subdomain(s: &str) -> bool {
     let alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
-    !s.is_empty()
-        && s.len() <= MAX_NAME
-        && s.starts_with(alnum)
-        && s.ends_with(alnum)
-        && s.chars().all(|c| alnum(c) || c == '-' || c == '.')
+    s.len() <= MAX_NAME
+        && s.split('.').all(|label| {
+            label.starts_with(alnum) && label.ends_with(alnum) && label.chars().all(|c| alnum(c) || c == '-')
+        })
+}
+
+/// Drops empty labels and the `-`s at the ends of each label.
+fn clean_labels(s: &str) -> String {
+    s.split('.')
+        .map(|l| l.trim_matches('-'))
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 /// The `Package` name for a pkgbase in a profile.
@@ -57,8 +66,9 @@ pub fn package_name(profile: &str, pkgbase: &str) -> String {
         })
         .collect();
     let max = (MAX_NAME - 11 - 1 - 5).saturating_sub(profile.len());
+    cleaned = clean_labels(&cleaned);
     cleaned.truncate(max);
-    let cleaned = cleaned.trim_matches(|c| c == '-' || c == '.');
+    let cleaned = clean_labels(&cleaned);
     let hash = short_hash(pkgbase, 4);
     if cleaned.is_empty() {
         format!("{profile}.{hash}")
@@ -131,6 +141,12 @@ mod tests {
         assert!(is_subdomain(&package_name("znver4", "libc++")));
         assert!(is_subdomain(&package_name("znver4", "_")));
         assert!(is_subdomain(&package_name("znver4", "@foo")));
+        for pkgbase in ["foo..bar", "foo.-bar", "foo-.bar", ".foo", "foo."] {
+            let name = package_name("znver4", pkgbase);
+            assert!(is_subdomain(&name), "{pkgbase} -> {name}");
+        }
+        assert!(!is_subdomain("a..b"));
+        assert!(!is_subdomain("a.-b"));
     }
 
     #[test]

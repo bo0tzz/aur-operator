@@ -181,13 +181,13 @@ pub async fn run(
 
     let identity = std::env::var("POD_NAME").unwrap_or_else(|_| format!("aur-operator-{}", std::process::id()));
     let elector = Elector::new(client.clone(), &namespace, identity);
-    tokio::select! {
+    let renewed = tokio::select! {
         r = &mut watches => {
             r.context("the watches stopped")?;
             anyhow::bail!("the watches stopped");
         }
-        r = elector.acquire() => r?,
-    }
+        renewed = elector.acquire() => renewed,
+    };
 
     let controller = Arc::new(Controller {
         recorder: Recorder::new(
@@ -231,13 +231,16 @@ pub async fn run(
         }
     });
 
-    tokio::select! {
-        r = watches => r.context("the watches stopped")?,
-        e = elector.hold() => return Err(e),
-        r = planning => r.context("the planner stopped")?,
-        r = reconciling => r.context("the reconciler stopped")?,
-    }
-    anyhow::bail!("a controller loop ended")
+    let (planning_abort, reconciling_abort) = (planning.abort_handle(), reconciling.abort_handle());
+    let err = tokio::select! {
+        r = watches => r.err().map_or(anyhow::anyhow!("the watches stopped"), Into::into),
+        e = elector.hold(renewed) => e,
+        r = planning => r.err().map_or(anyhow::anyhow!("the planner stopped"), Into::into),
+        r = reconciling => r.err().map_or(anyhow::anyhow!("the reconciler stopped"), Into::into),
+    };
+    planning_abort.abort();
+    reconciling_abort.abort();
+    Err(err)
 }
 
 /// The most often the reconciler runs without a change.
@@ -454,8 +457,8 @@ impl Controller {
                 let wait = Duration::try_from(at.duration_since(now)).unwrap_or_default();
                 next = Some(next.map_or(wait, |n| n.min(wait)));
             }
-            if let Decision::Due { reason, attempt } = &decision {
-                due.push((package.clone(), *reason, *attempt));
+            if let Decision::Due { .. } = &decision {
+                due.push(package.clone());
             }
 
             let old = package.status.clone().unwrap_or_default();
@@ -496,11 +499,8 @@ impl Controller {
 
         // Oldest first. A Package whose dependencies aren't published isn't
         // due, so dependencies always go before what needs them.
-        due.sort_by(|a, b| {
-            (a.0.metadata.creation_timestamp.as_ref().map(|t| t.0), a.0.name_any())
-                .cmp(&(b.0.metadata.creation_timestamp.as_ref().map(|t| t.0), b.0.name_any()))
-        });
-        for (package, reason, attempt) in due {
+        due.sort_by_key(|p| (p.metadata.creation_timestamp.as_ref().map(|t| t.0), p.name_any()));
+        for package in due {
             if running >= self.settings.max_concurrent_builds {
                 break;
             }
@@ -508,6 +508,27 @@ impl Controller {
                 continue;
             };
             let builds = builds_of.get(package.name_any().as_str()).cloned().unwrap_or_default();
+            // The snapshot can be behind: the planner or a reviewer may have
+            // changed the Package since, during this pass's other writes.
+            let package = match packages_api.get_opt(&package.name_any()).await {
+                Ok(Some(p)) => p,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(package = package.name_any(), "rereading before a build: {e}");
+                    continue;
+                }
+            };
+            let (reason, attempt) = match decide(
+                &package,
+                &builds,
+                |n| by_name.get(n).copied(),
+                true,
+                retries,
+                Timestamp::now(),
+            ) {
+                Decision::Due { reason, attempt } => (reason, attempt),
+                _ => continue,
+            };
             let n = next_build_number(&package, &builds);
             let Some(build) = new_build(&package, n, profile.spec.arch, reason, attempt) else {
                 continue;

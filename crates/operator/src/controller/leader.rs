@@ -3,6 +3,8 @@
 
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use anyhow::Context;
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime;
@@ -14,6 +16,9 @@ pub const LEASE_NAME: &str = "aur-operator-controller";
 /// How long a holder that stops renewing keeps the Lease.
 const LEASE_DURATION: Duration = Duration::from_secs(15);
 const RENEW_EVERY: Duration = Duration::from_secs(5);
+/// The holder gives up this long before the Lease could expire, so it has
+/// stopped before another replica can take over.
+const MARGIN: Duration = Duration::from_secs(2);
 
 pub struct Elector {
     api: Api<Lease>,
@@ -28,14 +33,16 @@ impl Elector {
         }
     }
 
-    /// Returns once this replica holds the Lease.
-    pub async fn acquire(&self) -> anyhow::Result<()> {
+    /// Returns once this replica holds the Lease, with when the renewal that
+    /// got it started.
+    pub async fn acquire(&self) -> Instant {
         let mut waiting_logged = false;
         loop {
+            let start = Instant::now();
             match self.try_hold(Timestamp::now()).await {
                 Ok(true) => {
                     tracing::info!(identity = self.identity, "holding the Lease {LEASE_NAME}");
-                    return Ok(());
+                    return start;
                 }
                 Ok(false) if !waiting_logged => {
                     tracing::info!(identity = self.identity, "another replica holds the Lease; waiting");
@@ -48,21 +55,20 @@ impl Elector {
         }
     }
 
-    /// Renews the Lease. Returns when it may have passed to another replica.
-    pub async fn hold(&self) -> anyhow::Error {
-        let mut renewed = Timestamp::now();
+    /// Renews the Lease, held since the renewal that started at `renewed`.
+    /// Returns before it could pass to another replica: when another replica
+    /// took it, or when no renewal has succeeded by the deadline, even one
+    /// still waiting on the API server.
+    pub async fn hold(&self, mut renewed: Instant) -> anyhow::Error {
         loop {
-            tokio::time::sleep(RENEW_EVERY).await;
-            let now = Timestamp::now();
-            match self.try_hold(now).await {
-                Ok(true) => renewed = now,
-                Ok(false) => return anyhow::anyhow!("another replica took the Lease {LEASE_NAME}"),
-                Err(e) => {
-                    tracing::warn!("renewing the Lease: {e:#}");
-                    if now.duration_since(renewed) >= SignedDuration::try_from(LEASE_DURATION).unwrap() {
-                        return anyhow::anyhow!("couldn't renew the Lease {LEASE_NAME} in time");
-                    }
-                }
+            let deadline = renewed + LEASE_DURATION - MARGIN;
+            tokio::time::sleep_until((Instant::now() + RENEW_EVERY).min(deadline)).await;
+            let start = Instant::now();
+            match tokio::time::timeout_at(deadline, self.try_hold(Timestamp::now())).await {
+                Ok(Ok(true)) => renewed = start,
+                Ok(Ok(false)) => return anyhow::anyhow!("another replica took the Lease {LEASE_NAME}"),
+                Ok(Err(e)) => tracing::warn!("renewing the Lease: {e:#}"),
+                Err(_) => return anyhow::anyhow!("couldn't renew the Lease {LEASE_NAME} in time"),
             }
         }
     }
