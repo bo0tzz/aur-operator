@@ -296,6 +296,8 @@ impl Build {
                 self.log.line(format_args!("could not import key {fpr}: {err:#}"));
             }
         }
+        // A SIGKILL could lose what keyboxd hasn't written yet.
+        let _ = self.builder("gpgconf").args(["--kill", "all"]).run(&self.log);
         kill_builder();
         Ok(())
     }
