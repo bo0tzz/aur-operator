@@ -62,6 +62,13 @@ impl BuildProfileSpec {
         }
         Ok(duration)
     }
+
+    /// The Job's `activeDeadlineSeconds`: the timeout rounded up to whole seconds.
+    pub fn active_deadline_seconds(&self) -> Result<i64, InvalidTimeout> {
+        let timeout = self.timeout()?;
+        let secs = timeout.as_secs() + u64::from(timeout.subsec_nanos() > 0);
+        Ok(i64::try_from(secs).unwrap_or(i64::MAX))
+    }
 }
 
 #[cfg(test)]
@@ -87,6 +94,15 @@ mod tests {
     fn rejects_zero_and_negative_timeouts() {
         assert!(spec(Some("-3h")).unwrap().timeout().is_err());
         assert!(spec(Some("0s")).unwrap().timeout().is_err());
+    }
+
+    #[test]
+    fn deadline_rounds_up_to_whole_seconds() {
+        let deadline = |t| spec(Some(t)).unwrap().active_deadline_seconds().unwrap();
+        assert_eq!(deadline("500ms"), 1);
+        assert_eq!(deadline("90m"), 5400);
+        assert_eq!(deadline("1.5s"), 2);
+        assert_eq!(spec(None).unwrap().active_deadline_seconds(), Ok(10800));
     }
 
     #[test]

@@ -17,7 +17,9 @@ pub use package::{
     Dependency, LastBuild, Package, PackageSourceKind, PackageSourceRef, PackageSpec, PackageStatus, Published, Review,
     UpstreamState, WantedBy, WantedByKind,
 };
-pub use package_build::{BuildReason, BuildSource, PackageBuild, PackageBuildSpec, PackageBuildStatus, Phase};
+pub use package_build::{
+    BuildReason, BuildSource, PackageBuild, PackageBuildSpec, PackageBuildStatus, Phase, pod_scheduled_condition,
+};
 pub use package_set::{PackageSet, PackageSetSpec, PackageSetStatus, ResolvedPackage, UnresolvedPackage};
 pub use package_source::{PackageSource, PackageSourceSpec};
 

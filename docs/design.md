@@ -219,7 +219,7 @@ project with its own repos and base image. The controller always adds
 Go's (`x86_64` → `amd64`, `aarch64` → `arm64`). pacman, package metadata and
 repo paths keep pacman's name. A cluster
 without nodes of that arch can't build the profile, and its builds stay
-`Pending`. The controller copies the build pod's `PodScheduled` condition
+`Pending`. The controller mirrors the build pod's `PodScheduled` condition
 into the PackageBuild, so the scheduler's `Unschedulable` reason and message
 (e.g. `didn't match Pod's node affinity/selector`) show there. That covers
 every reason a build can't be placed, not only the arch. ARM support (`aarch64` profiles on an
@@ -459,7 +459,7 @@ status:
   artifacts: []               # set by the publisher; same shape as Package.status.published.artifacts
   logURL: /api/v1/builds/znver4.paru.7/log
   message: ""
-  conditions: []              # PodScheduled, copied from the build pod
+  conditions: []              # PodScheduled, mirrored from the build pod
 ```
 
 `phase` becomes `Succeeded` only after the publisher has published the

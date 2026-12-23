@@ -1,3 +1,4 @@
+use k8s_openapi::api::core::v1::PodCondition;
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -85,7 +86,70 @@ pub struct PackageBuildStatus {
     pub log_url: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
-    /// `PodScheduled`, copied from the build pod.
+    /// `PodScheduled`, mirrored from the build pod with [`pod_scheduled_condition`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<Condition>,
+}
+
+/// The build pod's `PodScheduled` condition as a `PackageBuild` condition.
+///
+/// A `PodCondition` may leave out `reason`, `message` and
+/// `lastTransitionTime` (it does on successful scheduling), but a `Condition`
+/// requires them. Missing ones become: reason `Scheduled` when the status is
+/// `True`, `Unknown` otherwise; an empty message; `now`.
+pub fn pod_scheduled_condition(pod: &PodCondition, now: Time, observed_generation: Option<i64>) -> Condition {
+    let reason = pod
+        .reason
+        .clone()
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| if pod.status == "True" { "Scheduled" } else { "Unknown" }.to_owned());
+    Condition {
+        type_: super::condition::POD_SCHEDULED.to_owned(),
+        status: pod.status.clone(),
+        reason,
+        message: pod.message.clone().unwrap_or_default(),
+        last_transition_time: pod.last_transition_time.clone().unwrap_or(now),
+        observed_generation,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn time(s: &str) -> Time {
+        serde_json::from_value(serde_json::json!(s)).unwrap()
+    }
+
+    #[test]
+    fn mirrors_unschedulable_then_scheduled() {
+        let now = time("2026-12-23T12:00:00Z");
+        let unschedulable = PodCondition {
+            type_: "PodScheduled".into(),
+            status: "False".into(),
+            reason: Some("Unschedulable".into()),
+            message: Some("0/3 nodes are available: 3 node(s) didn't match Pod's node affinity/selector.".into()),
+            last_transition_time: Some(time("2026-12-23T11:00:00Z")),
+            ..Default::default()
+        };
+        let c = pod_scheduled_condition(&unschedulable, now.clone(), Some(1));
+        assert_eq!(
+            (c.type_.as_str(), c.status.as_str(), c.reason.as_str()),
+            ("PodScheduled", "False", "Unschedulable")
+        );
+        assert!(c.message.contains("node affinity/selector"));
+        assert_eq!(c.last_transition_time, time("2026-12-23T11:00:00Z"));
+
+        let scheduled = PodCondition {
+            type_: "PodScheduled".into(),
+            status: "True".into(),
+            ..Default::default()
+        };
+        let c = pod_scheduled_condition(&scheduled, now.clone(), Some(1));
+        assert_eq!(
+            (c.status.as_str(), c.reason.as_str(), c.message.as_str()),
+            ("True", "Scheduled", "")
+        );
+        assert_eq!(c.last_transition_time, now);
+    }
 }

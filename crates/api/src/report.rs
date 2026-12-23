@@ -247,7 +247,10 @@ impl FromStr for Version {
         let pkgver = &s[pkgver_start..pkgrel_dash];
         let pkgrel = &s[pkgrel_dash + 1..];
         // makepkg: pkgver has no colons, slashes, hyphens or whitespace.
-        let pkgver_ok = !pkgver.is_empty() && pkgver.bytes().all(|b| b.is_ascii_graphic() && !b":/-".contains(&b));
+        let pkgver_ok = !pkgver.is_empty()
+            && pkgver
+                .chars()
+                .all(|c| !c.is_whitespace() && !c.is_control() && !":/-".contains(c));
         // makepkg: pkgrel is integer[.integer].
         let pkgrel_ok = pkgrel.split('.').all(is_digits) && pkgrel.split('.').count() <= 2;
         if pkgver_ok && pkgrel_ok {
@@ -379,6 +382,13 @@ mod tests {
             (v.epoch(), v.pkgver(), v.pkgrel()),
             (Some("1"), "6.1.0.r10.gabc_d+e", "1.1")
         );
+    }
+
+    #[test]
+    fn accepts_non_ascii_pkgver() {
+        let report = Report::parse("foo 1.0β-1\n").unwrap();
+        assert_eq!(report.get("foo").unwrap().pkgver(), "1.0β");
+        assert_eq!(report.to_string(), "foo 1.0β-1\n");
     }
 
     #[test]

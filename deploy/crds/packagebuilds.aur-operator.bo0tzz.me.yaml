@@ -123,7 +123,7 @@ spec:
                   type: object
                 type: array
               conditions:
-                description: "`PodScheduled`, copied from the build pod."
+                description: "`PodScheduled`, mirrored from the build pod with [`pod_scheduled_condition`]."
                 items:
                   description: >-
                     Condition contains details for one aspect of the current state of this API
