@@ -68,7 +68,10 @@ Patch these in your overlay:
   - uploads of failed builds, until the hourly cleanup removes them.
 
 The PVC is `ReadWriteOnce` and mounted only by the publisher. For that
-reason the publisher runs as one replica with the `Recreate` strategy.
+reason the publisher runs as one replica with the `Recreate` strategy. It
+sets no `storageClassName`, so it needs a default StorageClass that can
+provision `ReadWriteOnce` volumes. Otherwise set `storageClassName` in your
+overlay, or create a matching PersistentVolume.
 
 ### Build logs
 

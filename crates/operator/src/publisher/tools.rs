@@ -18,7 +18,7 @@ pub trait RepoTools: Send + Sync + 'static {
 
 /// gpg and repo-add with a key in a private `GNUPGHOME`.
 pub struct Gpg {
-    home: PathBuf,
+    home: tempfile::TempDir,
     fingerprint: String,
 }
 
@@ -36,17 +36,14 @@ fn check(what: &str, out: Output) -> anyhow::Result<Output> {
 
 impl Gpg {
     /// Imports the secret key in `key_file` (armored or binary, without a
-    /// passphrase) into a fresh keyring at `home`.
-    pub async fn import(home: &Path, key_file: &Path) -> anyhow::Result<Gpg> {
-        tokio::fs::create_dir_all(home).await?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700)).await?;
-        }
+    /// passphrase) into a new keyring in `parent`, which lives as long as the `Gpg`.
+    pub async fn import(parent: &Path, key_file: &Path) -> anyhow::Result<Gpg> {
+        tokio::fs::create_dir_all(parent).await?;
+        let home = tempfile::Builder::new().prefix("keyring-").tempdir_in(parent)?;
+        let dir = home.path();
         let gpg = |args: &[&str]| {
             let mut c = Command::new("gpg");
-            c.arg("--batch").arg("--homedir").arg(home).args(args);
+            c.arg("--batch").arg("--homedir").arg(dir).args(args);
             c
         };
         let out = gpg(&["--import"]).arg(key_file).output().await.context("running gpg")?;
@@ -64,7 +61,7 @@ impl Gpg {
             );
         };
         Ok(Gpg {
-            home: home.to_owned(),
+            home,
             fingerprint: fingerprint.clone(),
         })
     }
@@ -83,6 +80,11 @@ impl Gpg {
         key
     }
 
+    #[cfg(test)]
+    pub fn home(&self) -> &Path {
+        self.home.path()
+    }
+
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
@@ -92,7 +94,7 @@ impl Gpg {
         let out = Command::new("gpg")
             .arg("--batch")
             .arg("--homedir")
-            .arg(&self.home)
+            .arg(self.home.path())
             .args(["--armor", "--export", &self.fingerprint])
             .output()
             .await?;
@@ -104,7 +106,7 @@ impl Gpg {
         let out = Command::new("gpg")
             .arg("--batch")
             .arg("--homedir")
-            .arg(&self.home)
+            .arg(self.home.path())
             .args(["--with-colons", "--show-keys"])
             .arg(file)
             .output()
@@ -170,7 +172,7 @@ impl RepoTools for Gpg {
             .arg("--batch")
             .arg("--yes")
             .arg("--homedir")
-            .arg(&self.home)
+            .arg(self.home.path())
             .args([
                 "--local-user",
                 &self.fingerprint,
@@ -190,7 +192,7 @@ impl RepoTools for Gpg {
 
     async fn repo_add(&self, db: &Path, packages: &[PathBuf]) -> anyhow::Result<()> {
         let out = Command::new("repo-add")
-            .env("GNUPGHOME", &self.home)
+            .env("GNUPGHOME", self.home.path())
             .args(["--sign", "--key", &self.fingerprint, "--nocolor"])
             .arg(db)
             .args(packages)

@@ -785,15 +785,16 @@ mod real_tools {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let import_new = |name: &'static str| {
-            let dir = dir.path().to_owned();
+        let gnupg = dir.path().join("gnupg");
+        let new_key = |name: &str| {
+            let key_file = dir.path().join(format!("{name}.asc"));
             async move {
-                let key_file = dir.join(format!("{name}.asc"));
                 std::fs::write(&key_file, Gpg::generate("aur-operator test").await.unwrap()).unwrap();
-                Gpg::import(&dir.join(name), &key_file).await.unwrap()
+                key_file
             }
         };
-        let tools = import_new("home").await;
+        let key = new_key("signing").await;
+        let tools = Gpg::import(&gnupg, &key).await.unwrap();
 
         let file = dir.path().join("file");
         std::fs::write(&file, "signed").unwrap();
@@ -801,7 +802,7 @@ mod real_tools {
         let out = Command::new("gpg")
             .arg("--batch")
             .arg("--homedir")
-            .arg(dir.path().join("home"))
+            .arg(tools.home())
             .arg("--verify")
             .arg(dir.path().join("file.sig"))
             .arg(&file)
@@ -813,12 +814,19 @@ mod real_tools {
         signing_key::check_matches_published(&tools, &published).await.unwrap();
         std::fs::write(&published, tools.export_public().await.unwrap()).unwrap();
         signing_key::check_matches_published(&tools, &published).await.unwrap();
-        let other = import_new("other").await;
+
+        // A restarted container keeps its emptyDir: a wrong key, then the right one again.
+        let other = Gpg::import(&gnupg, &new_key("other").await).await.unwrap();
         let err = signing_key::check_matches_published(&other, &published)
             .await
             .unwrap_err()
             .to_string();
         assert!(err.contains(tools.fingerprint()), "{err}");
+        let restored = Gpg::import(&gnupg, &key).await.unwrap();
+        assert_eq!(restored.fingerprint(), tools.fingerprint());
+        signing_key::check_matches_published(&restored, &published)
+            .await
+            .unwrap();
     }
 }
 

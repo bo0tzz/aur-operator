@@ -58,7 +58,7 @@ struct PublisherArgs {
         default_value = "aur-operator-signing-key"
     )]
     signing_key_secret: String,
-    /// Where to keep the keyring. It is rebuilt from the key at every start.
+    /// Where to keep the keyring. Each start makes a new one in it, from the key.
     #[arg(long, env = "PUBLISHER_GNUPGHOME", default_value = "/tmp/aur-operator-gnupg")]
     gnupg_home: PathBuf,
     /// The public base URL, shown in /setup. Default: https:// and the request's Host.
