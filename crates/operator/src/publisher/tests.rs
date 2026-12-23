@@ -765,16 +765,12 @@ mod real_tools {
         let pkg = repo.join("paru-2.0.4-1-x86_64.pkg.tar.zst");
         write_package(&pkg, &pkginfo("paru", "paru", "2.0.4-1", "x86_64"));
         tools.sign(&pkg).await.unwrap();
-        let verify = Command::new("gpg")
-            .arg("--batch")
-            .arg("--homedir")
-            .arg(dir.path().join("home"))
-            .arg("--verify")
-            .arg(repo.join("paru-2.0.4-1-x86_64.pkg.tar.zst.sig"))
-            .arg(&pkg)
-            .output()
+        let (public, _) = SignedPublicKey::from_string(&tools.export_public().await.unwrap()).unwrap();
+        let sig = std::fs::read(repo.join("paru-2.0.4-1-x86_64.pkg.tar.zst.sig")).unwrap();
+        DetachedSignature::from_bytes(&sig[..])
+            .unwrap()
+            .verify(&public, &std::fs::read(&pkg).unwrap())
             .unwrap();
-        assert!(verify.status.success(), "{}", String::from_utf8_lossy(&verify.stderr));
 
         tools.repo_add(&db, std::slice::from_ref(&pkg)).await.unwrap();
         let listing = Command::new("bsdtar").arg("-tf").arg(&db).output().unwrap();
