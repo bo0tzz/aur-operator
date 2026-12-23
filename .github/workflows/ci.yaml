@@ -26,3 +26,19 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo test --workspace --locked
       - run: cargo test --locked -p aur-operator real_tools -- --nocapture 2>&1 | tee real-tools.log && ! grep -q skipped real-tools.log
+
+  image:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/aur-operator
+    steps:
+      - uses: actions/checkout@v7
+      - run: podman build -f images/operator/Containerfile -t "$IMAGE:latest" -t "$IMAGE:sha-${GITHUB_SHA::12}" .
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          podman login ghcr.io -u "${{ github.actor }}" --password-stdin <<<"${{ secrets.GITHUB_TOKEN }}"
+          podman push "$IMAGE:latest"
+          podman push "$IMAGE:sha-${GITHUB_SHA::12}"

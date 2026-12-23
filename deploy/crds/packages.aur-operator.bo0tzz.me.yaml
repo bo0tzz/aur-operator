@@ -261,6 +261,7 @@ spec:
                       enum:
                       - PackageSet
                       - Package
+                      - Operator
                       type: string
                     name:
                       type: string

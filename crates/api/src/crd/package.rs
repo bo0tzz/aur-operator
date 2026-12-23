@@ -108,6 +108,9 @@ pub enum WantedByKind {
     PackageSet,
     /// Another wanted Package depends on it.
     Package,
+    /// The operator itself: built-in packages such as `aur-operator-reporter`,
+    /// which every profile's repo always contains.
+    Operator,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -1,0 +1,78 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: aur-operator-controller
+---
+# The build pods' identity. It has no RBAC: its only use is the projected
+# upload token the publisher checks with a TokenReview.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: aur-operator-builder
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: aur-operator-controller
+rules:
+  - apiGroups: [aur-operator.bo0tzz.me]
+    resources: [packagesets, packagesources, packages, packagebuilds]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [aur-operator.bo0tzz.me]
+    resources: [packagesets/status, packages/status, packagebuilds/status]
+    verbs: [get, update, patch]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, list, watch, create, delete]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, create, update, patch]
+  # The host token hashes: read by intake, written by `aur-operator add-host`.
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [aur-operator-hosts]
+    verbs: [get, update]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [events.k8s.io]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: aur-operator-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: aur-operator-controller
+subjects:
+  - kind: ServiceAccount
+    name: aur-operator-controller
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: aur-operator-controller
+rules:
+  - apiGroups: [aur-operator.bo0tzz.me]
+    resources: [buildprofiles]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: aur-operator-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: aur-operator-controller
+subjects:
+  - kind: ServiceAccount
+    name: aur-operator-controller
+    namespace: aur-operator
