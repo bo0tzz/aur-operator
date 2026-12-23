@@ -14,17 +14,21 @@ use super::tools::{Gpg, public_key_fingerprint};
 pub const SECRET_DATA_KEY: &str = "signing-key.asc";
 
 /// Returns the armored key from Secret `name`. Without the Secret, generates a
-/// key and creates the Secret, unless `published_key` exists: then the repo is
+/// key and creates the Secret, unless `repo_root` has contents: then the repo is
 /// already signed with a key that would be lost.
-pub async fn load_or_create(secrets: &Api<Secret>, name: &str, published_key: &Path) -> anyhow::Result<String> {
+pub async fn load_or_create(secrets: &Api<Secret>, name: &str, repo_root: &Path) -> anyhow::Result<String> {
     if let Some(secret) = secrets.get_opt(name).await.context("reading the signing key Secret")? {
         return key_from(&secret, name);
     }
-    if tokio::fs::try_exists(published_key).await? {
+    if has_contents(repo_root).await? {
+        // Another publisher may have created the Secret and published since the first read.
+        if let Some(secret) = secrets.get_opt(name).await.context("reading the signing key Secret")? {
+            return key_from(&secret, name);
+        }
         bail!(
-            "Secret {name} is missing, but the repo was signed before ({} exists). \
-             Restore the Secret, or delete the repo directory on the volume to rebuild everything with a new key",
-            published_key.display()
+            "Secret {name} is missing, but the repo was signed before ({} has contents). \
+             Restore the Secret, or delete that directory on the volume to rebuild everything with a new key",
+            repo_root.display()
         );
     }
     let key = Gpg::generate("aur-operator").context("generating a signing key")?;
@@ -70,4 +74,28 @@ fn key_from(secret: &Secret, name: &str) -> anyhow::Result<String> {
         bail!("Secret {name} has no {SECRET_DATA_KEY}");
     };
     String::from_utf8(bytes.clone()).with_context(|| format!("Secret {name}: {SECRET_DATA_KEY} is not text"))
+}
+
+async fn has_contents(dir: &Path) -> anyhow::Result<bool> {
+    match tokio::fs::read_dir(dir).await {
+        Ok(mut entries) => Ok(entries.next_entry().await?.is_some()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("reading {}", dir.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_repo_with_any_file_has_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        assert!(!has_contents(&repo).await.unwrap());
+        std::fs::create_dir(&repo).unwrap();
+        assert!(!has_contents(&repo).await.unwrap());
+        std::fs::create_dir(repo.join("x86-64")).unwrap();
+        assert!(has_contents(&repo).await.unwrap());
+    }
 }

@@ -98,7 +98,7 @@ async fn run_publisher(args: PublisherArgs) -> anyhow::Result<()> {
         Some(file) => Gpg::import(&args.gnupg_home, file).await,
         None => {
             let secrets = kube::Api::namespaced(client.clone(), &namespace);
-            let key = signing_key::load_or_create(&secrets, &args.signing_key_secret, &store.key_path()).await?;
+            let key = signing_key::load_or_create(&secrets, &args.signing_key_secret, &store.repo_root()).await?;
             tokio::fs::create_dir_all(&args.gnupg_home).await?;
             let mut file = tempfile::NamedTempFile::new_in(&args.gnupg_home)?;
             std::io::Write::write_all(&mut file, key.as_bytes())?;

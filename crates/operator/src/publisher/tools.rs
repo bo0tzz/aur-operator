@@ -41,7 +41,10 @@ impl Gpg {
     /// passphrase) into a new keyring in `parent`, which lives as long as the `Gpg`.
     pub async fn import(parent: &Path, key_file: &Path) -> anyhow::Result<Gpg> {
         tokio::fs::create_dir_all(parent).await?;
-        let home = tempfile::Builder::new().prefix("keyring-").tempdir_in(parent)?;
+        let home = tempfile::Builder::new()
+            .prefix("keyring-")
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir_in(parent)?;
         let dir = home.path();
         let gpg = |args: &[&str]| {
             let mut c = Command::new("gpg");
