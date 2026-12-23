@@ -857,3 +857,21 @@ async fn repairs_a_split_build_with_one_file_missing() {
     e.p.finish(&up, succeeded(&["a", "b"])).await.unwrap();
     assert!(e.package("znver4.paru").status.unwrap().published.is_some());
 }
+
+#[tokio::test]
+async fn a_late_authorization_failure_keeps_the_build_and_its_uploads() {
+    let e = env();
+    let up = e.uploader("znver4.paru.7", "znver4.paru.7-a").await;
+    e.upload(&up, "a", &pkginfo("paru", "paru", "2.0.4-1", "x86_64")).await;
+    // The check at the start of finish passes; the one before repo-add fails.
+    *e.p.cluster.review_budget.lock().unwrap() = Some(1);
+    let err = e.p.finish(&up, succeeded(&["a"])).await.unwrap_err();
+    assert!(matches!(err, PublishError::Unavailable(_)), "{err}");
+    assert_eq!(e.build("znver4.paru.7").status.unwrap().phase, Phase::Running);
+    assert!(e.p.tools.repo_adds.lock().unwrap().is_empty());
+    assert!(!e.repo().join("paru-2.0.4-1-x86_64.pkg.tar.zst").exists());
+
+    *e.p.cluster.review_budget.lock().unwrap() = None;
+    e.p.finish(&up, succeeded(&["a"])).await.unwrap();
+    assert_eq!(e.build("znver4.paru.7").status.unwrap().phase, Phase::Succeeded);
+}

@@ -69,6 +69,10 @@ impl IntoResponse for PublishError {
         match self {
             PublishError::Rejected(m) => text(StatusCode::UNPROCESSABLE_ENTITY, format!("rejected: {m}")),
             PublishError::Forbidden(m) => text(StatusCode::FORBIDDEN, format!("forbidden: {m}")),
+            PublishError::Unavailable(e) => {
+                tracing::error!("authorizing finish: {e:#}");
+                text(StatusCode::SERVICE_UNAVAILABLE, "authorization check failed, retry")
+            }
             PublishError::Internal(e) => {
                 tracing::error!("publishing: {e:#}");
                 text(StatusCode::INTERNAL_SERVER_ERROR, format!("publishing failed: {e:#}"))

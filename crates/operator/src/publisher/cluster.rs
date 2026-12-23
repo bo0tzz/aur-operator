@@ -177,6 +177,8 @@ pub mod fake {
         pub conflicts: Mutex<u32>,
         /// Fail the next this many Package status writes.
         pub package_write_failures: Mutex<u32>,
+        /// When set, this many more token reviews succeed; later ones fail.
+        pub review_budget: Mutex<Option<u32>>,
         pub config_maps: Mutex<HashMap<String, BTreeMap<String, String>>>,
     }
 
@@ -223,6 +225,12 @@ pub mod fake {
 
     impl Cluster for FakeCluster {
         async fn review_token(&self, token: &str) -> anyhow::Result<TokenReviewStatus> {
+            if let Some(n) = self.review_budget.lock().unwrap().as_mut() {
+                if *n == 0 {
+                    anyhow::bail!("API unavailable");
+                }
+                *n -= 1;
+            }
             Ok(self.tokens.lock().unwrap().get(token).cloned().unwrap_or_default())
         }
         async fn pod(&self, name: &str) -> anyhow::Result<Option<Pod>> {

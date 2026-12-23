@@ -75,6 +75,10 @@ pub enum PublishError {
     /// The upload may no longer commit (checked again under the lock).
     #[error("forbidden: {0}")]
     Forbidden(String),
+    /// Checking the upload's authorization failed, e.g. the API server is
+    /// unreachable; the build may retry.
+    #[error("authorization check failed: {0:#}")]
+    Unavailable(anyhow::Error),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -197,6 +201,9 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                         self.record_success(&up.build, &artifacts, &version).await?;
                         Ok(artifacts)
                     }
+                    // Not this build's fault: leave it and every upload for a
+                    // retry or for the replacement pod.
+                    Err(e @ (PublishError::Forbidden(_) | PublishError::Unavailable(_))) => return Err(e),
                     Err(e) => {
                         let message = match &e {
                             PublishError::Rejected(m) => format!("rejected: {m}"),
@@ -227,7 +234,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         auth::authorize(&self.cluster, &self.config.namespace, &up.token, build_name(&up.build))
             .await
             .map_err(|e| match e {
-                auth::AuthError::Internal(e) => PublishError::Internal(e),
+                auth::AuthError::Internal(e) => PublishError::Unavailable(e),
                 e => PublishError::Forbidden(e.to_string()),
             })
     }
