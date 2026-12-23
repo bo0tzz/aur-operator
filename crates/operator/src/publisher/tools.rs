@@ -69,6 +69,20 @@ impl Gpg {
         })
     }
 
+    /// Generates a new ed25519 signing key without a passphrase, in a
+    /// throwaway keyring, and returns it as an armored secret key.
+    pub async fn generate(user_id: &str) -> anyhow::Result<String> {
+        let home = tempfile::tempdir()?;
+        let key = generate_in(home.path(), user_id).await;
+        let _ = Command::new("gpgconf")
+            .arg("--homedir")
+            .arg(home.path())
+            .args(["--kill", "gpg-agent"])
+            .output()
+            .await;
+        key
+    }
+
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
@@ -84,6 +98,32 @@ impl Gpg {
             .await?;
         Ok(String::from_utf8(check("gpg --export", out)?.stdout)?)
     }
+}
+
+async fn generate_in(home: &Path, user_id: &str) -> anyhow::Result<String> {
+    let gpg = |args: &[&str]| {
+        let mut c = Command::new("gpg");
+        c.arg("--batch").arg("--homedir").arg(home).args(args);
+        c
+    };
+    let out = gpg(&[
+        "--passphrase",
+        "",
+        "--quick-gen-key",
+        user_id,
+        "ed25519",
+        "sign",
+        "never",
+    ])
+    .output()
+    .await
+    .context("running gpg")?;
+    check("gpg --quick-gen-key", out)?;
+    let out = gpg(&["--armor", "--export-secret-keys"])
+        .output()
+        .await
+        .context("running gpg")?;
+    Ok(String::from_utf8(check("gpg --export-secret-keys", out)?.stdout)?)
 }
 
 /// The primary secret keys' fingerprints in `gpg --with-colons` output: each

@@ -5,6 +5,7 @@ pub mod auth;
 pub mod cluster;
 pub mod http;
 pub mod pkginfo;
+pub mod signing_key;
 pub mod store;
 pub mod tools;
 pub mod vercmp;

@@ -30,8 +30,6 @@ spec:
           image: ghcr.io/bo0tzz/aur-operator:latest
           args: [publisher]
           env:
-            - name: PUBLISHER_SIGNING_KEY
-              value: /secrets/signing-key/signing-key.asc
             - name: PUBLISHER_BASE_URL
               value: https://aur.example.com
           ports:
@@ -44,9 +42,6 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
-            - name: signing-key
-              mountPath: /secrets/signing-key
-              readOnly: true
             - name: tmp
               mountPath: /tmp
           securityContext:
@@ -64,10 +59,6 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: aur-operator-publisher
-        - name: signing-key
-          secret:
-            secretName: aur-operator-signing-key
-            defaultMode: 0440
         - name: tmp
           emptyDir: {}
 ---

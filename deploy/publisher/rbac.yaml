@@ -30,6 +30,13 @@ rules:
     resources: [configmaps]
     resourceNames: [aur-operator-repo-key]
     verbs: [get, patch]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [aur-operator-signing-key]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

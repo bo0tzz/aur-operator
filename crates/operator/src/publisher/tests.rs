@@ -776,6 +776,20 @@ mod real_tools {
         assert!(listing.contains("paru-2.0.4-1/desc"), "{listing}");
         assert!(repo.join("aur-operator.files.sig").exists());
     }
+
+    #[tokio::test]
+    async fn generated_key_imports() {
+        if !have("gpg") {
+            eprintln!("skipped: gpg is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let key = Gpg::generate("aur-operator test").await.unwrap();
+        let key_file = dir.path().join("key.asc");
+        std::fs::write(&key_file, key).unwrap();
+        let tools = Gpg::import(&dir.path().join("home"), &key_file).await.unwrap();
+        assert_eq!(tools.fingerprint().len(), 40);
+    }
 }
 
 #[tokio::test]

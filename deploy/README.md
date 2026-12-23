@@ -5,12 +5,12 @@ Everything runs in the namespace `aur-operator`. The publisher's route is an
 listener for the repo's hostname. If that Gateway is in another namespace,
 its listener's `allowedRoutes.namespaces` must admit `aur-operator`.
 
-1. Create the namespace and the publisher's signing key Secret (see below).
-2. Create a kustomize overlay of `deploy/publisher` for your cluster (see
+1. Create a kustomize overlay of `deploy/publisher` for your cluster (see
    below).
-3. Apply everything:
+2. Apply everything:
 
    ```sh
+   kubectl create namespace aur-operator
    kubectl apply -f deploy/crds
    kubectl apply -k deploy/profiles
    kubectl apply -k deploy/controller
@@ -23,28 +23,24 @@ The publisher signs builds and serves the pacman repo.
 
 ### Signing key
 
-The publisher needs one secret key without a passphrase. It imports the key
-into a new keyring at every start. Generate the key on a trusted machine, in
-a private throwaway directory:
+The publisher creates its own signing key. On its first start it generates
+an ed25519 key without a passphrase and stores it in the Secret
+`aur-operator-signing-key`. After that it reads the key from that Secret.
+The publisher serves the public key at `/repo/key.asc`. `/setup` shows its
+fingerprint and the commands that add it to pacman's keyring.
 
-```sh
-kubectl create namespace aur-operator
-umask 077
-dir=$(mktemp -d)
-export GNUPGHOME=$dir/gnupg
-mkdir "$GNUPGHOME"
-gpg --batch --passphrase '' --quick-gen-key 'aur-operator <aur@example.com>' ed25519 sign never
-gpg --armor --export-secret-keys > "$dir/signing-key.asc"
-kubectl -n aur-operator create secret generic aur-operator-signing-key \
-  --from-file=signing-key.asc="$dir/signing-key.asc"
-rm -rf "$dir"
-unset GNUPGHOME
-```
+The Secret is the only copy of the key. Include it in your cluster backups.
+If the Secret is lost but the volume still holds a signed repo, the
+publisher does not start. Then do one of these:
 
-The file must hold exactly one secret key, or the publisher does not start.
-Keep a backup of the key elsewhere. The publisher serves the public key at
-`/repo/key.asc`. `/setup` shows its fingerprint and the commands that add it
-to pacman's keyring.
+- Restore the Secret.
+- Delete `/data/repo` on the volume. The publisher then generates a new key,
+  and every package is built again. Each host must run the `pacman-key`
+  commands from `/setup` again.
+
+To use a key of your own, create the Secret before the first start, with
+the armored secret key under `signing-key.asc`. It must hold exactly one
+secret key, without a passphrase.
 
 The key cannot be rotated in place. Builders trust only the current key, so
 databases and packages signed with the old key would fail in builds.
