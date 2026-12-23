@@ -21,6 +21,7 @@ pub fn send(target: &Target, report: &Report) -> Result<String> {
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(Duration::from_secs(30)))
         .http_status_as_error(false)
+        .max_redirects(0)
         .user_agent(concat!("aur-operator-report/", env!("CARGO_PKG_VERSION")))
         .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
         .build()
@@ -34,11 +35,11 @@ pub fn send(target: &Target, report: &Report) -> Result<String> {
         .content_type("text/plain; charset=utf-8")
         .send(report.to_string())?;
     let status = response.status();
-    let body = response.body_mut().read_to_string().unwrap_or_default();
     if !status.is_success() {
+        let body = response.body_mut().read_to_string().unwrap_or_default();
         bail!("{url} answered {status}: {}", body.trim());
     }
-    Ok(body)
+    Ok(response.body_mut().read_to_string()?)
 }
 
 #[cfg(test)]

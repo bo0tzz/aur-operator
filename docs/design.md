@@ -193,6 +193,8 @@ needs nothing from the AUR:
    # host = "shiva"          # default: the host name up to its first dot
    # repo = "aur-operator"   # the repo's section in pacman.conf
    ```
+4. Send the first report with `sudo aur-operator-report`. The install ran the
+   hook before the config existed, and editing the config doesn't run pacman.
 
 The publisher serves these steps, with the right URL and key filled in, at
 `/setup`.

@@ -222,6 +222,11 @@ sudo pacman -Sy aur-operator-reporter
 server = "{base}"
 token = "<token>"
 profile = "{profile}"
+
+# 5. Send the first report. After this, pacman sends one after every
+#    transaction.
+
+sudo aur-operator-report
 "#
     )
 }

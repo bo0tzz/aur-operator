@@ -2,9 +2,10 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use aur_operator_api::report::is_valid_host;
 use serde::Deserialize;
+use ureq::http::Uri;
 
 pub const DEFAULT_PATH: &str = "/etc/aur-operator/reporter.conf";
 
@@ -33,7 +34,14 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let config: Config = toml::from_str(text)?;
+        // toml's Display quotes the offending line, which can be the token.
+        let config: Config = toml::from_str(text).map_err(|e| {
+            let line = e.span().map(|s| text[..s.start].matches('\n').count() + 1);
+            match line {
+                Some(line) => anyhow!("line {line}: {}", e.message().trim()),
+                None => anyhow!("{}", e.message().trim()),
+            }
+        })?;
         for (key, value) in [
             ("server", &config.server),
             ("token", &config.token),
@@ -42,6 +50,9 @@ impl Config {
             if value.trim().is_empty() {
                 bail!("{key} is empty");
             }
+        }
+        if !is_safe_server(&config.server) {
+            bail!("server must be an https:// URL (http:// only for localhost)");
         }
         Ok(config)
     }
@@ -62,6 +73,18 @@ fn system_host() -> Result<String> {
     let name = nix::unistd::gethostname().context("reading the host name")?;
     let name = name.to_string_lossy();
     Ok(name.split('.').next().unwrap_or_default().to_ascii_lowercase())
+}
+
+/// The token goes in every request, so only loopback may go without TLS.
+fn is_safe_server(server: &str) -> bool {
+    let Ok(uri) = server.parse::<Uri>() else {
+        return false;
+    };
+    match uri.scheme_str() {
+        Some("https") => uri.host().is_some(),
+        Some("http") => matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -123,6 +146,36 @@ repo = "mine"
                 repo: default_repo(),
             };
             assert!(config.host().is_err(), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn keeps_the_token_out_of_syntax_errors() {
+        let err = Config::parse("server = \"https://x\"\ntoken = hunter2secret\nprofile = \"p\"\n").unwrap_err();
+        let shown = format!("{err:#}");
+        assert!(shown.starts_with("line 2: "), "{shown}");
+        assert!(!shown.contains("hunter2secret"), "{shown}");
+    }
+
+    #[test]
+    fn refuses_plain_http_except_to_loopback() {
+        let config = |server: &str| Config::parse(&format!("server = \"{server}\"\ntoken = \"t\"\nprofile = \"p\"\n"));
+        for server in [
+            "https://aur.example.com",
+            "http://127.0.0.1:9",
+            "http://localhost/",
+            "http://[::1]:8080",
+        ] {
+            assert!(config(server).is_ok(), "{server}");
+        }
+        for server in [
+            "http://aur.example.com",
+            "http://127.0.0.1.example.com",
+            "aur.example.com",
+            "ftp://x",
+            "https://",
+        ] {
+            assert!(config(server).is_err(), "{server}");
         }
     }
 }

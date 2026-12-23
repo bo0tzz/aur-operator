@@ -9,6 +9,7 @@ url="https://github.com/bo0tzz/aur-operator"
 license=(AGPL-3.0-only)
 depends=(pacman glibc gcc-libs ca-certificates)
 makedepends=(cargo)
+options=(!debug)
 backup=(etc/aur-operator/reporter.conf)
 source=(aur-operator-report.hook reporter.conf)
 sha256sums=('cb7595722ac12777162de291a09b3fbca8d082a115f96f7a952c3cdb0c36dd8b'

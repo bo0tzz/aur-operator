@@ -7,6 +7,7 @@
 //! old one would stop reporting until it was rebuilt.
 
 use std::collections::HashSet;
+use std::process::Output;
 
 use anyhow::{Context, Result, bail};
 use aur_operator_api::report::Report;
@@ -19,10 +20,24 @@ pub fn collect(repo: &str) -> Result<Report> {
 }
 
 fn pacman(op: &str) -> Result<String> {
-    cmd("pacman", [op])
+    let output = cmd("pacman", [op])
         .env("LC_ALL", "C")
-        .read()
-        .with_context(|| format!("running pacman {op}"))
+        .stdout_capture()
+        .stderr_capture()
+        .unchecked()
+        .run()
+        .with_context(|| format!("running pacman {op}"))?;
+    checked(op, output)
+}
+
+/// pacman exits 0 when it can't read a sync database and lists the others,
+/// so anything on stderr counts as a failure.
+fn checked(op: &str, output: Output) -> Result<String> {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() || !stderr.trim().is_empty() {
+        bail!("pacman {op} failed ({}): {}", output.status, stderr.trim());
+    }
+    String::from_utf8(output.stdout).with_context(|| format!("reading pacman {op}"))
 }
 
 /// `installed` is `pacman -Q`'s output, `sync` is `pacman -Sl`'s.
@@ -116,5 +131,30 @@ aur-operator paru 2.2.1-1
     fn refuses_output_it_cannot_read() {
         assert!(aur_packages("paru\n", "", "aur-operator").is_err());
         assert!(aur_packages(INSTALLED, "core\n", "aur-operator").is_err());
+    }
+
+    fn output(code: i32, stdout: &str, stderr: &str) -> Output {
+        use std::os::unix::process::ExitStatusExt;
+        Output {
+            status: ExitStatusExt::from_raw(code << 8),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    #[test]
+    fn refuses_a_listing_with_a_missing_database() {
+        let partial = output(
+            0,
+            "core glibc 2.42+r17+gd7274d718e6f-1\n",
+            "warning: database file for 'aur-operator' does not exist (use '-Sy' to download)\n",
+        );
+        let err = checked("-Sl", partial).unwrap_err().to_string();
+        assert!(err.contains("database file for 'aur-operator'"), "{err}");
+        assert!(checked("-Q", output(1, "", "")).is_err());
+        assert_eq!(
+            checked("-Q", output(0, "paru 2.0.4-1\n", "")).unwrap(),
+            "paru 2.0.4-1\n"
+        );
     }
 }
