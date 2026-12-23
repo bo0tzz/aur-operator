@@ -5,10 +5,7 @@ metadata:
   labels:
     app.kubernetes.io/name: aur-operator-controller
 spec:
-  # One instance: the loops don't elect a leader.
-  replicas: 1
-  strategy:
-    type: Recreate
+  replicas: 2
   selector:
     matchLabels:
       app.kubernetes.io/name: aur-operator-controller
@@ -60,7 +57,6 @@ spec:
             limits:
               memory: 512Mi
       volumes:
-        # Sync databases and clones; rebuilt after a restart.
         - name: state
           emptyDir: {}
 ---
@@ -80,3 +76,13 @@ spec:
     - name: metrics
       port: 9090
       targetPort: metrics
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: aur-operator-controller
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aur-operator-controller

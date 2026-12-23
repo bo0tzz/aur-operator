@@ -7,12 +7,16 @@
 //! - the reconciler ([`Reconciler`]) runs on any change and every few
 //!   seconds: it writes the profiles' ConfigMaps, moves builds along with
 //!   their Jobs, sets the Packages' conditions, and starts due builds.
+//!
+//! Every replica runs the watches and intake; only the holder of the Lease
+//! ([`leader`]) runs the loops.
 
 pub mod builds;
 pub mod cli;
 pub mod deps;
 pub mod git;
 pub mod job;
+pub mod leader;
 pub mod metrics;
 pub mod plan;
 pub mod planner;
@@ -40,6 +44,7 @@ use kube::{Client, Resource, ResourceExt};
 use tokio::sync::Notify;
 
 use self::job::{JobConfig, build_job, profile_config};
+use self::leader::Elector;
 use self::metrics::Metrics;
 use self::planner::Planner;
 use self::schedule::{Decision, Retries, conditions, decide, is_terminal, new_build, next_build_number, phase, prune};
@@ -92,7 +97,8 @@ pub struct Controller {
     metrics: Metrics,
 }
 
-/// Starts the watches and both loops. Returns when one of them fails.
+/// Starts the watches, waits for the Lease, then runs both loops. Returns
+/// when one of them fails or the Lease is lost; the pod then restarts.
 pub async fn run(
     client: Client,
     namespace: String,
@@ -151,7 +157,7 @@ pub async fn run(
         w6.boxed(),
         w7.boxed(),
     ]);
-    let watches = tokio::spawn(watches.for_each(|_| async {}));
+    let mut watches = tokio::spawn(watches.for_each(|_| async {}));
 
     let stores = Stores {
         sets,
@@ -172,6 +178,16 @@ pub async fn run(
     stores.pods.wait_until_ready().await.context(ready)?;
     tracing::info!("watches ready");
     let _ = stores_tx.send(Some(stores.clone()));
+
+    let identity = std::env::var("POD_NAME").unwrap_or_else(|_| format!("aur-operator-{}", std::process::id()));
+    let elector = Elector::new(client.clone(), &namespace, identity);
+    tokio::select! {
+        r = &mut watches => {
+            r.context("the watches stopped")?;
+            anyhow::bail!("the watches stopped");
+        }
+        r = elector.acquire() => r?,
+    }
 
     let controller = Arc::new(Controller {
         recorder: Recorder::new(
@@ -217,6 +233,7 @@ pub async fn run(
 
     tokio::select! {
         r = watches => r.context("the watches stopped")?,
+        e = elector.hold() => return Err(e),
         r = planning => r.context("the planner stopped")?,
         r = reconciling => r.context("the reconciler stopped")?,
     }

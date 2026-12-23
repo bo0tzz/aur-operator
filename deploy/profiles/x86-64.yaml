@@ -1,5 +1,3 @@
-# The default profile: Arch's own flags, so its packages match what the
-# official repos would build, on any x86_64 node. Tuned profiles are opt-in.
 apiVersion: aur-operator.bo0tzz.me/v1alpha1
 kind: BuildProfile
 metadata:

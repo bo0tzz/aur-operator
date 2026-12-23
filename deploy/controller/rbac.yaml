@@ -3,8 +3,6 @@ kind: ServiceAccount
 metadata:
   name: aur-operator-controller
 ---
-# The build pods' identity. It has no RBAC: its only use is the projected
-# upload token the publisher checks with a TokenReview.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -31,7 +29,6 @@ rules:
   - apiGroups: [""]
     resources: [configmaps]
     verbs: [get, create, update, patch]
-  # The host token hashes: read by intake, written by `aur-operator add-host`.
   - apiGroups: [""]
     resources: [secrets]
     resourceNames: [aur-operator-hosts]
@@ -42,6 +39,13 @@ rules:
   - apiGroups: [events.k8s.io]
     resources: [events]
     verbs: [create, patch]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [aur-operator-controller]
+    verbs: [get, update]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

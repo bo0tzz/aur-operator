@@ -66,7 +66,10 @@ Intake, controller and publisher are modules of one binary (`aur-operator`),
 run as two Deployments: `aur-operator controller` (intake and controller) and
 `aur-operator publisher`. They talk only through the CRDs and HTTP contracts
 below. The controller passes the publisher's in-cluster URL (its Service) to
-build Jobs, which upload there and install from its repo.
+build Jobs, which upload there and install from its repo. The controller
+Deployment can run several replicas: each serves intake, and the holder of
+the Lease `aur-operator-controller` runs the planner and reconciler. A
+replica that loses the Lease exits and restarts.
 
 ## 1. Report
 
