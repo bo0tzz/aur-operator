@@ -286,12 +286,18 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                 .await
                 .context("creating publishing directory")?;
         }
-        match tokio::fs::rename(self.store.staging_dir(build_name(&up.build), &up.pod_uid), frozen).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(reject("nothing was uploaded"));
-            }
-            Err(e) => return Err(anyhow::Error::from(e).context("taking the uploads").into()),
+        // After an interrupted finish (e.g. a restart), the uploads are still
+        // in `frozen`; newer uploads in staging replace them.
+        let upload_dir = self.store.staging_dir(build_name(&up.build), &up.pod_uid);
+        if tokio::fs::try_exists(&upload_dir).await.unwrap_or(false) {
+            remove_dir_if_exists(frozen)
+                .await
+                .context("replacing earlier uploads")?;
+            tokio::fs::rename(&upload_dir, frozen)
+                .await
+                .context("taking the uploads")?;
+        } else if !tokio::fs::try_exists(frozen).await.unwrap_or(false) {
+            return Err(reject("nothing was uploaded"));
         }
         let mut checked = Vec::new();
         let mut seen = HashSet::new();
@@ -584,29 +590,30 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         Ok(())
     }
 
-    /// Removes the uploads of builds that are gone or no longer Running, i.e.
-    /// that will never call `finish`, and anything a crash left in
-    /// `publishing/` (no finish runs while the lock is held).
+    /// Removes the uploads, staged or frozen, of builds that are gone or no
+    /// longer Running, i.e. that will never call `finish`. A Running build's
+    /// frozen uploads stay, so a finish interrupted by a restart can resume.
     async fn collect_staging(&self) -> anyhow::Result<()> {
-        remove_dir_if_exists(&self.store.publishing_root()).await?;
-        let mut entries = match tokio::fs::read_dir(self.store.staging_root()).await {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        while let Some(e) = entries.next_entry().await? {
-            let Some(build) = e.file_name().to_str().map(str::to_owned) else {
-                continue;
+        for root in [self.store.staging_root(), self.store.publishing_root()] {
+            let mut entries = match tokio::fs::read_dir(&root).await {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
             };
-            let running = self
-                .cluster
-                .build(&build)
-                .await?
-                .and_then(|b| b.status)
-                .is_some_and(|s| s.phase == Phase::Running);
-            if !running {
-                tracing::info!(build, "removing uploads of a build that will not finish");
-                remove_dir_if_exists(&e.path()).await?;
+            while let Some(e) = entries.next_entry().await? {
+                let Some(build) = e.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let running = self
+                    .cluster
+                    .build(&build)
+                    .await?
+                    .and_then(|b| b.status)
+                    .is_some_and(|s| s.phase == Phase::Running);
+                if !running {
+                    tracing::info!(build, "removing uploads of a build that will not finish");
+                    remove_dir_if_exists(&e.path()).await?;
+                }
             }
         }
         Ok(())
@@ -626,11 +633,8 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                 Ok((digest, _)) if digest == a.digest => {}
                 Ok((digest, _)) => {
                     problems.push(format!("{}: digest is {digest}, not {}", a.file, a.digest));
-                    // Move it aside, so the rebuild of this version can take its name.
-                    let quarantine = self.store.quarantine_dir();
-                    tokio::fs::create_dir_all(&quarantine).await?;
-                    let stamp = Timestamp::now().as_second();
-                    tokio::fs::rename(&path, quarantine.join(format!("{}.{stamp}", a.file))).await?;
+                    // Delete it, so the rebuild of this version can take its name.
+                    remove_if_exists(&path).await?;
                     remove_if_exists(&sig_path(&path)).await?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => problems.push(format!("{}: missing", a.file)),

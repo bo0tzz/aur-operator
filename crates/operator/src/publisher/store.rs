@@ -6,7 +6,6 @@
 //! {root}/logs/{package}/{build}.log
 //! {root}/staging/{build}/{pod}/   uploads before finish
 //! {root}/publishing/{build}/{pod}/ uploads while finish checks them
-//! {root}/quarantine/              published files whose digest changed
 //! ```
 
 use std::collections::HashMap;
@@ -88,12 +87,6 @@ impl Store {
 
     pub fn publishing_root(&self) -> PathBuf {
         self.root.join("publishing")
-    }
-
-    /// Where the audit moves published files whose digest changed, so a
-    /// rebuild of the same version can take their place.
-    pub fn quarantine_dir(&self) -> PathBuf {
-        self.root.join("quarantine")
     }
 
     pub fn log_dir(&self, package: &str) -> PathBuf {

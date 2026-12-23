@@ -491,9 +491,8 @@ async fn audit_notices_changed_files() {
         status.conditions[0].message
     );
 
-    // The bad file is quarantined, so the rebuild of the same version publishes.
+    // The bad file is deleted, so the rebuild of the same version publishes.
     assert!(!e.repo().join("paru-2.0.4-1-x86_64.pkg.tar.zst").exists());
-    assert_eq!(std::fs::read_dir(e.root.join("quarantine")).unwrap().count(), 1);
     let name = e.add_paru_build(8, "2.0.4-1");
     let up = e.uploader(&name, &format!("{name}-a")).await;
     e.upload(&up, "a", &pkginfo("paru", "paru", "2.0.4-1", "x86_64")).await;
@@ -558,7 +557,7 @@ async fn audit_removes_uploads_of_builds_that_never_finish() {
     e.p.audit().await.unwrap();
     assert!(!e.root.join("staging/znver4.paru.7").exists());
     assert!(!e.root.join("staging/znver4.gone.1").exists());
-    assert!(!e.root.join("publishing").exists());
+    assert!(!e.root.join("publishing/znver4.crashed.1").exists());
     assert!(
         e.root.join("staging/znver4.paru.8").exists(),
         "a Running build keeps its uploads"
@@ -785,4 +784,21 @@ mod real_tools {
         assert!(listing.contains("paru-2.0.4-1/desc"), "{listing}");
         assert!(repo.join("aur-operator.files.sig").exists());
     }
+}
+
+#[tokio::test]
+async fn resumes_a_finish_interrupted_after_taking_the_uploads() {
+    let e = env();
+    let up = e.uploader("znver4.paru.7", "znver4.paru.7-a").await;
+    e.upload(&up, "a", &pkginfo("paru", "paru", "2.0.4-1", "x86_64")).await;
+    // As if the publisher restarted right after moving the uploads.
+    let frozen = e.root.join("publishing/znver4.paru.7/uid-znver4.paru.7-a");
+    std::fs::create_dir_all(frozen.parent().unwrap()).unwrap();
+    std::fs::rename(e.root.join("staging/znver4.paru.7/uid-znver4.paru.7-a"), &frozen).unwrap();
+    e.p.audit().await.unwrap();
+    assert!(frozen.join("a").exists(), "a Running build keeps its frozen uploads");
+
+    e.p.finish(&up, succeeded(&["a"])).await.unwrap();
+    assert_eq!(e.build("znver4.paru.7").status.unwrap().phase, Phase::Succeeded);
+    assert!(!e.root.join("publishing/znver4.paru.7").exists());
 }
