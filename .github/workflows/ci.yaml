@@ -61,7 +61,7 @@ jobs:
           pacman -U --noconfirm aur-operator-reporter-*.pkg.tar.zst
       - run: |
           cat > /etc/aur-operator/reporter.conf <<'CONF'
-          server = "http://127.0.0.1:9"
+          server = "https://127.0.0.1:9"
           token = "t"
           profile = "x86-64"
           host = "ci"

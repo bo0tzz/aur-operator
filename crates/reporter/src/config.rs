@@ -51,8 +51,8 @@ impl Config {
                 bail!("{key} is empty");
             }
         }
-        if !is_safe_server(&config.server) {
-            bail!("server must be an https:// URL (http:// only for localhost)");
+        if !is_https(&config.server) {
+            bail!("server must be an https:// URL");
         }
         Ok(config)
     }
@@ -75,16 +75,11 @@ fn system_host() -> Result<String> {
     Ok(name.split('.').next().unwrap_or_default().to_ascii_lowercase())
 }
 
-/// The token goes in every request, so only loopback may go without TLS.
-fn is_safe_server(server: &str) -> bool {
-    let Ok(uri) = server.parse::<Uri>() else {
-        return false;
-    };
-    match uri.scheme_str() {
-        Some("https") => uri.host().is_some(),
-        Some("http") => matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]")),
-        _ => false,
-    }
+/// The token goes in every request, so it only goes over TLS.
+fn is_https(server: &str) -> bool {
+    server
+        .parse::<Uri>()
+        .is_ok_and(|uri| uri.scheme_str() == Some("https") && uri.host().is_some())
 }
 
 #[cfg(test)]
@@ -158,19 +153,12 @@ repo = "mine"
     }
 
     #[test]
-    fn refuses_plain_http_except_to_loopback() {
+    fn refuses_anything_but_https() {
         let config = |server: &str| Config::parse(&format!("server = \"{server}\"\ntoken = \"t\"\nprofile = \"p\"\n"));
-        for server in [
-            "https://aur.example.com",
-            "http://127.0.0.1:9",
-            "http://localhost/",
-            "http://[::1]:8080",
-        ] {
-            assert!(config(server).is_ok(), "{server}");
-        }
+        assert!(config("https://aur.example.com:8443/").is_ok());
         for server in [
             "http://aur.example.com",
-            "http://127.0.0.1.example.com",
+            "http://127.0.0.1:9",
             "aur.example.com",
             "ftp://x",
             "https://",
