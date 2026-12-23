@@ -73,9 +73,16 @@ reason the publisher runs as one replica with the `Recreate` strategy.
 ### Build logs
 
 Build logs are not routed publicly. The log URL in a PackageBuild's status
-is a path on the publisher. To read one:
+is a path on the publisher. To read one, forward the Service in one
+terminal:
 
 ```sh
-kubectl -n aur-operator port-forward svc/aur-operator-publisher 8080 &
-curl http://localhost:8080/api/v1/builds/<build>/log
+kubectl -n aur-operator port-forward svc/aur-operator-publisher 8080
+```
+
+Once it says it is forwarding, in a second terminal:
+
+```sh
+build=x86-64.paru.1
+curl "http://localhost:8080/api/v1/builds/$build/log"
 ```
