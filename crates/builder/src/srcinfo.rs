@@ -5,8 +5,8 @@ use anyhow::{Result, bail};
 /// The dependencies of every section (pkgbase and split packages): `depends`,
 /// `makedepends` and `checkdepends`, generic and for `carch`, with their
 /// version constraints, sorted and deduplicated. Each is checked with
-/// [`check_dependency`]. Packages this pkgbase builds itself are left out:
-/// a split package may depend on a sibling that isn't published yet.
+/// [`check_dependency`]. Runtime `depends` on packages this pkgbase builds
+/// itself are left out: a split package may depend on an unpublished sibling.
 pub fn dependencies(srcinfo: &str, carch: &str) -> Result<Vec<String>> {
     let entries: Vec<(&str, &str)> = srcinfo
         .lines()
@@ -26,7 +26,7 @@ pub fn dependencies(srcinfo: &str, carch: &str) -> Result<Vec<String>> {
         }
         check_dependency(value)?;
         let name = &value[..value.find(['<', '>', '=']).unwrap_or(value.len())];
-        if !siblings.contains(&name) {
+        if base != "depends" || !siblings.contains(&name) {
             deps.push(value.to_owned());
         }
     }
@@ -73,6 +73,7 @@ pkgbase = example
 \tmakedepends_x86_64 = nasm
 \tmakedepends_aarch64 = arm-only
 \tcheckdepends = diffutils
+\tmakedepends = example-data
 \tdepends = zlib>=1.2
 \toptdepends = not-installed: for something
 
@@ -89,7 +90,7 @@ pkgname = example-data
     fn collects_all_sections_for_the_arch() {
         assert_eq!(
             dependencies(SRCINFO, "x86_64").unwrap(),
-            ["diffutils", "nasm", "ninja", "zlib>=1.2"]
+            ["diffutils", "example-data", "nasm", "ninja", "zlib>=1.2"]
         );
     }
 
