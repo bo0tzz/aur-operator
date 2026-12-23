@@ -449,6 +449,7 @@ spec:
     commit: 0123abcd...       # always a full commit hash, never a branch
     path: ""
   version: 2.0.4-1            # expected, from .SRCINFO
+  vcsRef: ""                  # VCS packages: Package.status.upstream.vcsRef when created
   pkgnames: [paru, paru-debug]   # the only package names the publisher accepts
   reason: update              # new | update | vcs | retry | manual
 status:
@@ -609,6 +610,11 @@ The publisher receives builds, checks them, signs them, and serves the repo.
   PKGBUILD could upload a package named `glibc` and have it signed. VCS
   packages (`-git` and the like) set their version in `pkgver()` at build
   time, so for them the version only has to be newer than the published one.
+  A package is VCS when its pkgbase ends in one of paru's default devel
+  suffixes (`-git`, `-cvs`, `-svn`, `-bzr`, `-darcs`, `-always`, `-hg`,
+  `-fossil`). For these, `published.version` is the version that was built,
+  not the one in `.SRCINFO`, so the controller decides whether a VCS build is
+  due by `commit` and `vcsRef`, not by version.
 - **It names the files itself.** The upload's filename is ignored. The
   publisher names each file
   `{pkgname}-{epoch:pkgver-pkgrel}-{arch}.pkg.tar.zst` from the checked
@@ -622,16 +628,31 @@ The publisher receives builds, checks them, signs them, and serves the repo.
   repo never shows half a build. The repo database is signed too.
 - **Serving.** It serves `/repo/{profile}/{arch}/` as static files: the
   `aur-operator.db`/`.files` databases and their `.sig`, plus the packages and
-  their `.sig`. The public key is at `/repo/key.asc`. Clients import it with
+  their `.sig`. The public key is at `/repo/key.asc`. It is also in the
+  ConfigMap `aur-operator-repo-key` (key `key.asc`), which the controller
+  mounts into builder pods at `/config/keys/`. Clients import it with
   `pacman-key --add` and `pacman-key --lsign-key`.
 - **Pruning.** It keeps the current and the previous file of each package, so
-  a host that has not refreshed its database yet can still download. Older
+  a host that has not refreshed its database yet can still download. The
+  previous file is the one the last publication listed, even when it is not
+  the newest by version. Older
   files and their `.sig` are deleted after each publish, separately from
   `repo-add`.
 - **Logs.** It keeps build logs at `/api/v1/builds/{build}/log`: the last 10
   per Package, including those of deleted PackageBuilds.
 - It records the result in the PackageBuild's status (`artifacts`, `phase`)
-  and the Package's `published`.
+  and the Package's `published`. The Package goes first, so a build shown as
+  `Succeeded` is always published. `published.vcsRef` comes from the build's
+  `spec.vcsRef`. A rejected build gets `phase: Failed` with the reason in
+  `message`, and `finish` answers `422`. A failure while publishing (signing,
+  `repo-add`) answers `500` and also fails the build. Files a failed publish
+  moved into the repo are removed again, so a retry is not refused as an
+  overwrite. `finish` runs one at a time, and checks the pod and the build
+  again once it has the lock. It then moves the pod's uploads out of
+  `staging/`, so a later upload can't change them between the checks and
+  the signature. A build's result is written only while it is `Running`.
+  A `finish` retried after the Package was written but the build was not
+  only completes the build.
 
 ### Artifacts and storage
 
@@ -647,6 +668,7 @@ what exists.
   /data/repo/{profile}/{arch}/   aur-operator.db, .files, packages, .sig files
   /data/logs/{package}/{build}.log
   /data/staging/{build}/{pod}/   uploads before finish
+  /data/publishing/{build}/{pod}/ uploads while finish checks them
   ```
 
   The `repo/` tree is the pacman repo, served as static files. pacman needs
@@ -657,11 +679,18 @@ what exists.
   publisher's public base URL.
 - **The disk is the source of truth for the repo, not the CRDs.** At
   startup, and every hour, the publisher checks each Package's
-  `status.published.artifacts` against the disk (that the file exists and
-  its digest matches). For a Package with a missing or changed file, it
-  clears `status.published` and sets an `ArtifactMissing` condition. The
-  upstream state then differs from the empty published state, so a build
-  becomes due under the normal rule. After a lost PVC, the publisher first
+  `status.published.artifacts` against the disk: that each file exists with
+  its recorded size. Content is hashed once, at publish; after that, pacman
+  verifies each package's signature on download, so a corrupted file fails
+  on the host instead of installing. For a Package with a missing file or
+  one of another size, it clears `status.published` and sets an
+  `ArtifactMissing` condition. The upstream state then differs from the
+  empty published state, so a build becomes due under the normal rule. All
+  of that publication's files are then deleted, so the rebuild can publish
+  every package of the pkgbase again under the same names. The same pass removes the uploads, staged or
+  taken by `finish`, of builds that are gone or no longer `Running`, which
+  will never call `finish`. A `Running` build's taken uploads stay, so a
+  `finish` interrupted by a restart can be retried. After a lost PVC, the publisher first
   creates empty repo databases, and everything is rebuilt in dependency
   order.
 - **Object storage** (S3) can be added as a second backend later: the

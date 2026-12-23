@@ -80,6 +80,12 @@ spec:
                 - commit
                 - url
                 type: object
+              vcsRef:
+                description: |-
+                  For VCS packages: the upstream ref (`git ls-remote`) this build is for,
+                  copied from `Package.status.upstream.vcsRef`. The publisher records it
+                  in `Package.status.published`. Empty otherwise.
+                type: string
               version:
                 description: Expected version, from `.SRCINFO`. VCS packages may build a newer one.
                 type: string
