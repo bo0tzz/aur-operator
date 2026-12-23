@@ -29,9 +29,10 @@ pub struct PackageSpec {
     pub profile: String,
     pub source: PackageSourceRef,
     /// The review gate hook; not used in the MVP. The gate writes this with
-    /// its own server-side-apply field manager.
-    #[serde(default)]
-    pub review: Review,
+    /// its own server-side-apply field manager. The controller leaves it
+    /// out of its applies, so it never owns these fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<Review>,
 }
 
 /// Where the PKGBUILD comes from.
@@ -144,4 +145,27 @@ pub struct Published {
 pub struct LastBuild {
     pub name: String,
     pub phase: Phase,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A controller apply built from the typed spec must not claim the gate's field.
+    #[test]
+    fn controller_payload_omits_review() {
+        let spec = PackageSpec {
+            pkgbase: "paru".into(),
+            profile: "znver4".into(),
+            source: PackageSourceRef {
+                kind: PackageSourceKind::Aur,
+                package_source: None,
+                url: "https://aur.archlinux.org/paru.git".into(),
+                path: String::new(),
+            },
+            review: None,
+        };
+        let json = serde_json::to_value(Package::new("znver4.paru", spec)).unwrap();
+        assert!(json["spec"].get("review").is_none(), "{json}");
+    }
 }

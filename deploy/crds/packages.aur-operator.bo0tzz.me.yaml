@@ -47,12 +47,11 @@ spec:
               profile:
                 type: string
               review:
-                default:
-                  approvedCommit: ""
-                  required: false
                 description: |-
                   The review gate hook; not used in the MVP. The gate writes this with
-                  its own server-side-apply field manager.
+                  its own server-side-apply field manager. The controller leaves it
+                  out of its applies, so it never owns these fields.
+                nullable: true
                 properties:
                   approvedCommit:
                     default: ""

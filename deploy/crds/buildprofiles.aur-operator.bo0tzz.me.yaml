@@ -171,9 +171,12 @@ spec:
                     type: object
                 type: object
               timeout:
-                description: "The Job's `activeDeadlineSeconds`, as a Go duration (`3h`). Default: 3h."
+                description: "The Job's `activeDeadlineSeconds`, as a positive Go duration (`3h`). Default: 3h."
                 nullable: true
                 type: string
+                x-kubernetes-validations:
+                - message: must be a positive duration, e.g. 3h or 90m
+                  rule: duration(self) > duration('0s')
             required:
             - arch
             type: object
