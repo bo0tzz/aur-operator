@@ -4,7 +4,7 @@ Serves the directory given by --git over plain HTTP (git's dumb protocol) at
 /git/, and records uploads for one build under --out:
 
     PUT  /api/v1/builds/test/files/{name}  -> out/files/{name}
-    PUT  /api/v1/builds/test/log           -> out/log
+    PUT  /api/v1/builds/test/log           -> out/log (500 with --fail-log)
     POST /api/v1/builds/test/finish        -> out/finish.json
 
 Every upload must carry "Authorization: Bearer {--token}".
@@ -21,9 +21,10 @@ PREFIX = "/api/v1/builds/test"
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
-    def __init__(self, *args, out, token, **kwargs):
+    def __init__(self, *args, out, token, fail_log, **kwargs):
         self.out = out
         self.token = token
+        self.fail_log = fail_log
         super().__init__(*args, **kwargs)
 
     def do_GET(self):
@@ -51,6 +52,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if body is None:
             return
         rest = urllib.parse.unquote(self.path[len(PREFIX) + 1 :])
+        if rest == "log" and self.fail_log:
+            return self.send_error(500)
         if rest == "log":
             dest = os.path.join(self.out, "log")
         elif rest.startswith("files/") and "/" not in rest[len("files/") :]:
@@ -80,8 +83,13 @@ def main():
     p.add_argument("--git", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--token", required=True)
+    p.add_argument(
+        "--fail-log", action="store_true", help="answer the log PUT with 500"
+    )
     a = p.parse_args()
-    handler = functools.partial(Handler, directory=a.git, out=a.out, token=a.token)
+    handler = functools.partial(
+        Handler, directory=a.git, out=a.out, token=a.token, fail_log=a.fail_log
+    )
     http.server.ThreadingHTTPServer(("127.0.0.1", a.port), handler).serve_forever()
 
 

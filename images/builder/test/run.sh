@@ -25,6 +25,8 @@ trap cleanup EXIT
 port=18080
 token=test-token-$RANDOM
 printf '%s\n' "$token" >"$work/token"
+# Readable only by root in the container, as in the Job.
+chmod 0600 "$work/token"
 
 fail() {
 	echo "FAIL: $*" >&2
@@ -45,11 +47,14 @@ fixture_repo() {
 	git -C "$src" rev-parse HEAD
 }
 
-# start_publisher DIR: a fake publisher recording uploads into DIR.
+# start_publisher DIR [ARGS...]: a fake publisher recording uploads into DIR.
 start_publisher() {
-	[[ -z ${server:-} ]] || kill "$server"
+	if [[ -n ${server:-} ]]; then
+		kill "$server"
+		wait "$server" 2>/dev/null || true
+	fi
 	mkdir -p "$1"
-	python3 "$here/publisher.py" --port "$port" --git "$work/git" --out "$1" --token "$token" &
+	python3 "$here/publisher.py" --port "$port" --git "$work/git" --out "$1" --token "$token" "${@:2}" &
 	server=$!
 	for _ in $(seq 50); do
 		curl -s -o /dev/null "http://127.0.0.1:$port/" && return
@@ -58,10 +63,11 @@ start_publisher() {
 	fail "the fake publisher didn't start"
 }
 
-# builder ARGS...: run the image. The env and mounts are the test's.
+# builder ARGS...: run the image. The env and mounts are the test's. The
+# token is $token_file, or $work/token. A hung build fails after 15 minutes.
 builder() {
-	podman run --rm --network host \
-		-v "$work/token:/run/secrets/upload-token:ro" \
+	timeout 900 podman run --rm --network host \
+		-v "${token_file:-$work/token}:/run/secrets/upload-token:ro" \
 		"$@" "$image"
 }
 
@@ -107,6 +113,38 @@ jq -e '.result == "failed" and .files == [] and (.message | test("building"))' \
 	fail "broken: finish says $(cat "$work/broken/finish.json")"
 grep -q 'this build fails on purpose' "$work/broken/log" || fail "broken: the log is incomplete"
 [[ ! -d $work/broken/files ]] || fail "broken: uploaded files"
+echo "ok"
+
+echo "=== log-fail: a build whose log upload fails doesn't finish as succeeded"
+commit=$(git -C "$work/src/hello" rev-parse HEAD)
+start_publisher "$work/log-fail" --fail-log
+if builder \
+	-e BUILD_SOURCE_URL="http://127.0.0.1:$port/git/hello.git" \
+	-e BUILD_SOURCE_COMMIT="$commit" \
+	-e BUILD_SOURCE_PATH=pkg \
+	-e BUILD_UPLOAD_URL="http://127.0.0.1:$port/api/v1/builds/test" \
+	-e BUILD_UPLOAD_TOKEN_FILE=/run/secrets/upload-token; then
+	fail "log-fail: the builder exited 0"
+fi
+jq -e '.result == "failed" and (.message | test("log"))' "$work/log-fail/finish.json" >/dev/null ||
+	fail "log-fail: finish says $(cat "$work/log-fail/finish.json")"
+echo "ok"
+
+echo "=== readable token: refused before the PKGBUILD runs"
+cp "$work/token" "$work/token-readable"
+chmod 0644 "$work/token-readable"
+start_publisher "$work/readable"
+if token_file=$work/token-readable builder \
+	-e BUILD_SOURCE_URL="http://127.0.0.1:$port/git/hello.git" \
+	-e BUILD_SOURCE_COMMIT="$commit" \
+	-e BUILD_SOURCE_PATH=pkg \
+	-e BUILD_UPLOAD_URL="http://127.0.0.1:$port/api/v1/builds/test" \
+	-e BUILD_UPLOAD_TOKEN_FILE=/run/secrets/upload-token; then
+	fail "readable token: the builder exited 0"
+fi
+jq -e '.result == "failed" and (.message | test("checking inputs"))' "$work/readable/finish.json" >/dev/null ||
+	fail "readable token: finish says $(cat "$work/readable/finish.json")"
+grep -q 'the builder user can read' "$work/readable/log" || fail "readable token: the log doesn't say why"
 echo "ok"
 
 echo "=== yay: a real AUR package, no upload, artifacts in /out"

@@ -16,6 +16,7 @@ readonly OUT=/out
 # builder user can't read it, so a PKGBUILD can't read the upload token.
 readonly STATE=/run/aur-operator
 readonly LOG=$STATE/build.log
+readonly STAGED=$STATE/pkg
 
 # Messages go to stderr, so functions can print results on stdout.
 log() { printf '==> aur-operator: %s\n' "$*" >&2; }
@@ -46,12 +47,16 @@ as_builder() {
 }
 
 check_inputs() {
+	stage "checking inputs"
 	[[ -n ${BUILD_SOURCE_URL:-} ]] || die "BUILD_SOURCE_URL is not set"
 	[[ ${BUILD_SOURCE_COMMIT:-} =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ||
 		die "BUILD_SOURCE_COMMIT must be a full commit hash, got '${BUILD_SOURCE_COMMIT:-}'"
 	if [[ -n ${BUILD_UPLOAD_URL:-} ]]; then
 		[[ -n ${BUILD_UPLOAD_TOKEN_FILE:-} ]] || die "BUILD_UPLOAD_URL is set but BUILD_UPLOAD_TOKEN_FILE is not"
 		[[ -r $BUILD_UPLOAD_TOKEN_FILE ]] || die "cannot read BUILD_UPLOAD_TOKEN_FILE $BUILD_UPLOAD_TOKEN_FILE"
+		# The PKGBUILD runs as the builder and must not get the token.
+		! as_builder test -r "$BUILD_UPLOAD_TOKEN_FILE" ||
+			die "the builder user can read $BUILD_UPLOAD_TOKEN_FILE; mount it readable by root only (mode 0400 or 0600)"
 	fi
 }
 
@@ -149,32 +154,49 @@ dependencies() {
 
 install_dependencies() {
 	stage "installing dependencies"
-	local list deps=()
+	local list deps=() dep
+	# A name, then an optional constraint. Nothing pacman could take as an option.
+	local valid="^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*([<>]?=?[A-Za-z0-9@._+:~-]+)?$"
 	list=$(dependencies)
 	[[ -z $list ]] || mapfile -t deps <<<"$list"
+	for dep in "${deps[@]}"; do
+		[[ $dep =~ $valid ]] ||
+			die "invalid dependency '$dep' in .SRCINFO"
+	done
 	log "dependencies: ${deps[*]:-(none)}"
 	# A full upgrade along with the install, so the pod never has a partial
 	# upgrade. pacman -S takes version constraints ("foo>=1.2") and provides.
-	pacman -Syu --noconfirm --needed "${deps[@]}"
+	pacman -Syu --noconfirm --needed -- "${deps[@]}"
+}
+
+# Nothing the PKGBUILD started may outlive the build: it could change the
+# packages after they were checked, or hold the log pipe open.
+kill_builder() {
+	pkill -KILL -u "$BUILDER" || true
 }
 
 build() {
 	stage "building"
 	(cd "$BUILD_DIR" && as_builder makepkg --noconfirm --nosign)
-	# Nothing the PKGBUILD started may outlive the build into the upload step.
-	pkill -KILL -u "$BUILDER" || true
+	kill_builder
 }
 
-# The packages this run built, by filename.
+# The packages this run built, by filename: regular files only, so a symlink
+# the build left can't point the root step at another file.
 packages() {
-	local f
+	local f name
 	for f in "$PKGDEST"/*.pkg.tar*; do
-		[[ $f == *.sig ]] || basename "$f"
+		name=${f##*/}
+		[[ $name == *.sig ]] && continue
+		[[ -f $f && ! -L $f ]] || die "$name is not a regular file"
+		[[ $name =~ ^[A-Za-z0-9@._+:-]+$ ]] || die "unexpected package filename '$name'"
+		printf '%s\n' "$name"
 	done
 }
 
 # All of the build except the finish call, logged to $LOG.
 run() {
+	trap kill_builder EXIT
 	check_inputs
 	setup_pacman
 	setup_makepkg
@@ -183,19 +205,24 @@ run() {
 	build
 
 	stage "collecting packages"
-	local list files=()
+	local list files=() f
 	list=$(packages)
 	[[ -z $list ]] || mapfile -t files <<<"$list"
 	((${#files[@]})) || die "makepkg produced no packages"
-	cp -- "${files[@]/#/$PKGDEST/}" "$OUT"/
+	# Copied with the builder's read access into root-only staging, which is
+	# all that is uploaded.
+	install -d -m 0700 "$STAGED"
+	for f in "${files[@]}"; do
+		as_builder cat -- "$PKGDEST/$f" >"$STAGED/$f"
+	done
+	cp -- "${files[@]/#/$STAGED/}" "$OUT"/
 	printf '%s\n' "${files[@]}" >"$STATE/files"
 	log "built: ${files[*]}"
 
 	if [[ -n ${BUILD_UPLOAD_URL:-} ]]; then
 		stage "uploading packages"
-		local f
 		for f in "${files[@]}"; do
-			upload PUT "/files/$(jq -rn --arg f "$f" '$f | @uri')" -T "$PKGDEST/$f"
+			upload PUT "/files/$(jq -rn --arg f "$f" '$f | @uri')" -T "$STAGED/$f"
 		done
 	fi
 	stage "done"
@@ -240,6 +267,9 @@ main() {
 	rc=${PIPESTATUS[0]}
 	set -e
 
+	# In case the subshell died before its trap could run.
+	kill_builder
+
 	local result=succeeded message=""
 	if ((rc != 0)); then
 		result=failed
@@ -248,16 +278,25 @@ main() {
 	fi
 
 	if [[ -z ${BUILD_UPLOAD_URL:-} || -z ${BUILD_UPLOAD_TOKEN_FILE:-} ]]; then
-		cp "$LOG" "$OUT/build.log" 2>/dev/null || true
+		cp "$LOG" "$OUT/build.log" || {
+			log "ERROR: copying the log to $OUT failed"
+			return 1
+		}
 		return "$rc"
 	fi
 
-	# The log and finish go up even when the build failed.
-	local up=0
-	upload PUT /log --header 'Content-Type: text/plain; charset=utf-8' -T "$LOG" || up=$?
-	finish "$result" "$message" || up=$?
-	((up == 0)) || log "ERROR: uploading the result failed"
-	((rc == 0 && up == 0))
+	# The log and finish go up even when the build failed. Without its log,
+	# a build doesn't count as succeeded.
+	if ! upload PUT /log --header 'Content-Type: text/plain; charset=utf-8' -T "$LOG"; then
+		log "ERROR: uploading the log failed"
+		[[ $result == failed ]] || message="uploading the log failed"
+		result=failed rc=1
+	fi
+	finish "$result" "$message" || {
+		log "ERROR: the finish call failed"
+		return 1
+	}
+	return "$rc"
 }
 
 main "$@"

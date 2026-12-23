@@ -490,6 +490,7 @@ spec:
       volumes:
         - name: upload-token                     # ...only the publisher token
           projected:
+            defaultMode: 0400                    # root only: the build user can't read it
             sources:
               - serviceAccountToken:
                   audience: aur-operator-publisher
@@ -524,8 +525,8 @@ podman run --env-file build.env -v ./config:/config:ro ghcr.io/bo0tzz/aur-operat
 | `BUILD_SOURCE_COMMIT` | yes | full commit hash to build |
 | `BUILD_SOURCE_PATH` | no | directory in the repo holding the PKGBUILD (default: root) |
 | `BUILD_UPLOAD_URL` | no | per-build publisher URL, e.g. `https://publisher/api/v1/builds/znver4.paru.7`. Unset: leave the artifacts in `/out` and don't upload |
-| `BUILD_UPLOAD_TOKEN_FILE` | with upload | file holding the upload token. In the cluster this is a projected service account token (see [Auth](#auth)), re-read before each request because kubelet rotates it |
-| `/config/pacman.conf` | yes | pacman config. It lists the aur-operator repo for this profile, so AUR dependencies install as normal repo packages. The repo's key is trusted through `/config/keys/` |
+| `BUILD_UPLOAD_TOKEN_FILE` | with upload | file holding the upload token, readable by root only (so the pod sets no `fsGroup`). The builder refuses to start if the build user can read it. In the cluster this is a projected service account token (see [Auth](#auth)), re-read before each request because kubelet rotates it |
+| `/config/pacman.conf` | in the cluster | pacman config. Without it (a local run) the image's default is used, with only the official repos. It lists the aur-operator repo for this profile, so AUR dependencies install as normal repo packages. The repo's key is trusted through `/config/keys/` |
 | `/config/keys/*.asc` | no | public keys to add and locally sign in the build pod's keyring |
 | `/config/makepkg.conf` | no | appended to the image's default `makepkg.conf` (the profile's `makepkgConf`) |
 | `/cache/srcdest` | no | if mounted, used as `SRCDEST`. The controller mounts only this pkgbase's directory |
@@ -534,15 +535,20 @@ podman run --env-file build.env -v ./config:/config:ro ghcr.io/bo0tzz/aur-operat
 
 ### What it does
 
-1. Clone `BUILD_SOURCE_URL`, check out `BUILD_SOURCE_COMMIT`, change to
-   `BUILD_SOURCE_PATH`.
+1. As the `builder` user: clone `BUILD_SOURCE_URL`, check out
+   `BUILD_SOURCE_COMMIT`, change to `BUILD_SOURCE_PATH`.
 2. As root: install `depends`, `makedepends` and `checkdepends` from
-   `.SRCINFO` with pacman, using `/config/pacman.conf`.
-3. Drop to an unprivileged `builder` user (`setpriv`, clearing all
-   capabilities) and run `makepkg --noconfirm`. There is no `-s`, because
-   the dependencies are already installed. The PKGBUILD being built only
-   runs in this step.
-4. Upload the result (below).
+   `.SRCINFO` with pacman, using `/config/pacman.conf`. Without a committed
+   `.SRCINFO`, the builder first generates it with `makepkg --printsrcinfo`
+   as the `builder` user, which sources the PKGBUILD.
+3. As the unprivileged `builder` user (`setpriv`, clearing all
+   capabilities), run `makepkg --noconfirm`. There is no `-s`, because the
+   dependencies are already installed. Apart from the `.SRCINFO` step, the
+   PKGBUILD runs only here, and never as root. When makepkg exits, every
+   process of the `builder` user is killed.
+4. Upload the result (below). Root copies the packages with the build
+   user's read access into a root-only directory and uploads from there, so
+   a symlink the build leaves behind can't make root read another file.
 
 It never signs anything. Its only credential is its upload token.
 
@@ -583,7 +589,8 @@ Authorization: Bearer {token}
 ```
 
 The log is uploaded even when the build fails, and `finish` is sent with
-`"result": "failed"`.
+`"result": "failed"`. If the log upload fails, `finish` says `failed` too, so
+no build is published without its log.
 
 ## 4. Publisher
 
