@@ -545,8 +545,8 @@ podman run --env-file build.env -v ./config:/config:ro ghcr.io/bo0tzz/aur-operat
 3. As the build user, import the keys in `validpgpkeys`, from
    `keys/pgp/{fingerprint}.asc` in the repository (the AUR convention) or
    else from a keyserver, so makepkg can verify signed sources.
-4. As the unprivileged `builder` user (`setpriv`, clearing all
-   capabilities), run `makepkg --noconfirm`. There is no `-s`, because the
+4. As the unprivileged `builder` user (no capabilities, and `no_new_privs`
+   so it can't gain any), run `makepkg --noconfirm`. There is no `-s`, because the
    dependencies are already installed. Apart from the `.SRCINFO` step, the
    PKGBUILD runs only here, and never as root. When makepkg exits, every
    process of the `builder` user is killed.

@@ -1,4 +1,4 @@
-//! The publisher's upload API (docs/design.md § 3, Outputs).
+//! The publisher's upload API.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
