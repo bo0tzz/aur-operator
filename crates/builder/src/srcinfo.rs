@@ -5,23 +5,30 @@ use anyhow::{Result, bail};
 /// The dependencies of every section (pkgbase and split packages): `depends`,
 /// `makedepends` and `checkdepends`, generic and for `carch`, with their
 /// version constraints, sorted and deduplicated. Each is checked with
-/// [`check_dependency`].
+/// [`check_dependency`]. Packages this pkgbase builds itself are left out:
+/// a split package may depend on a sibling that isn't published yet.
 pub fn dependencies(srcinfo: &str, carch: &str) -> Result<Vec<String>> {
+    let entries: Vec<(&str, &str)> = srcinfo
+        .lines()
+        .filter_map(|line| line.trim().split_once(" = "))
+        .map(|(k, v)| (k, v.trim()))
+        .collect();
+    let siblings: Vec<&str> = entries
+        .iter()
+        .filter(|(k, _)| *k == "pkgname")
+        .map(|(_, v)| *v)
+        .collect();
     let mut deps = Vec::new();
-    for line in srcinfo.lines() {
-        let Some((key, value)) = line.trim().split_once(" = ") else {
-            continue;
-        };
+    for (key, value) in entries {
         let base = key.strip_suffix(&format!("_{carch}")).unwrap_or(key);
-        if !matches!(base, "depends" | "makedepends" | "checkdepends") {
-            continue;
-        }
-        let value = value.trim();
-        if value.is_empty() {
+        if value.is_empty() || !matches!(base, "depends" | "makedepends" | "checkdepends") {
             continue;
         }
         check_dependency(value)?;
-        deps.push(value.to_owned());
+        let name = &value[..value.find(['<', '>', '=']).unwrap_or(value.len())];
+        if !siblings.contains(&name) {
+            deps.push(value.to_owned());
+        }
     }
     deps.sort();
     deps.dedup();
@@ -71,6 +78,7 @@ pkgbase = example
 
 pkgname = example
 \tdepends = zlib>=1.2
+\tdepends = example-data=1.0-1
 
 pkgname = example-data
 \tarch = any

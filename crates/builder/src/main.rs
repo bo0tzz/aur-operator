@@ -33,7 +33,6 @@ struct Inputs {
     source_url: String,
     commit: String,
     path: String,
-    upload: Option<(String, PathBuf)>,
 }
 
 impl Inputs {
@@ -44,17 +43,22 @@ impl Inputs {
         if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             bail!("BUILD_SOURCE_COMMIT must be a full commit hash, got {commit:?}");
         }
-        let upload = match (var("BUILD_UPLOAD_URL"), var("BUILD_UPLOAD_TOKEN_FILE")) {
-            (None, _) => None,
-            (Some(_), None) => bail!("BUILD_UPLOAD_URL is set but BUILD_UPLOAD_TOKEN_FILE is not"),
-            (Some(url), Some(token)) => Some((url, PathBuf::from(token))),
-        };
         Ok(Self {
             source_url,
             commit,
             path: var("BUILD_SOURCE_PATH").unwrap_or_default(),
-            upload,
         })
+    }
+}
+
+/// The publisher's URL and the token file. Read apart from the other
+/// inputs, so a bad source input still reaches the publisher as a failure.
+fn upload_from_env() -> Result<Option<(String, PathBuf)>> {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    match (var("BUILD_UPLOAD_URL"), var("BUILD_UPLOAD_TOKEN_FILE")) {
+        (None, _) => Ok(None),
+        (Some(_), None) => bail!("BUILD_UPLOAD_URL is set but BUILD_UPLOAD_TOKEN_FILE is not"),
+        (Some(url), Some(token)) => Ok(Some((url, PathBuf::from(token)))),
     }
 }
 
@@ -77,9 +81,9 @@ impl Build {
         Cmd::builder(program, &self.env)
     }
 
-    fn run(&mut self, inputs: &Inputs) -> Result<()> {
+    fn run(&mut self, inputs: &Inputs, upload: Option<&(String, PathBuf)>) -> Result<()> {
         self.stage("checking inputs");
-        if let Some((_, token)) = &inputs.upload {
+        if let Some((_, token)) = upload {
             File::open(token).with_context(|| format!("cannot read {}", token.display()))?;
             if builder_can_read(token) {
                 bail!(
@@ -106,7 +110,7 @@ impl Build {
         self.stage("collecting packages");
         self.collect()?;
 
-        if let Some((url, token)) = &inputs.upload {
+        if let Some((url, token)) = upload {
             self.stage("uploading packages");
             let publisher = Publisher::new(url, token.clone());
             for f in &self.files {
@@ -226,12 +230,18 @@ impl Build {
         } else {
             self.log
                 .line("no .SRCINFO in the repository, generating it as the builder");
-            self.builder("makepkg")
+            // To a file, not a pipe: a process the PKGBUILD starts could
+            // hold a pipe open forever.
+            let generated = Path::new(STATE).join(".SRCINFO");
+            let printed = self
+                .builder("makepkg")
                 .arg("--printsrcinfo")
                 .dir(&self.dir)
-                .output(&self.log)?
+                .run_to(&self.log, File::create(&generated)?);
+            kill_builder();
+            printed?;
+            fs::read_to_string(&generated)?
         };
-        kill_builder();
         let carch = Cmd::root("bash")
             .args([
                 "-c",
@@ -287,7 +297,7 @@ impl Build {
                 .arg(Path::new(PKGDEST).join(f))
                 .run_to(&self.log, dest)?;
             if Path::new(OUT).is_dir() {
-                fs::copy(staged.join(f), Path::new(OUT).join(f)).with_context(|| format!("copying {f} to {OUT}"))?;
+                write_out(&staged.join(f), f)?;
             }
         }
         self.log.line(format_args!("built: {}", files.join(" ")));
@@ -300,6 +310,25 @@ impl Build {
 /// builder's from earlier runs.
 fn own(dir: &str, log: &Log) -> Result<()> {
     Cmd::root("chown").arg(format!("{BUILDER}:{BUILDER}")).arg(dir).run(log)
+}
+
+/// Copies `src` to /out/`name` as a new file. Whatever was there before, a
+/// symlink included, is removed rather than written through.
+fn write_out(src: &Path, name: &str) -> Result<()> {
+    let dest = Path::new(OUT).join(name);
+    match fs::remove_file(&dest) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("replacing {}", dest.display()));
+        }
+        _ => {}
+    }
+    let mut out = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+        .with_context(|| format!("creating {}", dest.display()))?;
+    std::io::copy(&mut File::open(src)?, &mut out).with_context(|| format!("writing {}", dest.display()))?;
+    Ok(())
 }
 
 fn check_filename(name: &str) -> Result<()> {
@@ -353,11 +382,12 @@ fn run() -> Result<()> {
         files: Vec::new(),
     };
 
+    let upload = upload_from_env();
     let inputs = Inputs::from_env();
-    let result = inputs
-        .as_ref()
-        .map_err(|e| anyhow::anyhow!("{e:#}"))
-        .and_then(|i| build.run(i));
+    let result = match (&upload, &inputs) {
+        (Ok(upload), Ok(inputs)) => build.run(inputs, upload.as_ref()),
+        (Err(e), _) | (_, Err(e)) => Err(anyhow::anyhow!("{e:#}")),
+    };
     // Nothing of the build's may hold the log open.
     kill_builder();
     let message = match &result {
@@ -370,11 +400,9 @@ fn run() -> Result<()> {
     };
     build.log.close()?;
 
-    let upload = inputs.ok().and_then(|i| i.upload);
-    let Some((url, token)) = upload else {
+    let Some((url, token)) = upload.ok().flatten() else {
         if Path::new(OUT).is_dir() {
-            fs::copy(&log_path, Path::new(OUT).join("build.log"))
-                .with_context(|| format!("copying the log to {OUT}"))?;
+            write_out(&log_path, "build.log")?;
         }
         return result;
     };

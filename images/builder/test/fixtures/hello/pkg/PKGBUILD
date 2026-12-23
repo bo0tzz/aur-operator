@@ -27,6 +27,7 @@ check() {
 }
 
 package_aur-operator-test() {
+	depends=(zlib aur-operator-test-data)
 	install -Dm755 hello "$pkgdir/usr/bin/aur-operator-test"
 }
 

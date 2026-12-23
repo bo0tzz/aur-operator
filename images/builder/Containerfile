@@ -15,7 +15,8 @@ RUN pacman -Syu --noconfirm --needed ccache git \
  && pacman -Scc --noconfirm \
  && rm -rf /var/lib/pacman/sync/* /etc/pacman.d/gnupg
 RUN useradd --create-home --uid 1000 --user-group builder \
- && install -d -o builder -g builder /build /out
+ && install -d -o builder -g builder /build \
+ && install -d /out
 COPY images/builder/makepkg.conf /etc/makepkg.conf.d/10-aur-operator.conf
 COPY --from=build /src/target/release/aur-operator-build /usr/local/bin/aur-operator-build
 ENTRYPOINT ["/usr/local/bin/aur-operator-build"]

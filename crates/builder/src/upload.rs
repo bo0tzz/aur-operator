@@ -20,6 +20,9 @@ impl Publisher {
     pub fn new(url: &str, token_file: PathBuf) -> Self {
         let agent = Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_send_body(Some(Duration::from_secs(30 * 60)))
+            .timeout_recv_response(Some(Duration::from_secs(5 * 60)))
+            .timeout_recv_body(Some(Duration::from_secs(60)))
             .build()
             .new_agent();
         Self {

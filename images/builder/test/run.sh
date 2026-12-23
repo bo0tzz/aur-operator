@@ -147,12 +147,26 @@ jq -e '.result == "failed" and (.message | test("checking inputs"))' "$work/read
 grep -q 'the builder user can read' "$work/readable/log" || fail "readable token: the log doesn't say why"
 echo "ok"
 
+echo "=== bad input: a malformed commit still reaches the publisher as failed"
+start_publisher "$work/bad-input"
+if builder \
+	-e BUILD_SOURCE_URL="http://127.0.0.1:$port/git/hello.git" \
+	-e BUILD_SOURCE_COMMIT=main \
+	-e BUILD_UPLOAD_URL="http://127.0.0.1:$port/api/v1/builds/test" \
+	-e BUILD_UPLOAD_TOKEN_FILE=/run/secrets/upload-token; then
+	fail "bad input: the builder exited 0"
+fi
+jq -e '.result == "failed" and (.message | test("BUILD_SOURCE_COMMIT"))' "$work/bad-input/finish.json" >/dev/null ||
+	fail "bad input: finish says $(cat "$work/bad-input/finish.json" 2>/dev/null)"
+echo "ok"
+
 # aur PKGBASE: build the AUR's current HEAD of PKGBASE, with no upload.
 aur() {
 	local name=$1 url=https://aur.archlinux.org/$1.git commit out=$work/out/$1
 	echo "=== $name: a real AUR package, no upload, artifacts in /out"
 	commit=$(git ls-remote "$url" refs/heads/master | cut -f1)
 	mkdir -p "$out" "$work/cache/$name/srcdest"
+	ln -s /etc/shadow "$out/build.log"
 	builder \
 		-e BUILD_SOURCE_URL="$url" \
 		-e BUILD_SOURCE_COMMIT="$commit" \
@@ -160,7 +174,7 @@ aur() {
 		-v "$work/cache/$name/srcdest:/cache/srcdest" ||
 		fail "$name: the builder failed"
 	compgen -G "$out/$name-[0-9]*-x86_64.pkg.tar.zst" >/dev/null || fail "$name: no package in /out"
-	[[ -f $out/build.log ]] || fail "$name: no build.log in /out"
+	[[ -f $out/build.log && ! -L $out/build.log ]] || fail "$name: no build.log in /out, or it is still a symlink"
 	[[ -n $(podman unshare ls "$work/cache/$name/srcdest") ]] || fail "$name: SRCDEST stayed empty"
 	echo "ok"
 }

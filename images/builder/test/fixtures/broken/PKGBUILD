@@ -1,5 +1,7 @@
 # Test package for the builder image: build() fails.
 pkgname=aur-operator-broken
+# Started while makepkg sources the PKGBUILD, for --printsrcinfo too.
+sleep 3600 &
 pkgver=1.0
 pkgrel=1
 arch=(any)
