@@ -69,9 +69,12 @@ impl Drop for Guard {
         let local = self.local.take();
         if let Some((elector, holding)) = self.lease.take() {
             holding.abort();
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
             // The local lock goes only after the release, or a task that
             // takes it in between would find its Lease released under it.
-            tokio::spawn(async move {
+            runtime.spawn(async move {
                 let _ = holding.await;
                 if let Err(e) = elector.release().await {
                     tracing::warn!("{e:#}");
