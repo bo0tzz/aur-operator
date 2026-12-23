@@ -456,6 +456,7 @@ status:
   artifacts: []               # set by the publisher; same shape as Package.status.published.artifacts
   logURL: /api/v1/builds/znver4.paru.7/log
   message: ""
+  conditions: []              # NoNodes (no node has the build's arch)
 ```
 
 `phase` becomes `Succeeded` only after the publisher has published the

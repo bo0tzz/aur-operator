@@ -1,0 +1,281 @@
+# Generated from crates/api by `cargo run -p aur-operator-api --bin crdgen`. Do not edit.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: packages.aur-operator.bo0tzz.me
+spec:
+  group: aur-operator.bo0tzz.me
+  names:
+    categories:
+    - aur-operator
+    kind: Package
+    plural: packages
+    shortNames:
+    - pkg
+    singular: package
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.pkgbase
+      name: Pkgbase
+      type: string
+    - jsonPath: .spec.profile
+      name: Profile
+      type: string
+    - jsonPath: .status.upstream.version
+      name: Upstream
+      type: string
+    - jsonPath: .status.published.version
+      name: Published
+      type: string
+    - jsonPath: .status.lastBuild.phase
+      name: Last build
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: One pkgbase built for one profile, derived by the controller.
+        properties:
+          spec:
+            description: |-
+              One pkgbase built for one profile, derived by the controller. Named
+              `{profile}.{pkgbase}`, sanitized when the pkgbase isn't a valid object name.
+            properties:
+              pkgbase:
+                description: The real pkgbase, even when the object name is sanitized.
+                type: string
+              profile:
+                type: string
+              review:
+                default:
+                  approvedCommit: ""
+                  required: false
+                description: |-
+                  The review gate hook; not used in the MVP. The gate writes this with
+                  its own server-side-apply field manager.
+                properties:
+                  approvedCommit:
+                    default: ""
+                    type: string
+                  required:
+                    default: false
+                    description: When true, the controller only builds commits up to `approvedCommit`.
+                    type: boolean
+                type: object
+              source:
+                description: Where the PKGBUILD comes from.
+                properties:
+                  kind:
+                    enum:
+                    - aur
+                    - packageSource
+                    type: string
+                  packageSource:
+                    description: The `PackageSource`'s name, when `kind` is `packageSource`.
+                    nullable: true
+                    type: string
+                  path:
+                    default: ""
+                    description: Directory of the PKGBUILD in the repo. Empty for the AUR.
+                    type: string
+                  url:
+                    description: |-
+                      Git URL: `https://aur.archlinux.org/{pkgbase}.git` for the AUR, the
+                      `PackageSource`'s URL otherwise.
+                    type: string
+                required:
+                - kind
+                - url
+                type: object
+            required:
+            - pkgbase
+            - profile
+            - source
+            type: object
+          status:
+            nullable: true
+            properties:
+              conditions:
+                description: "`Ready`, `Building`, `BuildFailed`, `Blocked`, `ArtifactMissing`."
+                items:
+                  description: >-
+                    Condition contains details for one aspect of the current state of this API
+                    Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: >-
+                        lastTransitionTime is the last time the condition transitioned from one status
+                        to another. This should be when the underlying condition changed.  If that is not
+                        known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: >-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      type: string
+                    observedGeneration:
+                      description: >-
+                        observedGeneration represents the .metadata.generation that the condition was
+                        set based upon. For instance, if .metadata.generation is currently 12, but the
+                        .status.conditions[x].observedGeneration is 9, the condition is out of date with
+                        respect to the current state of the instance.
+                      format: int64
+                      type: integer
+                    reason:
+                      description: >-
+                        reason contains a programmatic identifier indicating the reason for the
+                        condition's last transition. Producers of specific condition types may define expected
+                        values and meanings for this field, and whether the values are considered a
+                        guaranteed API. The value should be a CamelCase string. This field may not be empty.
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              dependsOn:
+                description: AUR/source dependencies, from `.SRCINFO` at `upstream.commit`.
+                items:
+                  properties:
+                    package:
+                      description: The `Package` that provides it.
+                      type: string
+                    requirement:
+                      description: As written in `depends`/`makedepends`/`checkdepends`, e.g. `foo>=2`.
+                      type: string
+                  required:
+                  - package
+                  - requirement
+                  type: object
+                type: array
+              lastBuild:
+                nullable: true
+                properties:
+                  name:
+                    type: string
+                  phase:
+                    enum:
+                    - Pending
+                    - Running
+                    - Failed
+                    - Succeeded
+                    type: string
+                required:
+                - name
+                - phase
+                type: object
+              pkgnames:
+                description: From `.SRCINFO` at `upstream.commit`.
+                items:
+                  type: string
+                type: array
+              published:
+                description: What the repo serves now. Cleared when its files go missing.
+                nullable: true
+                properties:
+                  artifacts:
+                    default: []
+                    items:
+                      description: A file the publisher stores and serves (like Flux's `Artifact`).
+                      properties:
+                        digest:
+                          description: "`sha256:<hex>`."
+                          type: string
+                        file:
+                          description: File name, as the publisher named it from the checked `.PKGINFO`.
+                          type: string
+                        size:
+                          description: Size in bytes.
+                          format: uint64
+                          minimum: 0.0
+                          type: integer
+                        url:
+                          description: URL relative to the publisher's public base URL.
+                          type: string
+                      required:
+                      - digest
+                      - file
+                      - size
+                      - url
+                      type: object
+                    type: array
+                  at:
+                    description: >-
+                      Time is a wrapper around time.Time which supports correct marshaling to YAML
+                      and JSON.  Wrappers are provided for many of the factory methods that the time
+                      package offers.
+                    format: date-time
+                    type: string
+                  build:
+                    description: The `PackageBuild` that produced it.
+                    type: string
+                  commit:
+                    type: string
+                  vcsRef:
+                    default: ""
+                    description: "For VCS packages: the upstream ref from `git ls-remote`. Empty otherwise."
+                    type: string
+                  version:
+                    type: string
+                required:
+                - at
+                - build
+                - commit
+                - version
+                type: object
+              unwantedSince:
+                description: Set when `wantedBy` becomes empty; the Package is deleted after a grace period.
+                format: date-time
+                nullable: true
+                type: string
+              upstream:
+                description: The latest state seen in the source.
+                nullable: true
+                properties:
+                  commit:
+                    type: string
+                  vcsRef:
+                    default: ""
+                    description: "For VCS packages: the upstream ref from `git ls-remote`. Empty otherwise."
+                    type: string
+                  version:
+                    type: string
+                required:
+                - commit
+                - version
+                type: object
+              wantedBy:
+                description: "Who wants it. Not ownerReferences: removal needs a grace period."
+                items:
+                  properties:
+                    kind:
+                      enum:
+                      - PackageSet
+                      - Package
+                      type: string
+                    name:
+                      type: string
+                  required:
+                  - kind
+                  - name
+                  type: object
+                type: array
+            type: object
+        required:
+        - spec
+        title: Package
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

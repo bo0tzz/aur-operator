@@ -1,0 +1,147 @@
+use kube::CustomResource;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::{Artifact, Condition, Phase, Time};
+
+/// One pkgbase built for one profile, derived by the controller. Named
+/// `{profile}.{pkgbase}`, sanitized when the pkgbase isn't a valid object name.
+#[derive(CustomResource, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[kube(
+    group = "aur-operator.bo0tzz.me",
+    version = "v1alpha1",
+    kind = "Package",
+    doc = "One pkgbase built for one profile, derived by the controller.",
+    namespaced,
+    status = "PackageStatus",
+    shortname = "pkg",
+    category = "aur-operator",
+    printcolumn = r#"{"name":"Pkgbase","type":"string","jsonPath":".spec.pkgbase"}"#,
+    printcolumn = r#"{"name":"Profile","type":"string","jsonPath":".spec.profile"}"#,
+    printcolumn = r#"{"name":"Upstream","type":"string","jsonPath":".status.upstream.version"}"#,
+    printcolumn = r#"{"name":"Published","type":"string","jsonPath":".status.published.version"}"#,
+    printcolumn = r#"{"name":"Last build","type":"string","jsonPath":".status.lastBuild.phase"}"#
+)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageSpec {
+    /// The real pkgbase, even when the object name is sanitized.
+    pub pkgbase: String,
+    pub profile: String,
+    pub source: PackageSourceRef,
+    /// The review gate hook; not used in the MVP. The gate writes this with
+    /// its own server-side-apply field manager.
+    #[serde(default)]
+    pub review: Review,
+}
+
+/// Where the PKGBUILD comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageSourceRef {
+    pub kind: PackageSourceKind,
+    /// The `PackageSource`'s name, when `kind` is `packageSource`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_source: Option<String>,
+    /// Git URL: `https://aur.archlinux.org/{pkgbase}.git` for the AUR, the
+    /// `PackageSource`'s URL otherwise.
+    pub url: String,
+    /// Directory of the PKGBUILD in the repo. Empty for the AUR.
+    #[serde(default)]
+    pub path: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum PackageSourceKind {
+    Aur,
+    PackageSource,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Review {
+    /// When true, the controller only builds commits up to `approvedCommit`.
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub approved_commit: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageStatus {
+    /// Who wants it. Not ownerReferences: removal needs a grace period.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wanted_by: Vec<WantedBy>,
+    /// Set when `wantedBy` becomes empty; the Package is deleted after a grace period.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwanted_since: Option<Time>,
+    /// From `.SRCINFO` at `upstream.commit`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pkgnames: Vec<String>,
+    /// AUR/source dependencies, from `.SRCINFO` at `upstream.commit`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<Dependency>,
+    /// The latest state seen in the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<UpstreamState>,
+    /// What the repo serves now. Cleared when its files go missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published: Option<Published>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_build: Option<LastBuild>,
+    /// `Ready`, `Building`, `BuildFailed`, `Blocked`, `ArtifactMissing`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<Condition>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WantedBy {
+    pub kind: WantedByKind,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum WantedByKind {
+    /// A host reports one of its pkgnames.
+    PackageSet,
+    /// Another wanted Package depends on it.
+    Package,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Dependency {
+    /// The `Package` that provides it.
+    pub package: String,
+    /// As written in `depends`/`makedepends`/`checkdepends`, e.g. `foo>=2`.
+    pub requirement: String,
+}
+
+/// The upstream state `(commit, version, vcsRef)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamState {
+    pub commit: String,
+    pub version: String,
+    /// For VCS packages: the upstream ref from `git ls-remote`. Empty otherwise.
+    #[serde(default)]
+    pub vcs_ref: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Published {
+    #[serde(flatten)]
+    pub state: UpstreamState,
+    /// The `PackageBuild` that produced it.
+    pub build: String,
+    pub at: Time,
+    #[serde(default)]
+    pub artifacts: Vec<Artifact>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LastBuild {
+    pub name: String,
+    pub phase: Phase,
+}
