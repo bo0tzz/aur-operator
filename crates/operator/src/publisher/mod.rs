@@ -521,9 +521,10 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
     /// ConfigMap [`REPO_KEY_CONFIG_MAP`] for the builder pods' `/config/keys/`.
     pub async fn publish_key(&self, armored: &str) -> anyhow::Result<()> {
         tokio::fs::create_dir_all(self.store.repo_root()).await?;
-        tokio::fs::write(self.store.key_path(), armored)
-            .await
-            .context("writing key.asc")?;
+        let key = self.store.key_path();
+        let tmp = key.with_extension("asc.tmp");
+        tokio::fs::write(&tmp, armored).await.context("writing key.asc")?;
+        tokio::fs::rename(&tmp, &key).await.context("writing key.asc")?;
         self.cluster
             .apply_config_map(REPO_KEY_CONFIG_MAP, [("key.asc".to_owned(), armored.to_owned())].into())
             .await
