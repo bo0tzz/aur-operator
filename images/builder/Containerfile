@@ -1,0 +1,22 @@
+# Build context: the repository root.
+FROM docker.io/archlinux/archlinux:base-devel@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e AS base
+
+FROM base AS build
+RUN pacman -Syu --noconfirm --needed rustup
+WORKDIR /src
+COPY rust-toolchain.toml ./
+RUN rustup toolchain install --profile minimal
+COPY Cargo.toml Cargo.lock ./
+COPY crates crates
+RUN cargo build --release --locked -p aur-operator-builder
+
+FROM base
+RUN pacman -Syu --noconfirm --needed ccache git \
+ && pacman -Scc --noconfirm \
+ && rm -rf /var/lib/pacman/sync/* /etc/pacman.d/gnupg
+RUN useradd --create-home --uid 1000 --user-group builder \
+ && install -d -o builder -g builder /build \
+ && install -d /out
+COPY images/builder/makepkg.conf /etc/makepkg.conf.d/10-aur-operator.conf
+COPY --from=build /src/target/release/aur-operator-build /usr/local/bin/aur-operator-build
+ENTRYPOINT ["/usr/local/bin/aur-operator-build"]

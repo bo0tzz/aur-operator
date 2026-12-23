@@ -1,0 +1,14 @@
+# Test package for the builder image: a signed source. run.sh signs data.txt
+# and fills in the key.
+pkgname=aur-operator-signed
+pkgver=1.0
+pkgrel=1
+arch=(any)
+license=(MIT)
+source=(data.txt data.txt.sig)
+sha256sums=(SKIP SKIP)
+validpgpkeys=(@FPR@)
+
+package() {
+	install -Dm644 data.txt "$pkgdir/usr/share/aur-operator-signed/data.txt"
+}

@@ -1,0 +1,19 @@
+# Test package for the builder image: build() fails.
+pkgname=aur-operator-broken
+# Started while makepkg sources the PKGBUILD, for --printsrcinfo too.
+sleep 3600 &
+pkgver=1.0
+pkgrel=1
+arch=(any)
+license=(MIT)
+
+build() {
+	# A process that outlives the build, holding the log pipe open.
+	sleep 3600 &
+	echo "this build fails on purpose"
+	false
+}
+
+package() {
+	:
+}
