@@ -1,0 +1,726 @@
+# aur-operator design
+
+Status: draft, v1alpha1. This document pins the contracts the pieces build
+against. Change the contract here first, then the code.
+
+## Goal
+
+The AUR packages a host uses are built ahead of time in a Kubernetes cluster
+and served as a signed pacman repository. Then `pacman -Syu` installs them
+like any repo package and never waits on a local compile.
+
+There is no `add` command. A pacman hook reports what a host has installed, and
+everything else follows from that report.
+
+## Decisions
+
+These come from the design discussion (session `49f10f44`):
+
+- **Kubernetes is the control plane.** State lives in custom resources that a
+  controller reconciles. Retries, status, events and logs come from Kubernetes.
+- **"Pluggable" means the builder image contract.** The image takes plain
+  inputs and produces plain outputs. A Job runs it in the cluster, and
+  `podman run` runs it on a laptop. There are no other execution backends.
+- **Use ecosystem formats at the edges.** The report is a plain package list,
+  and custom PKGBUILDs come from a git repo in paru's `[pkgbuilds]` layout. The
+  CRDs hold only the controller's own state.
+- **Only the publisher holds the signing key.** Builds are unsigned, so a
+  malicious PKGBUILD never sees the key.
+- **No full mirror.** Measurements showed it saves minutes per year. A small
+  snapshot pin proxy for the official repos comes after the MVP.
+- **One monorepo**: a Rust workspace with a crate per piece (see
+  [Repository layout](#repository-layout)).
+- **Several hosts from the start.** Reports carry a host and a profile, and
+  each profile gets its own repo. For one host this costs nothing.
+- **The review gate stays open.** `Package` has a field that the gate can set
+  later. The MVP doesn't use it.
+
+## Pieces
+
+```
+ host                                cluster
+┌──────────────┐  report   ┌──────────────────────────────────────────────┐
+│ pacman hook  │──────────▶│ intake ──▶ PackageSet (one per host)          │
+│ + reporter   │  HTTPS    │                │                              │
+└──────────────┘           │                ▼                              │
+       ▲                   │ controller ──▶ Package (one per pkgbase and   │
+       │                   │                │       profile)               │
+       │                   │                ▼                              │
+       │                   │            PackageBuild ──▶ Job (builder image)│
+       │                   │                                  │ upload     │
+       │  pacman -Syu      │                                  ▼            │
+       └───────────────────│──────────────────────────── publisher        │
+            (signed repo)  │                  sign, repo-add, serve        │
+                           └──────────────────────────────────────────────┘
+```
+
+| Piece | Runs where | Does |
+|---|---|---|
+| Reporter | each host | pacman hook and a small binary that sends the report |
+| Intake | cluster | authenticates hosts, writes their report into a `PackageSet` |
+| Controller | cluster | derives `Package`s, watches the AUR, creates `PackageBuild`s and Jobs |
+| Builder image | Job pod | builds one pkgbase at one commit, uploads the unsigned result |
+| Publisher | cluster | checks and signs uploads, runs `repo-add`, serves the repo |
+
+Intake, controller and publisher start as modules of one binary
+(`aur-operator`). They talk only through the CRDs and HTTP contracts below,
+so they can be split later.
+
+## 1. Report
+
+### What the reporter sends
+
+pacman calls an installed package **foreign** when no sync database in
+`pacman.conf` contains it (`pacman -Qm`). That says nothing about the AUR: a
+package is foreign only because no configured repo has it. When the
+aur-operator repo is added to `pacman.conf`, its packages are in a sync
+database like `core` or `extra`, so they are no longer foreign.
+
+The reporter sends the host's **AUR-sourced packages**. That is the union of:
+
+1. foreign packages: `pacman -Qm`;
+2. installed packages from the aur-operator repo: the names from
+   `pacman -Slq aur-operator` that are also in `pacman -Q`, each with the
+   version from `pacman -Q`. Don't take versions from `pacman -Sl`: when the
+   repo has a newer version than the one installed, that column shows the
+   repo's version (and marks the line `[installed: <local version>]`).
+
+If either command fails, the reporter sends nothing. A partial list would
+replace the full one and drop packages.
+
+Part 2 matters. Once a package is served from our repo, it is no longer
+foreign, so `pacman -Qm` stops listing it. Without part 2, a package would
+leave the report as soon as the handover worked, and the controller would
+stop building it.
+
+### Format
+
+The body is plain text in the exact output format of `pacman -Qm`: one package
+per line, the name and the installed version separated by one space.
+
+```
+paru 2.0.4-1
+visual-studio-code-bin 1.96.2-1
+zfs-dkms 2.2.7-1
+```
+
+- Encoding UTF-8, lines end in `\n`. Empty lines are ignored.
+- Lines are sorted by name. Names are unique.
+- Versions are pacman versions: `[epoch:]pkgver-pkgrel`.
+
+The body carries no metadata, so it stays usable outside aur-operator:
+`cut -d' ' -f1 report | pacman -S -` or `aur sync -` read it as is.
+
+### Transport
+
+```
+PUT /api/v1/reports/{host}?arch={arch}&profile={profile}
+Authorization: Bearer {host token}
+Content-Type: text/plain; charset=utf-8
+
+{body}
+```
+
+- `host`: the host name, a DNS label (`[a-z0-9-]{1,63}`). It names the
+  `PackageSet`.
+- `arch`: `uname -m`, e.g. `x86_64`.
+- `profile`: the build profile this host wants, e.g. `znver4`. It must name a
+  `BuildProfile` (see below). The reporter reads it from its config file.
+- The token is per host. Intake keeps a Secret that maps token hashes to host
+  names, and refuses a report for any other host. Hosts never hold Kubernetes
+  credentials.
+- Each report replaces the previous one. The same report twice is a no-op.
+
+Responses: `200` stored, `400` bad body or unknown profile, `401`/`403` bad
+token or wrong host. The `200` body is plain text, one line per package in
+this host's set that needs attention, for the hook to print:
+
+```
+paru failed: build znver4.paru.7 failed 3 times, waiting for a new commit
+foo building: 1.2-1 -> 1.3-1
+```
+
+The hook only prints these lines. A host with nothing to report gets an empty
+body.
+
+### When
+
+A pacman hook runs the reporter after every transaction:
+
+```ini
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = Reporting AUR packages to aur-operator...
+When = PostTransaction
+Exec = /usr/bin/aur-operator-report
+```
+
+The reporter must not fail the transaction. If the server can't be reached, it
+prints a warning and exits 0. The next transaction sends the report again.
+
+### Installing the reporter
+
+The operator builds the reporter itself. A built-in source points at
+`packaging/reporter/` in this repo, and every profile's repo always contains
+`aur-operator-reporter`, whether or not a host reports it. Setting up a host
+needs nothing from the AUR:
+
+1. Add the `[aur-operator]` section to `pacman.conf`, then import and
+   locally sign the repo key.
+2. `pacman -Sy aur-operator-reporter`.
+3. Put the server URL, the host token and the profile in
+   `/etc/aur-operator/reporter.conf`.
+
+The publisher serves these steps, with the right URL and key filled in, at
+`/setup`.
+
+## 2. Custom resources
+
+API group `aur-operator.bo0tzz.me`, version `v1alpha1`. The controller derives
+every resource except `BuildProfile` and `PackageSource`. Nobody writes a
+`Package` by hand.
+
+All resources are namespaced, in the operator's namespace, except where noted.
+
+### BuildProfile (cluster-scoped, written by the admin)
+
+One per target. Each profile gets its own repo.
+
+```yaml
+apiVersion: aur-operator.bo0tzz.me/v1alpha1
+kind: BuildProfile
+metadata:
+  name: znver4
+spec:
+  arch: x86_64
+  # Appended to the builder's default makepkg.conf.
+  # Set -march explicitly; "native" would mean the build node's CPU.
+  makepkgConf: |
+    CFLAGS="-march=znver4 -O2 -pipe -fno-plt -fexceptions"
+    CXXFLAGS="$CFLAGS"
+    RUSTFLAGS="-C target-cpu=znver4"
+  # Optional: scheduling for the build pods, merged over the defaults below.
+  nodeSelector:
+    feature.node.kubernetes.io/cpu-cpuid.AVX512F: "true"
+  resources: {}
+  timeout: 3h                 # the Job's activeDeadlineSeconds
+```
+
+**Builds run natively, with no cross-building.** makepkg has no cross-compile
+mode. Arch Linux itself is x86_64 only, and ARM is the separate Arch Linux ARM
+project with its own repos and base image. The controller always adds
+`kubernetes.io/arch` to the node selector, mapped from pacman's arch name to
+Go's (`x86_64` → `amd64`, `aarch64` → `arm64`). pacman, package metadata and
+repo paths keep pacman's name. A cluster
+without nodes of that arch can't build the profile, and its builds stay
+`Pending` with a `NoNodes` condition. ARM support (`aarch64` profiles on an
+Arch Linux ARM builder image) can come later without changing the contract.
+
+A profile's `-march` can be newer than some x86_64 nodes. Compiling for it
+works on any of them, but a PKGBUILD's `check()` runs the result and fails
+with `SIGILL` on a CPU without those instructions. So set `nodeSelector` to
+nodes with a capable CPU. Node Feature Discovery labels such as the one above
+are one way.
+
+**Default profile.** The deploy manifests ship one profile, `x86-64`, with
+Arch's own default flags (`-march=x86-64 -mtune=generic`). Its packages match
+what the official repos would build, and it runs on any x86_64 node. Tuned
+profiles such as `znver4` are opt-in.
+
+The repo for profile `P` and arch `A` is served at `/repo/P/A/`, and its
+database is named `aur-operator`. A host's `pacman.conf`:
+
+```ini
+[aur-operator]
+Server = https://aur.example.com/repo/znver4/$arch
+```
+
+### PackageSource (written by the admin, optional)
+
+Use a PackageSource for a patched version of an AUR package, a package you
+want to pin or hold back, or your own package that isn't on the AUR.
+
+It is a git repo of PKGBUILDs, in paru's `[pkgbuilds]` layout: a
+directory tree of PKGBUILD directories, scanned up to `depth` levels. Each
+directory with a `PKGBUILD` and a `.SRCINFO` is one pkgbase. A pkgbase found
+here takes priority over the AUR, the same way paru masks AUR packages with
+its pkgbuilds repos.
+
+```yaml
+apiVersion: aur-operator.bo0tzz.me/v1alpha1
+kind: PackageSource
+metadata:
+  name: my-pkgbuilds
+spec:
+  url: https://github.com/example/pkgbuilds.git
+  ref: main        # branch to follow
+  path: ""         # optional subdirectory, like paru's Path
+  depth: 3
+  priority: 100    # higher wins when two sources have the same pkgbase
+```
+
+There is no new file format. A `.SRCINFO` must be committed next to each
+`PKGBUILD`. The controller doesn't run `makepkg --printsrcinfo` on untrusted
+input.
+
+### PackageSet (written by intake)
+
+One per host. It holds the report as is.
+
+```yaml
+apiVersion: aur-operator.bo0tzz.me/v1alpha1
+kind: PackageSet
+metadata:
+  name: shiva                 # the host
+spec:
+  host: shiva
+  arch: x86_64
+  profile: znver4
+  reportedAt: "2026-12-23T12:00:00Z"
+  packages:                   # the report body, line by line
+    - name: paru
+      version: 2.0.4-1
+    - name: visual-studio-code-bin
+      version: 1.96.2-1
+status:
+  observedGeneration: 3
+  # Report names (pkgnames) mapped to the Package that builds them.
+  resolved:
+    - name: paru
+      package: znver4.paru
+  # Names found in no PackageSource and not in the AUR, e.g. local builds.
+  unresolved:
+    - name: my-local-thing
+  conditions: []              # Ready
+```
+
+### Package (derived by the controller)
+
+One per pkgbase and profile. Every AUR dependency that a wanted package needs
+gets its own `Package`.
+
+Name: `{profile}.{pkgbase}`. A pkgbase may contain characters that object
+names can't (`+`, `_`, `@`, upper case). In that case the name is lowercased,
+those characters become `-`, and a short hash of the real pkgbase is appended,
+e.g. `znver4.gtk2-extra-3f9a`. `spec.pkgbase` always holds the real name.
+
+```yaml
+apiVersion: aur-operator.bo0tzz.me/v1alpha1
+kind: Package
+metadata:
+  name: znver4.paru
+spec:
+  pkgbase: paru
+  profile: znver4
+  source:
+    # aur:           url = https://aur.archlinux.org/{pkgbase}.git, path = ""
+    # packageSource: url and path from the PackageSource, path = the directory
+    kind: aur                 # aur | packageSource
+    packageSource: ""         # name, when kind = packageSource
+    url: https://aur.archlinux.org/paru.git
+    path: ""
+  # Review gate hook (not used in the MVP). When `required` is true, the
+  # controller only builds commits up to `approvedCommit`. The gate writes this
+  # field with its own server-side-apply field manager, so the controller's
+  # applies don't overwrite it.
+  review:
+    required: false
+    approvedCommit: ""
+status:
+  # Who wants it. Not ownerReferences: those would delete the Package as soon
+  # as its last owner goes, and removal needs a grace period.
+  wantedBy:
+    - kind: PackageSet
+      name: shiva
+    - kind: Package           # wanted as a dependency
+      name: znver4.some-other-pkg
+  unwantedSince: null         # set when wantedBy becomes empty
+  pkgnames: [paru, paru-debug]   # from .SRCINFO at `upstream.commit`
+  dependsOn:                  # AUR/source dependencies, from .SRCINFO at upstream.commit
+    - package: znver4.foo
+      requirement: foo>=2     # as written in depends/makedepends/checkdepends
+  upstream:                   # latest seen in the source
+    commit: 0123abcd...
+    version: 2.0.4-1
+    vcsRef: ""                # for -git packages: upstream ref from git ls-remote
+  published:                  # what the repo serves now
+    commit: 0123abcd...
+    version: 2.0.4-1
+    vcsRef: ""
+    build: znver4.paru.7
+    at: "2026-12-23T12:10:00Z"
+    artifacts:                # see "Artifacts and storage"
+      - file: paru-2.0.4-1-x86_64.pkg.tar.zst
+        url: /repo/znver4/x86_64/paru-2.0.4-1-x86_64.pkg.tar.zst
+        digest: sha256:9f86d0...
+        size: 4310221
+  lastBuild:
+    name: znver4.paru.7
+    phase: Succeeded
+  conditions: []              # Ready, Building, BuildFailed, Blocked (waiting on review or deps)
+```
+
+Rules for the controller:
+
+- A Package is **wanted** while any `PackageSet` reports one of its pkgnames,
+  or another wanted `Package` depends on it. Dependencies are resolved with
+  paru's crates (`aur-depends`, `raur`, `alpm`, `srcinfo`). Official repo
+  packages are not Packages.
+- When `wantedBy` becomes empty, the controller sets `unwantedSince`. After a
+  grace period (default 14 days) it deletes the Package and asks the publisher
+  to drop its files from the repo. If it is wanted again before then, the
+  controller clears `unwantedSince`.
+- The **upstream state** is `(commit, version, vcsRef)`, with `vcsRef`
+  empty for non-VCS packages. A build is **due** when its version or
+  `vcsRef` differs from the published one, no build for that state is running, every
+  `dependsOn` requirement is met by what the repo publishes now, and the
+  review gate allows the commit. A requirement is met by the published
+  package's version or one of its `provides`, compared the way pacman does
+  (alpm's `vercmp`). So if `bar` starts to need `foo>=2` and the repo still
+  has `foo 1`, `bar` waits for `foo 2` to be published. It doesn't wait for
+  just any `foo` build.
+- **A new commit with the same version is not an update.** That's how
+  pacman and paru see it too: `paru -Sua` compares versions only. The
+  controller records the commit in `upstream`, but builds it only while
+  that version isn't published yet, e.g. a PKGBUILD fix after a failed
+  build. A published file's name contains its version, so rebuilding a
+  published version would need a version bump pacman can see (`pkgrel`
+  `1` → `1.1`). That comes with the soname-rebuild item.
+- At most `maxConcurrentBuilds` builds run at once (operator setting,
+  default 2). Builds over the limit are not created yet; due Packages queue
+  in dependency order, oldest first. Without a limit, a new host's first
+  report would create a Job for every package at once. The scheduler would
+  then fill every node, or leave most pods `Pending` with no order between
+  them.
+- Failed builds retry with backoff (default: 3 tries per upstream state).
+  After that the Package waits for the upstream state to change: a new
+  commit or version, or for VCS packages a new `vcsRef`. A change resets the
+  count. The
+  `BuildFailed` message names the state that failed.
+
+**Failures must be visible**, not only retried. A failing Package shows up in
+four places:
+
+1. the Package's `BuildFailed` condition, with the last build's message and
+   log URL;
+2. a Kubernetes Event on the Package;
+3. a metric, `aur_operator_package_failing{package,profile} 1`, for alerting
+   in the cluster's monitoring;
+4. the hook's output on every host that uses the package, through the report
+   response (see [Transport](#transport)). You see it on your next
+   `pacman -Syu`.
+
+Notifications (ntfy, mail) are a separate item.
+
+### PackageBuild (created by the controller, one per build)
+
+Name: `{package}.{n}`. The owning Package is its ownerReference, so it is
+deleted along with it. It runs as exactly one Job.
+
+**Retention.** The controller keeps at most two PackageBuilds per Package:
+the newest one, and the newest failed one if that is older. Everything
+older is deleted. The history lives in the publisher's logs, not in etcd.
+So a host with 100 AUR packages has between 100 and 200 PackageBuilds, and
+in steady state about 100. Jobs get `ttlSecondsAfterFinished: 3600`, since
+the log is uploaded and the PackageBuild holds the result.
+
+```yaml
+apiVersion: aur-operator.bo0tzz.me/v1alpha1
+kind: PackageBuild
+metadata:
+  name: znver4.paru.7
+  ownerReferences: [{kind: Package, name: znver4.paru}]
+spec:
+  package: znver4.paru
+  pkgbase: paru
+  profile: znver4
+  arch: x86_64
+  source:
+    url: https://aur.archlinux.org/paru.git
+    commit: 0123abcd...       # always a full commit hash, never a branch
+    path: ""
+  version: 2.0.4-1            # expected, from .SRCINFO
+  pkgnames: [paru, paru-debug]   # the only package names the publisher accepts
+  reason: update              # new | update | vcs | retry | manual
+status:
+  phase: Running              # Pending | Running | Succeeded | Failed
+  job: znver4.paru.7
+  startedAt: "..."
+  finishedAt: null
+  artifacts: []               # set by the publisher; same shape as Package.status.published.artifacts
+  logURL: /api/v1/builds/znver4.paru.7/log
+  message: ""
+```
+
+`phase` becomes `Succeeded` only after the publisher has published the
+artifacts. A Job that exits 0 without a successful `finish` call counts as
+`Failed`.
+
+### The Job
+
+Kubernetes retries a failed Job pod on its own: `backoffLimit` defaults to 6.
+The controller owns retries and their backoff, so it turns that off, except
+when the pod was evicted rather than failing:
+
+```yaml
+spec:
+  backoffLimit: 0
+  podFailurePolicy:
+    rules:
+      - action: Ignore        # node drain or preemption: rerun, not counted
+        onPodConditions: [{type: DisruptionTarget}]
+  activeDeadlineSeconds: 10800   # the profile's timeout
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      hostUsers: false
+      serviceAccountName: aur-operator-builder   # no RBAC permissions
+      automountServiceAccountToken: false        # no API token...
+      volumes:
+        - name: upload-token                     # ...only the publisher token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: aur-operator-publisher
+                  expirationSeconds: 3600
+                  path: token
+```
+
+`hostUsers: false` needs volumes that support idmapped mounts. NFS doesn't.
+The builder item has to check this against the cache volume's storage class
+(see [The shared caches](#the-shared-caches)).
+
+So a Job can still run more than one pod, after an eviction. The publisher
+accepts uploads only from the Job's newest pod (see [Auth](#auth)) and
+discards anything an earlier pod uploaded.
+
+## 3. Builder image
+
+The builder image builds one pkgbase at one commit, for one profile. It knows
+nothing about the CRDs. Everything it needs comes from env vars and files, so
+these two do the same thing:
+
+```sh
+kubectl create job ...        # what the controller does
+podman run --env-file build.env -v ./config:/config:ro ghcr.io/bo0tzz/aur-operator-builder
+```
+
+### Inputs
+
+| Input | Required | Meaning |
+|---|---|---|
+| `BUILD_SOURCE_URL` | yes | git URL of the PKGBUILD repo |
+| `BUILD_SOURCE_COMMIT` | yes | full commit hash to build |
+| `BUILD_SOURCE_PATH` | no | directory in the repo holding the PKGBUILD (default: root) |
+| `BUILD_UPLOAD_URL` | no | per-build publisher URL, e.g. `https://publisher/api/v1/builds/znver4.paru.7`. Unset: leave the artifacts in `/out` and don't upload |
+| `BUILD_UPLOAD_TOKEN_FILE` | with upload | file holding the upload token. In the cluster this is a projected service account token (see [Auth](#auth)), re-read before each request because kubelet rotates it |
+| `/config/pacman.conf` | yes | pacman config. It lists the aur-operator repo for this profile, so AUR dependencies install as normal repo packages. The repo's key is trusted through `/config/keys/` |
+| `/config/keys/*.asc` | no | public keys to add and locally sign in the build pod's keyring |
+| `/config/makepkg.conf` | no | appended to the image's default `makepkg.conf` (the profile's `makepkgConf`) |
+| `/cache/srcdest` | no | if mounted, used as `SRCDEST`. The controller mounts only this pkgbase's directory |
+| `/cache/ccache` | no | if mounted, ccache/sccache directory, and `ccache` is enabled in `BUILDENV`. The controller mounts only this pkgbase's and profile's directory |
+| `/out` | no | artifacts are also written here, for local runs |
+
+### What it does
+
+1. Clone `BUILD_SOURCE_URL`, check out `BUILD_SOURCE_COMMIT`, change to
+   `BUILD_SOURCE_PATH`.
+2. As root: install `depends`, `makedepends` and `checkdepends` from
+   `.SRCINFO` with pacman, using `/config/pacman.conf`.
+3. Drop to an unprivileged `builder` user (`setpriv`, clearing all
+   capabilities) and run `makepkg --noconfirm`. There is no `-s`, because
+   the dependencies are already installed. The PKGBUILD being built only
+   runs in this step.
+4. Upload the result (below).
+
+It never signs anything. Its only credential is its upload token.
+
+**Trust boundary.** In step 2, the install scriptlets and alpm hooks of AUR
+dependencies (packages we built ourselves) run as root in the pod. That's
+deliberate, and suppressing them would add nothing. A build already trusts
+its dependencies completely: it links against their libraries and runs their
+binaries as the build user. So a malicious dependency can taint the dependent
+package's output whether or not its scriptlet runs. Root in the pod can reach
+no more than that: it is confined by the user namespace, and the pod's only
+credential is an upload identity for this one build, whose output the
+publisher checks (see [Publisher](#4-publisher)). Two things keep a bad
+package from spreading further: the review gate (a separate item), and the
+publisher's check that a build can only publish its own pkgnames.
+
+**Why one container and not a root init container.** An init container can't
+install the dependencies for the build container: each container has its own
+root filesystem, and pacman installs to `/usr`. Instead, the pod runs with
+`hostUsers: false`, a pod user namespace. That is on by default since
+Kubernetes 1.33 and GA in 1.36. Root in the pod then maps to an unprivileged
+UID on the node, so the short root step has no power outside the pod. The pod
+is never privileged, and a fresh pod is the clean chroot, so no
+`makechrootpkg` is needed.
+
+### Outputs
+
+Exit code 0 means the build and the upload succeeded. Anything else is a
+failure. With `BUILD_UPLOAD_URL` set, the uploads are:
+
+```
+PUT  {BUILD_UPLOAD_URL}/files/{filename}   # each *.pkg.tar.zst, unsigned
+PUT  {BUILD_UPLOAD_URL}/log                # full build log; also on failure
+POST {BUILD_UPLOAD_URL}/finish             # last call
+     {"result": "succeeded" | "failed",
+      "files": ["paru-2.0.4-1-x86_64.pkg.tar.zst", ...],
+      "message": "..."}
+Authorization: Bearer {token}
+```
+
+The log is uploaded even when the build fails, and `finish` is sent with
+`"result": "failed"`.
+
+## 4. Publisher
+
+The publisher receives builds, checks them, signs them, and serves the repo.
+
+- **It authenticates the pod**, not a shared secret (see [Auth](#auth)), and
+  accepts uploads for a build only while the build is `Running`. Uploads are
+  staged per pod, and `finish` publishes them.
+- **It checks before it signs.** On `finish` with `succeeded`, each file must
+  be a package whose `.PKGINFO` has a `pkgname` from the build's `pkgnames`,
+  `pkgbase` equal to the build's `pkgbase`, `arch` equal to the build's arch
+  or `any`, and the expected version. Without this check, a malicious
+  PKGBUILD could upload a package named `glibc` and have it signed. VCS
+  packages (`-git` and the like) set their version in `pkgver()` at build
+  time, so for them the version only has to be newer than the published one.
+- **It names the files itself.** The upload's filename is ignored. The
+  publisher names each file
+  `{pkgname}-{epoch:pkgver-pkgrel}-{arch}.pkg.tar.zst` from the checked
+  `.PKGINFO`. If a file with that name already exists with a different
+  digest, it rejects the build instead of overwriting the file. The repo
+  database and the artifact records use only these names. So no upload can
+  replace another package's file at an existing URL.
+- **Signing and repo-add.** It writes a detached signature for each package,
+  then adds all of a build's packages with one `repo-add --sign` (no
+  `--remove`: that would delete the old file, which pruning keeps), so the
+  repo never shows half a build. The repo database is signed too.
+- **Serving.** It serves `/repo/{profile}/{arch}/` as static files: the
+  `aur-operator.db`/`.files` databases and their `.sig`, plus the packages and
+  their `.sig`. The public key is at `/repo/key.asc`. Clients import it with
+  `pacman-key --add` and `pacman-key --lsign-key`.
+- **Pruning.** It keeps the current and the previous file of each package, so
+  a host that has not refreshed its database yet can still download. Older
+  files and their `.sig` are deleted after each publish, separately from
+  `repo-add`.
+- **Logs.** It keeps build logs at `/api/v1/builds/{build}/log`: the last 10
+  per Package, including those of deleted PackageBuilds.
+- It records the result in the PackageBuild's status (`artifacts`, `phase`)
+  and the Package's `published`.
+
+### Artifacts and storage
+
+This follows Flux's source-controller. A controller owns a store, serves it
+over HTTP, and puts each artifact's URL and digest in the status of the
+object that produced it. Consumers fetch by URL, and the cluster state says
+what exists.
+
+- **The store is a PersistentVolume owned by the publisher**, mounted
+  read-write only there:
+
+  ```
+  /data/repo/{profile}/{arch}/   aur-operator.db, .files, packages, .sig files
+  /data/logs/{package}/{build}.log
+  /data/staging/{build}/{pod}/   uploads before finish
+  ```
+
+  The `repo/` tree is the pacman repo, served as static files. pacman needs
+  nothing else.
+- **Artifact records** carry `file`, `url`, `digest` (`sha256:`) and `size`,
+  like Flux's `Artifact`. They are in `PackageBuild.status.artifacts` and
+  `Package.status.published.artifacts`. The URL is relative to the
+  publisher's public base URL.
+- **The disk is the source of truth for the repo, not the CRDs.** At
+  startup, and every hour, the publisher checks each Package's
+  `status.published.artifacts` against the disk (that the file exists and
+  its digest matches). For a Package with a missing or changed file, it
+  clears `status.published` and sets an `ArtifactMissing` condition. The
+  upstream state then differs from the empty published state, so a build
+  becomes due under the normal rule. After a lost PVC, the publisher first
+  creates empty repo databases, and everything is rebuilt in dependency
+  order.
+- **Object storage** (S3) can be added as a second backend later: the
+  publisher would answer package downloads with a redirect, as the pin
+  proxy will. Nothing in the contracts changes. A single PVC is enough for
+  one person: the repo holds two versions of each package.
+
+## Auth
+
+| From → to | How |
+|---|---|
+| Host reporter → intake | Bearer token per host. Intake stores only token hashes, in a Secret, and binds each token to one host name |
+| Host pacman → repo | None needed for reads: packages and databases are signed. Put it behind your ingress auth if you like; pacman supports `https://user:pass@…` in `Server` |
+| Builder pod → publisher | A projected service account token, audience `aur-operator-publisher`, valid 1 hour, bound to the pod. The publisher sends it in a `TokenReview` with `spec.audiences: [aur-operator-publisher]` (without that, the API server checks for its own audience and rejects the token). It accepts only `status.authenticated: true` with `aur-operator-publisher` in `status.audiences`. The response names the pod (`authentication.kubernetes.io/pod-name` and `pod-uid` in `user.extra`). The publisher looks up the pod and follows its ownerReference to the Job and the PackageBuild. The pod must be the Job's newest pod and the build must be `Running`. No secret is minted or stored, and the token dies with the pod |
+| Controller, publisher → Kubernetes API | Their own service account with RBAC: the CRDs, Jobs, Pods (read), Events, and `tokenreviews` create |
+| Builder pod → Kubernetes API | None: `automountServiceAccountToken: false`, and the builder service account has no RBAC |
+| Controller ↔ publisher | The same process in the MVP. If they are split later, the same `TokenReview` scheme with service accounts |
+
+For a local `podman run` there is no upload, or an operator-issued token for
+debugging.
+
+### The shared caches
+
+A shared ccache or source cache would let one malicious PKGBUILD poison
+another package's build: it could plant object files or tarballs that a
+later build trusts. To prevent that:
+
+- The cache volume holds one directory per pkgbase, and a Job mounts only
+  its own with `subPath`. A build can only poison its own later builds,
+  which run the same PKGBUILD anyway.
+- `SRCDEST` holds only downloads that makepkg checks against the PKGBUILD's
+  checksums, except VCS sources and `SKIP` checksums. The per-pkgbase
+  directory covers those.
+- ccache is also split per profile, since the flags differ.
+- Caches are disposable. Deleting a directory only costs a slower build.
+
+`subPath` mounts of one `ReadWriteMany` volume need RWX storage. With only
+`ReadWriteOnce`, the controller can instead pin builds to the cache's node.
+That choice belongs to the builder and controller items.
+
+## Repository layout
+
+```
+crates/
+  api/          CRD types (kube-rs derive), report format parser and printer
+  operator/     the aur-operator binary: intake, controller, publisher
+  reporter/     aur-operator-report, the client binary
+images/
+  builder/      the builder image (Containerfile and entrypoint)
+packaging/
+  reporter/     PKGBUILD for the reporter and the pacman hook
+deploy/         CRDs and manifests
+docs/
+```
+
+The CRD YAML in `deploy/` is generated from `crates/api`, so the Rust types
+are the source of truth for the schema. This document is the source of truth
+for what the fields mean.
+
+## Out of scope for the MVP
+
+These are tracked as separate work items:
+
+- Rebuilds on soname and language-version bumps. A later rebuild needs a
+  version bump that pacman sees as newer, e.g. `pkgrel` `1` → `1.1`. It will
+  add a field to `PackageBuild.spec`.
+- The snapshot pin proxy for the official repos.
+- The review gate: what it guards against, and who sets
+  `Package.spec.review`.
+- Starting the server build at first install (paru `PreBuildCommand`).
+- Build log streaming and notifications.
+- A web dashboard. Kubernetes tools (k9s, Headlamp) already show the CRDs,
+  and the hook shows failures where you'll see them. A page from the
+  publisher listing hosts, packages, failing builds and logs could come with
+  the notifications work, once it's clear what is missing.
+- `aarch64` profiles on an Arch Linux ARM builder image.
