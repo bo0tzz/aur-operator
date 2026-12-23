@@ -89,7 +89,7 @@ done
 	fail "hello: finish's files don't match the uploads"
 grep -q "Starting check()" "$work/hello/log" || fail "hello: the log shows no check()"
 [[ $(podman unshare find "$work/cache/hello/ccache" -type f -name "*R" | wc -l) -gt 0 ]] ||
-	fail "hello: ccache stored nothing"
+	fail "hello: ccache stored nothing: $(podman unshare find "$work/cache/hello/ccache")"
 echo "ok"
 
 echo "=== broken: a failing build still uploads its log and finishes as failed"
