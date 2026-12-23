@@ -386,6 +386,9 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                 }
                 if *new {
                     let _ = remove_if_exists(target).await;
+                    if self.lock.check().is_err() {
+                        break;
+                    }
                     let _ = remove_if_exists(&sig_path(target)).await;
                 }
             }
@@ -394,14 +397,15 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
 
         let current: Vec<String> = checked.iter().map(|c| c.file.clone()).collect();
         let names: Vec<&str> = checked.iter().map(|c| c.info.pkgname.as_str()).collect();
-        if let Err(e) = self.lock.check() {
-            tracing::warn!("not pruning {}: {e}", dir.display());
-        } else {
-            match self.store.prune(&dir, &names, &current, &previous_files).await {
-                Ok(deleted) if !deleted.is_empty() => tracing::info!(?deleted, "pruned old packages"),
-                Ok(_) => {}
-                Err(e) => tracing::warn!("pruning {}: {e}", dir.display()),
-            }
+        let may_write = || self.lock.check().is_ok();
+        match self
+            .store
+            .prune(&dir, &names, &current, &previous_files, may_write)
+            .await
+        {
+            Ok(deleted) if !deleted.is_empty() => tracing::info!(?deleted, "pruned old packages"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("pruning {}: {e}", dir.display()),
         }
 
         let artifacts = checked
@@ -671,6 +675,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                 if let Some(path) = self.store.artifact_path(&a.url) {
                     self.lock.check()?;
                     remove_if_exists(&path).await?;
+                    self.lock.check()?;
                     remove_if_exists(&sig_path(&path)).await?;
                 }
             }

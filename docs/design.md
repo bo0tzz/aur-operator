@@ -747,9 +747,11 @@ what exists.
   Lease `aur-operator-publisher` while they run, so only one replica writes
   the repo at a time. Before each file it links, signs or deletes, and
   before `repo-add`, a replica checks that its last renewal is still within
-  the Lease (less a margin); otherwise `finish` answers `503` and the build
-  retries. A replica that can't renew in time exits, which ends any
-  `gpg` or `repo-add` it started: the publisher is the container's PID 1.
+  the Lease (less a margin). If that fails before `repo-add`, `finish`
+  answers `503` and the build retries; in pruning, or in undoing a failed
+  publish, the replica just stops deleting, and the audit stops with an
+  error. A replica that can't renew in time exits, which ends any `gpg`
+  or `repo-add` it started: the publisher is the container's PID 1.
   This relies on timing, like any Lease. A replica that stalls after a
   check can still finish that one step, such as a `repo-add` already
   running, after another replica took over. Files linked into the repo by
