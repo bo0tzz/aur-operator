@@ -694,6 +694,9 @@ mod real_tools {
     use std::process::Command;
 
     use super::*;
+    use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey};
+
+    use crate::publisher::signing_key;
     use crate::publisher::tools::{Gpg, RepoTools};
 
     fn have(cmd: &str) -> bool {
@@ -778,6 +781,48 @@ mod real_tools {
         let listing = String::from_utf8_lossy(&listing.stdout);
         assert!(listing.contains("paru-2.0.4-1/desc"), "{listing}");
         assert!(repo.join("aur-operator.files.sig").exists());
+    }
+
+    #[tokio::test]
+    async fn generated_key_signs_and_must_match_the_published_key() {
+        if !have("gpg") {
+            eprintln!("skipped: gpg is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let gnupg = dir.path().join("gnupg");
+        let new_key = |name: &str| {
+            let key_file = dir.path().join(format!("{name}.asc"));
+            std::fs::write(&key_file, Gpg::generate("aur-operator test").unwrap()).unwrap();
+            key_file
+        };
+        let key = new_key("signing");
+        let tools = Gpg::import(&gnupg, &key).await.unwrap();
+
+        let file = dir.path().join("file");
+        std::fs::write(&file, "signed").unwrap();
+        tools.sign(&file).await.unwrap();
+        let (public, _) = SignedPublicKey::from_string(&tools.export_public().await.unwrap()).unwrap();
+        let sig = DetachedSignature::from_bytes(&std::fs::read(dir.path().join("file.sig")).unwrap()[..]).unwrap();
+        sig.verify(&public, b"signed").unwrap();
+
+        let published = dir.path().join("key.asc");
+        signing_key::check_matches_published(&tools, &published).await.unwrap();
+        std::fs::write(&published, tools.export_public().await.unwrap()).unwrap();
+        signing_key::check_matches_published(&tools, &published).await.unwrap();
+
+        // A restarted container keeps its emptyDir: a wrong key, then the right one again.
+        let other = Gpg::import(&gnupg, &new_key("other")).await.unwrap();
+        let err = signing_key::check_matches_published(&other, &published)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(tools.fingerprint()), "{err}");
+        let restored = Gpg::import(&gnupg, &key).await.unwrap();
+        assert_eq!(restored.fingerprint(), tools.fingerprint());
+        signing_key::check_matches_published(&restored, &published)
+            .await
+            .unwrap();
     }
 }
 
