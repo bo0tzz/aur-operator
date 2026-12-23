@@ -341,6 +341,17 @@ impl Controller {
                     None => Some("its Package is gone".into()),
                 };
                 if let Some(why) = stale {
+                    // A created Job whose create response was lost would make
+                    // the build look unstarted; the watch picks it up later.
+                    match jobs_api.get_opt(&job_name).await {
+                        Ok(None) => {}
+                        Ok(Some(j)) if !owned_by(&j, build.as_ref()) => {}
+                        Ok(Some(_)) => continue,
+                        Err(e) => {
+                            tracing::warn!(build = build.name_any(), "getting Job {job_name}: {e:#}");
+                            continue;
+                        }
+                    }
                     tracing::info!(build = build.name_any(), "dropping a build that never started: {why}");
                     match builds_api.delete(&build.name_any(), &DeleteParams::default()).await {
                         Ok(_) => {}
