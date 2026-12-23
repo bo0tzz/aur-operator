@@ -1,0 +1,19 @@
+# The aur-operator binary: intake, controller and publisher. Arch Linux,
+# because the controller links libalpm and the publisher runs repo-add.
+# Build from the repository root: podman build -f images/operator/Containerfile .
+FROM docker.io/archlinux/archlinux:base-devel@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e AS build
+RUN pacman -Syu --noconfirm --needed rustup \
+ && pacman -Scc --noconfirm
+WORKDIR /src
+COPY rust-toolchain.toml ./
+RUN rustup show active-toolchain || rustup toolchain install
+COPY . .
+RUN cargo build --release --locked -p aur-operator
+
+FROM docker.io/library/archlinux:base-20261220.0.641360@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
+RUN pacman -Syu --noconfirm --needed git gnupg pacman \
+ && pacman -Scc --noconfirm \
+ && rm -rf /var/lib/pacman/sync/*
+COPY --from=build /src/target/release/aur-operator /usr/local/bin/aur-operator
+USER 65534:65534
+ENTRYPOINT ["/usr/local/bin/aur-operator"]

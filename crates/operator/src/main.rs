@@ -1,5 +1,5 @@
 //! The aur-operator binary. Intake, controller and publisher are modules of it
-//! (`docs/design.md` § Pieces); so far only the publisher exists.
+//! (`docs/design.md` § Pieces).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -10,6 +10,9 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
+mod controller;
+mod intake;
+mod names;
 mod publisher;
 
 use publisher::cluster::KubeCluster;
@@ -28,6 +31,10 @@ struct Cli {
 enum Command {
     /// Receive builds, sign them, run repo-add and serve the repo.
     Publisher(PublisherArgs),
+    /// Intake and the controller: take reports, derive Packages, run builds.
+    Controller(Box<controller::cli::ControllerArgs>),
+    /// Print a new report token for a host and store its hash.
+    AddHost(controller::cli::AddHostArgs),
 }
 
 #[derive(clap::Args)]
@@ -63,10 +70,13 @@ fn parse_secs(s: &str) -> Result<Duration, String> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
     match Cli::parse().command {
         Command::Publisher(args) => run_publisher(args).await,
+        Command::Controller(args) => controller::cli::run(*args).await,
+        Command::AddHost(args) => controller::cli::add_host(args).await,
     }
 }
 
