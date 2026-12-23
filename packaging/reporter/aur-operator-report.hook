@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = Reporting AUR packages to aur-operator...
+When = PostTransaction
+Exec = /usr/bin/aur-operator-report

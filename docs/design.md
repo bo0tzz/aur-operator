@@ -183,8 +183,18 @@ needs nothing from the AUR:
 1. Add the `[aur-operator]` section to `pacman.conf`, then import and
    locally sign the repo key.
 2. `pacman -Sy aur-operator-reporter`.
-3. Put the server URL, the host token and the profile in
-   `/etc/aur-operator/reporter.conf`.
+3. Set the server URL, the host token and the profile in
+   `/etc/aur-operator/reporter.conf`, a TOML file:
+
+   ```toml
+   server = "https://aur-operator.example.com"
+   token = "..."
+   profile = "znver4"
+   # host = "shiva"          # default: the host name up to its first dot
+   # repo = "aur-operator"   # the repo's section in pacman.conf
+   ```
+4. Send the first report with `sudo aur-operator-report`. The install ran the
+   hook before the config existed, and editing the config doesn't run pacman.
 
 The publisher serves these steps, with the right URL and key filled in, at
 `/setup`.

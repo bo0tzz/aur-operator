@@ -216,8 +216,17 @@ sudo pacman-key --lsign-key {fingerprint}
 
 sudo pacman -Sy aur-operator-reporter
 
-# 4. Put the server URL ({base}), this host's token and the profile
-#    ({profile}) in /etc/aur-operator/reporter.conf.
+# 4. Set these in /etc/aur-operator/reporter.conf. The token comes from
+#    `aur-operator add-host <host>` in the cluster.
+
+server = "{base}"
+token = "<token>"
+profile = "{profile}"
+
+# 5. Send the first report. After this, pacman sends one after every
+#    transaction.
+
+sudo aur-operator-report
 "#
     )
 }
