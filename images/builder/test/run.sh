@@ -33,12 +33,14 @@ fail() {
 	exit 1
 }
 
-# Each fixture as a git repo served over dumb HTTP, so the builder's shallow
+# fixture_repo NAME [PREPARE...]: the fixture as a git repo, after running
+# PREPARE with its directory. Served over dumb HTTP, so the builder's shallow
 # fetch by hash fails and it falls back to fetching everything.
 fixture_repo() {
 	local name=$1 repo=$work/git/$1.git src=$work/src/$1
 	mkdir -p "$src"
 	cp -R "$here/fixtures/$name/." "$src"
+	[[ $# -lt 2 ]] || "${@:2}" "$src"
 	git -C "$src" init --quiet
 	git -C "$src" add -A
 	git -C "$src" -c user.name=test -c user.email=test@example.com commit --quiet -m "$name"
@@ -158,6 +160,36 @@ if builder \
 fi
 jq -e '.result == "failed" and (.message | test("BUILD_SOURCE_COMMIT"))' "$work/bad-input/finish.json" >/dev/null ||
 	fail "bad input: finish says $(cat "$work/bad-input/finish.json" 2>/dev/null)"
+echo "ok"
+
+# sign_source DIR: signs DIR/data.txt with a new key, and puts the public key
+# where the AUR keeps them, keys/pgp/{fingerprint}.asc.
+sign_source() {
+	local dir=$1 fpr
+	export GNUPGHOME=$work/gnupg
+	install -d -m 0700 "$GNUPGHOME"
+	gpg --batch --quiet --passphrase '' --quick-gen-key 'aur-operator test <test@example.com>' ed25519 sign never
+	fpr=$(gpg --batch --with-colons --list-keys test@example.com | awk -F: '$1 == "fpr" { print $10; exit }')
+	echo "signed data" >"$dir/data.txt"
+	gpg --batch --quiet --detach-sign --output "$dir/data.txt.sig" "$dir/data.txt"
+	mkdir -p "$dir/keys/pgp"
+	gpg --batch --armor --export "$fpr" >"$dir/keys/pgp/$fpr.asc"
+	sed -i "s/@FPR@/$fpr/" "$dir/PKGBUILD"
+	unset GNUPGHOME
+}
+
+echo "=== signed: a signed source verifies with the key from keys/pgp"
+commit=$(fixture_repo signed sign_source)
+start_publisher "$work/signed"
+mkdir -p "$work/out/signed"
+builder \
+	-e BUILD_SOURCE_URL="http://127.0.0.1:$port/git/signed.git" \
+	-e BUILD_SOURCE_COMMIT="$commit" \
+	-v "$work/out/signed:/out" ||
+	fail "signed: the builder failed"
+compgen -G "$work/out/signed/aur-operator-signed-1.0-1-any.pkg.tar.zst" >/dev/null || fail "signed: no package in /out"
+grep -q Passed < <(grep -A1 'Verifying source file signatures' "$work/out/signed/build.log") ||
+	fail "signed: the log shows no signature check"
 echo "ok"
 
 # aur PKGBASE: build the AUR's current HEAD of PKGBASE, with no upload.

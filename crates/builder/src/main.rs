@@ -96,7 +96,8 @@ impl Build {
         self.setup_pacman()?;
         self.setup_makepkg()?;
         self.fetch_source(inputs)?;
-        self.install_dependencies()?;
+        let srcinfo = self.install_dependencies()?;
+        self.import_source_keys(&srcinfo)?;
 
         self.stage("building");
         let built = self
@@ -186,7 +187,10 @@ impl Build {
         self.log
             .line(format_args!("{} at {}", inputs.source_url, inputs.commit));
         let git = |b: &Self| b.builder("git").args(["-C", SRC]);
-        self.builder("git").args(["init", "--quiet", SRC]).run(&self.log)?;
+        let format = if inputs.commit.len() == 64 { "sha256" } else { "sha1" };
+        self.builder("git")
+            .args(["init", "--quiet", &format!("--object-format={format}"), SRC])
+            .run(&self.log)?;
         git(self)
             .args(["remote", "add", "origin", &inputs.source_url])
             .run(&self.log)?;
@@ -222,7 +226,8 @@ impl Build {
         Ok(())
     }
 
-    fn install_dependencies(&mut self) -> Result<()> {
+    /// Returns the .SRCINFO it read.
+    fn install_dependencies(&mut self) -> Result<String> {
         self.stage("installing dependencies");
         let committed = self.dir.join(".SRCINFO");
         let srcinfo = if committed.is_file() {
@@ -262,7 +267,37 @@ impl Build {
         Cmd::root("pacman")
             .args(["-Syu", "--noconfirm", "--needed", "--"])
             .args(&deps)
-            .run(&self.log)
+            .run(&self.log)?;
+        Ok(srcinfo)
+    }
+
+    /// Puts the keys in `validpgpkeys` into the build user's keyring, so
+    /// makepkg can verify signed sources: from `keys/pgp/{fingerprint}.asc`
+    /// in the repository, the AUR's convention, or else from a keyserver.
+    fn import_source_keys(&mut self, srcinfo: &str) -> Result<()> {
+        let keys = srcinfo::pgp_keys(srcinfo)?;
+        if keys.is_empty() {
+            return Ok(());
+        }
+        self.stage("importing source signing keys");
+        for fpr in keys {
+            let file = self.dir.join("keys/pgp").join(format!("{fpr}.asc"));
+            let imported = if file.is_file() {
+                self.builder("gpg")
+                    .args(["--batch", "--import"])
+                    .arg(&file)
+                    .run(&self.log)
+            } else {
+                self.builder("gpg")
+                    .args(["--batch", "--recv-keys", &fpr])
+                    .run(&self.log)
+            };
+            if let Err(err) = imported {
+                self.log.line(format_args!("could not import key {fpr}: {err:#}"));
+            }
+        }
+        kill_builder();
+        Ok(())
     }
 
     /// Copies the packages, with the build user's read access, into a
@@ -398,7 +433,17 @@ fn run() -> Result<()> {
             message
         }
     };
-    build.log.close()?;
+    let (result, message) = match (result, build.log.close()) {
+        (result, Ok(())) => (result, message),
+        (Ok(()), Err(err)) => {
+            let message = format!("writing the log failed: {err:#}");
+            (Err(anyhow::anyhow!("{message}")), message)
+        }
+        (Err(e), Err(err)) => {
+            eprintln!("==> aur-operator: ERROR: writing the log failed: {err:#}");
+            (Err(e), message)
+        }
+    };
 
     let Some((url, token)) = upload.ok().flatten() else {
         if Path::new(OUT).is_dir() {

@@ -541,12 +541,15 @@ podman run --env-file build.env -v ./config:/config:ro ghcr.io/bo0tzz/aur-operat
    `.SRCINFO` with pacman, using `/config/pacman.conf`. Without a committed
    `.SRCINFO`, the builder first generates it with `makepkg --printsrcinfo`
    as the `builder` user, which sources the PKGBUILD.
-3. As the unprivileged `builder` user (`setpriv`, clearing all
+3. As the build user, import the keys in `validpgpkeys`, from
+   `keys/pgp/{fingerprint}.asc` in the repository (the AUR convention) or
+   else from a keyserver, so makepkg can verify signed sources.
+4. As the unprivileged `builder` user (`setpriv`, clearing all
    capabilities), run `makepkg --noconfirm`. There is no `-s`, because the
    dependencies are already installed. Apart from the `.SRCINFO` step, the
    PKGBUILD runs only here, and never as root. When makepkg exits, every
    process of the `builder` user is killed.
-4. Upload the result (below). Root copies the packages with the build
+5. Upload the result (below). Root copies the packages with the build
    user's read access into a root-only directory and uploads from there, so
    a symlink the build leaves behind can't make root read another file.
 

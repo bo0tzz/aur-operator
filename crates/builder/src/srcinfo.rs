@@ -35,6 +35,23 @@ pub fn dependencies(srcinfo: &str, carch: &str) -> Result<Vec<String>> {
     Ok(deps)
 }
 
+/// The fingerprints in `validpgpkeys`, for verifying signed sources.
+pub fn pgp_keys(srcinfo: &str) -> Result<Vec<String>> {
+    let mut keys = Vec::new();
+    for line in srcinfo.lines() {
+        if let Some(("validpgpkeys", value)) = line.trim().split_once(" = ") {
+            let fpr = value.trim();
+            if fpr.len() != 40 || !fpr.bytes().all(|b| b.is_ascii_hexdigit()) {
+                bail!("invalid validpgpkeys entry {fpr:?} in .SRCINFO");
+            }
+            keys.push(fpr.to_ascii_uppercase());
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    Ok(keys)
+}
+
 /// A dependency is a package name with an optional version constraint
 /// (`foo`, `foo>=1.2`, `foo=1:2.0-1`). Anything else is refused, so nothing
 /// from the repository can reach pacman as an option.
@@ -119,5 +136,13 @@ pkgname = example-data
     #[test]
     fn a_bad_dependency_fails_the_parse() {
         assert!(dependencies("pkgbase = x\n\tdepends = --overwrite=*\n", "x86_64").is_err());
+    }
+
+    #[test]
+    fn pgp_keys_are_full_fingerprints() {
+        let srcinfo = "pkgbase = x\n\tvalidpgpkeys = 0123456789abcdef0123456789ABCDEF01234567\n";
+        assert_eq!(pgp_keys(srcinfo).unwrap(), ["0123456789ABCDEF0123456789ABCDEF01234567"]);
+        assert!(pgp_keys("pkgbase = x\n\tvalidpgpkeys = --recv-keys\n").is_err());
+        assert!(pgp_keys("pkgbase = x\n\tvalidpgpkeys = DEADBEEF\n").is_err());
     }
 }
