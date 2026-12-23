@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod cluster;
 pub mod http;
+pub mod lock;
 pub mod pkginfo;
 pub mod signing_key;
 pub mod store;
@@ -26,6 +27,7 @@ use tokio::io::AsyncWriteExt;
 
 use self::auth::Uploader;
 use self::cluster::{Cluster, WriteError};
+use self::lock::RepoLock;
 use self::pkginfo::{PKGEXT, PkgInfo};
 use self::store::{Store, remove_if_exists, safe_segment};
 use self::tools::RepoTools;
@@ -102,9 +104,7 @@ pub struct Publisher<C, T> {
     pub tools: T,
     pub store: Store,
     pub config: Config,
-    /// Serializes publishing and auditing: repo-add must not run twice on one
-    /// database, and the audit must not see a half-written publish.
-    lock: tokio::sync::Mutex<()>,
+    lock: RepoLock,
 }
 
 /// A checked package, ready to move into the repo.
@@ -117,13 +117,13 @@ struct Checked {
 }
 
 impl<C: Cluster, T: RepoTools> Publisher<C, T> {
-    pub fn new(cluster: C, tools: T, store: Store, config: Config) -> Self {
+    pub fn new(cluster: C, tools: T, store: Store, config: Config, lock: RepoLock) -> Self {
         Publisher {
             cluster,
             tools,
             store,
             config,
-            lock: tokio::sync::Mutex::new(()),
+            lock,
         }
     }
 

@@ -1,5 +1,5 @@
-//! Leader election with a `coordination.k8s.io` Lease. Every replica runs the
-//! watches and intake; only the Lease holder runs the planner and reconciler.
+//! Mutual exclusion between replicas with a `coordination.k8s.io` Lease: the
+//! controller's leader election, and the publisher's writes to the repo.
 
 use std::time::Duration;
 
@@ -12,7 +12,6 @@ use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use kube::api::{Api, ObjectMeta, PostParams};
 use kube::{Client, ResourceExt};
 
-pub const LEASE_NAME: &str = "aur-operator-controller";
 /// How long a holder that stops renewing keeps the Lease.
 const LEASE_DURATION: Duration = Duration::from_secs(15);
 const RENEW_EVERY: Duration = Duration::from_secs(5);
@@ -22,13 +21,15 @@ const MARGIN: Duration = Duration::from_secs(2);
 
 pub struct Elector {
     api: Api<Lease>,
+    name: String,
     identity: String,
 }
 
 impl Elector {
-    pub fn new(client: Client, namespace: &str, identity: String) -> Self {
+    pub fn new(client: Client, namespace: &str, name: &str, identity: String) -> Self {
         Self {
             api: Api::namespaced(client, namespace),
+            name: name.to_owned(),
             identity,
         }
     }
@@ -41,11 +42,15 @@ impl Elector {
             let start = Instant::now();
             match self.try_hold(Timestamp::now()).await {
                 Ok(true) => {
-                    tracing::info!(identity = self.identity, "holding the Lease {LEASE_NAME}");
+                    tracing::info!(identity = self.identity, lease = self.name, "holding the Lease");
                     return start;
                 }
                 Ok(false) if !waiting_logged => {
-                    tracing::info!(identity = self.identity, "another replica holds the Lease; waiting");
+                    tracing::info!(
+                        identity = self.identity,
+                        lease = self.name,
+                        "another replica holds the Lease; waiting"
+                    );
                     waiting_logged = true;
                 }
                 Ok(false) => {}
@@ -66,9 +71,9 @@ impl Elector {
             let start = Instant::now();
             match tokio::time::timeout_at(deadline, self.try_hold(Timestamp::now())).await {
                 Ok(Ok(true)) => renewed = start,
-                Ok(Ok(false)) => return anyhow::anyhow!("another replica took the Lease {LEASE_NAME}"),
+                Ok(Ok(false)) => return anyhow::anyhow!("another replica took the Lease {}", self.name),
                 Ok(Err(e)) => tracing::warn!("renewing the Lease: {e:#}"),
-                Err(_) => return anyhow::anyhow!("couldn't renew the Lease {LEASE_NAME} in time"),
+                Err(_) => return anyhow::anyhow!("couldn't renew the Lease {} in time", self.name),
             }
         }
     }
@@ -77,10 +82,10 @@ impl Elector {
     /// `Ok(false)` when another replica holds it.
     async fn try_hold(&self, now: Timestamp) -> anyhow::Result<bool> {
         let duration = i32::try_from(LEASE_DURATION.as_secs()).unwrap();
-        let Some(mut lease) = self.api.get_opt(LEASE_NAME).await.context("reading the Lease")? else {
+        let Some(mut lease) = self.api.get_opt(&self.name).await.context("reading the Lease")? else {
             let lease = Lease {
                 metadata: ObjectMeta {
-                    name: Some(LEASE_NAME.into()),
+                    name: Some(self.name.clone()),
                     ..Default::default()
                 },
                 spec: Some(LeaseSpec {
@@ -118,6 +123,30 @@ impl Elector {
             Ok(_) => Ok(true),
             Err(kube::Error::Api(e)) if e.code == 409 => Ok(false),
             Err(e) => Err(e).context("updating the Lease"),
+        }
+    }
+
+    /// Gives the Lease up if this replica holds it, so the next holder
+    /// needn't wait for it to expire.
+    pub async fn release(&self) -> anyhow::Result<()> {
+        loop {
+            let Some(mut lease) = self.api.get_opt(&self.name).await.context("reading the Lease")? else {
+                return Ok(());
+            };
+            let spec = lease.spec.get_or_insert_default();
+            if spec.holder_identity.as_deref() != Some(self.identity.as_str()) {
+                return Ok(());
+            }
+            spec.holder_identity = None;
+            match self
+                .api
+                .replace(&lease.name_any(), &PostParams::default(), &lease)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(kube::Error::Api(e)) if e.code == 409 => continue,
+                Err(e) => return Err(e).context("releasing the Lease"),
+            }
         }
     }
 }

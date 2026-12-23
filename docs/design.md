@@ -69,7 +69,8 @@ below. The controller passes the publisher's in-cluster URL (its Service) to
 build Jobs, which upload there and install from its repo. The controller
 Deployment can run several replicas: each serves intake, and the holder of
 the Lease `aur-operator-controller` runs the planner and reconciler. A
-replica that loses the Lease exits and restarts.
+replica that loses the Lease exits and restarts. The publisher can run
+several replicas too (see [Artifacts and storage](#artifacts-and-storage)).
 
 Everything a host uses is under one path prefix, `/pacman`, on the public
 hostname: the repo and its key under `/pacman/repo/` and the setup page at
@@ -725,7 +726,7 @@ The publisher receives builds, checks them, signs them, and serves the repo.
   `message`, and `finish` answers `422`. A failure while publishing (signing,
   `repo-add`) answers `500` and also fails the build. Files a failed publish
   moved into the repo are removed again, so a retry is not refused as an
-  overwrite. `finish` runs one at a time, and checks the pod and the build
+  overwrite. `finish` runs one at a time, across replicas, and checks the pod and the build
   again once it has the lock. It then moves the pod's uploads out of
   `staging/`, so a later upload can't change them between the checks and
   the signature. A build's result is written only while it is `Running`.
@@ -740,7 +741,12 @@ object that produced it. Consumers fetch by URL, and the cluster state says
 what exists.
 
 - **The store is a PersistentVolume owned by the publisher**, mounted
-  read-write only there:
+  read-write only in its pods. With more than one replica it must be
+  `ReadWriteMany`: every replica serves the repo and logs, and takes
+  uploads. `finish`, the audit and the creation of empty databases hold the
+  Lease `aur-operator-publisher` while they run, so only one replica writes
+  the repo at a time. A replica that loses it mid-write exits.
+  The store:
 
   ```
   /data/repo/{profile}/{arch}/   aur-operator.db, .files, packages, .sig files
@@ -783,7 +789,7 @@ what exists.
 | Host reporter → intake | Bearer token per host. Intake stores only token hashes, in a Secret, and binds each token to one host name |
 | Host pacman → repo | None needed for reads: packages and databases are signed. Put it behind your ingress auth if you like; pacman supports `https://user:pass@…` in `Server` |
 | Builder pod → publisher | A projected service account token, audience `aur-operator-publisher`, valid 1 hour, bound to the pod. The publisher sends it in a `TokenReview` with `spec.audiences: [aur-operator-publisher]` (without that, the API server checks for its own audience and rejects the token). It accepts only `status.authenticated: true` with `aur-operator-publisher` in `status.audiences`. The response names the pod (`authentication.kubernetes.io/pod-name` and `pod-uid` in `user.extra`). The publisher looks up the pod and follows its ownerReference to the Job and the PackageBuild. The pod must be the Job's newest pod and the build must be `Running`. No secret is minted or stored, and the token dies with the pod |
-| Controller, publisher → Kubernetes API | Their own service account with RBAC: the CRDs, Jobs, Pods (read), Events, and `tokenreviews` create. The publisher also needs `secrets` create, and get on `aur-operator-signing-key`: it keeps its signing key there and generates it on first start, unless `PUBLISHER_SIGNING_KEY` names a key file |
+| Controller, publisher → Kubernetes API | Their own service account with RBAC: the CRDs, Jobs, Pods (read), Events, and `tokenreviews` create. The publisher also needs `leases` create, and get and update on `aur-operator-publisher`, and `secrets` create, and get on `aur-operator-signing-key`: it keeps its signing key there and generates it on first start, unless `PUBLISHER_SIGNING_KEY` names a key file |
 | Builder pod → Kubernetes API | None: `automountServiceAccountToken: false`, and the builder service account has no RBAC |
 | Controller ↔ publisher | No direct calls: the controller writes PackageBuilds and Jobs, the publisher writes `published` status, both through the Kubernetes API. Builds reach the publisher with the builder pod's token above |
 
