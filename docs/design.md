@@ -745,12 +745,16 @@ what exists.
   `ReadWriteMany`: every replica serves the repo and logs, and takes
   uploads. `finish`, the audit and the creation of empty databases hold the
   Lease `aur-operator-publisher` while they run, so only one replica writes
-  the repo at a time. Right before each write to the repo, a replica checks
-  that its last renewal is still within the Lease (less a margin), and
-  answers `finish` with `503` otherwise. A replica that can't renew in time
-  exits, which ends its `repo-add` too: the publisher is the container's
-  PID 1. This relies on timing, like any Lease: a replica frozen between
-  the check and the write could still write after another took over.
+  the repo at a time. Before each file it links, signs or deletes, and
+  before `repo-add`, a replica checks that its last renewal is still within
+  the Lease (less a margin); otherwise `finish` answers `503` and the build
+  retries. A replica that can't renew in time exits, which ends any
+  `gpg` or `repo-add` it started: the publisher is the container's PID 1.
+  This relies on timing, like any Lease. A replica that stalls after a
+  check can still finish that one step, such as a `repo-add` already
+  running, after another replica took over. Files linked into the repo by
+  a publish that stopped before `repo-add` (a crash, or a lost Lease) stay
+  there, unlisted, until a retry of the same build reuses them.
   The store:
 
   ```

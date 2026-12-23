@@ -366,7 +366,6 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
 
         let targets: Vec<PathBuf> = checked.iter().map(|c| dir.join(&c.file)).collect();
         let result: Result<(), PublishError> = async {
-            self.lock.check()?;
             self.install(&checked, &targets, &is_new).await?;
             // Hashing and signing can take minutes; the pod or build may have
             // changed since finish was authorized.
@@ -380,11 +379,11 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         }
         .await;
         if let Err(e) = result {
-            if matches!(e, PublishError::LeaseLost(_)) {
-                return Err(e);
-            }
             // Leave the repo as it was: the database never saw these files.
             for (target, new) in targets.iter().zip(&is_new) {
+                if self.lock.check().is_err() {
+                    break;
+                }
                 if *new {
                     let _ = remove_if_exists(target).await;
                     let _ = remove_if_exists(&sig_path(target)).await;
@@ -427,9 +426,10 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
     }
 
     /// Moves new files into the repo and signs any without a signature.
-    async fn install(&self, checked: &[Checked], targets: &[PathBuf], is_new: &[bool]) -> anyhow::Result<()> {
+    async fn install(&self, checked: &[Checked], targets: &[PathBuf], is_new: &[bool]) -> Result<(), PublishError> {
         for ((c, target), new) in checked.iter().zip(targets).zip(is_new) {
             if *new {
+                self.lock.check()?;
                 // A link, not a move: until the result is recorded, a retried
                 // finish needs the uploads.
                 tokio::fs::hard_link(&c.staged, target)
@@ -437,6 +437,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                     .with_context(|| format!("adding {} to the repo", c.file))?;
             }
             if *new || !tokio::fs::try_exists(sig_path(target)).await.unwrap_or(false) {
+                self.lock.check()?;
                 self.tools
                     .sign(target)
                     .await
@@ -663,12 +664,12 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             }
         }
         if !problems.is_empty() {
-            self.lock.check()?;
             // The rebuild republishes every package of the pkgbase under the
             // same names, and its files need not match the intact ones byte
             // for byte, so none of them may stay.
             for a in &published.artifacts {
                 if let Some(path) = self.store.artifact_path(&a.url) {
+                    self.lock.check()?;
                     remove_if_exists(&path).await?;
                     remove_if_exists(&sig_path(&path)).await?;
                 }
