@@ -85,8 +85,12 @@ impl Builder {
             };
             let pids: Vec<i32> = procs
                 .filter_map(Result::ok)
-                .filter(|p| p.uid().is_ok_and(|u| u == self.uid.as_raw()))
-                .filter(|p| p.stat().is_ok_and(|s| s.state != 'Z'))
+                // Not the owner of /proc/<pid>, which is root for a nondumpable process.
+                .filter(|p| {
+                    p.status().is_ok_and(|s| {
+                        (s.ruid == self.uid.as_raw() || s.euid == self.uid.as_raw()) && !s.state.starts_with('Z')
+                    })
+                })
                 .map(|p| p.pid)
                 .collect();
             if pids.is_empty() {

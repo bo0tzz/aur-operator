@@ -3,16 +3,24 @@
 
 use std::io::{PipeWriter, Write};
 
-use alpm::{Alpm, Error, LogLevel, Question, TransFlag};
+use alpm::{Alpm, Error, Event, LogLevel, Question, TransFlag};
 use anyhow::{Context, Result, anyhow};
 
 pub fn install(deps: &[String], mut log: PipeWriter) -> Result<()> {
     let conf = pacmanconf::Config::new().context("reading pacman.conf")?;
     let mut alpm = alpm_utils::alpm_with_conf(&conf).context("setting up libalpm")?;
+    // alpm-utils doesn't apply IgnoreGroup.
+    alpm.set_ignoregroups(conf.ignore_group.iter())?;
     let mut cb_log = log.try_clone()?;
     alpm.set_log_cb((), move |level, msg, _| {
         if level.intersects(LogLevel::ERROR | LogLevel::WARNING) {
             let _ = write!(cb_log, "{msg}");
+        }
+    });
+    let mut event_log = log.try_clone()?;
+    alpm.set_event_cb((), move |event, _| {
+        if let Event::ScriptletInfo(info) = event.event() {
+            let _ = write!(event_log, "{}", info.line());
         }
     });
     alpm.set_question_cb((), answer);
