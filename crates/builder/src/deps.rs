@@ -3,11 +3,15 @@ use srcinfo::Srcinfo;
 
 /// The dependencies to install for building `info` on `carch`, each checked
 /// with [`check_dependency`]. Runtime dependencies on the pkgbase's own
-/// packages are left out: a split package may depend on an unpublished sibling.
+/// packages, or on what they provide, are left out: a split package may depend
+/// on an unpublished sibling.
 pub fn dependencies(info: &Srcinfo, carch: &str) -> Result<Vec<String>> {
-    let siblings: Vec<&str> = info.pkgnames().collect();
-    let runtime = std::iter::once(&info.pkg)
-        .chain(&info.pkgs)
+    let pkgs = std::iter::once(&info.pkg).chain(&info.pkgs);
+    let siblings: Vec<&str> = pkgs
+        .clone()
+        .flat_map(|p| std::iter::once(p.pkgname.as_str()).chain(p.provides.arch(carch).map(dependency_name)))
+        .collect();
+    let runtime = pkgs
         .flat_map(|p| p.depends.arch(carch))
         .filter(|dep| !siblings.contains(&dependency_name(dep)));
     let build = info
@@ -89,9 +93,11 @@ pkgbase = example
 pkgname = example
 \tdepends = zlib>=1.2
 \tdepends = example-data=1.0-1
+\tdepends = example-assets>=1.0
 
 pkgname = example-data
 \tarch = any
+\tprovides = example-assets=1.0
 \tdepends =
 ";
 

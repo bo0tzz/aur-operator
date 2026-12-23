@@ -40,6 +40,17 @@ impl Publisher {
         self.put("/log", path, "text/plain; charset=utf-8")
     }
 
+    pub fn put_log_text(&self, text: &str) -> Result<()> {
+        self.retry("PUT /log", || {
+            self.agent
+                .put(format!("{}/log", self.url))
+                .header("Authorization", self.auth()?)
+                .header("Content-Type", "text/plain; charset=utf-8")
+                .send(text)?;
+            Ok(())
+        })
+    }
+
     pub fn finish(&self, succeeded: bool, files: &[String], message: &str) -> Result<()> {
         let body = serde_json::json!({
             "result": if succeeded { "succeeded" } else { "failed" },

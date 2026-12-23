@@ -27,12 +27,13 @@ check() {
 }
 
 package_aur-operator-test() {
-	depends=(zlib aur-operator-test-data)
+	depends=(zlib aur-operator-test-data "aur-operator-test-assets>=1.0")
 	install -Dm755 hello "$pkgdir/usr/bin/aur-operator-test"
 }
 
 package_aur-operator-test-data() {
 	arch=(any)
 	depends=()
+	provides=("aur-operator-test-assets=$pkgver")
 	install -Dm644 hello.c "$pkgdir/usr/share/aur-operator-test/hello.c"
 }

@@ -27,6 +27,8 @@ const SRC: &str = "/build/src";
 /// This run's packages, so old files in a mounted /out are never uploaded.
 const PKGDEST: &str = "/build/pkg";
 const OUT: &str = "/out";
+/// The only format the publisher reads; makepkg's environment beats the profile.
+const PKGEXT: &str = ".pkg.tar.zst";
 /// Root-only: the log, the staged packages and a generated .SRCINFO.
 const STATE: &str = "/run/aur-operator";
 const SRCDEST: &str = "/cache/srcdest";
@@ -153,6 +155,7 @@ impl Build {
             fs::copy("/config/makepkg.conf", "/etc/makepkg.conf.d/50-profile.conf")?;
         }
         self.user.set_env("PKGDEST", PKGDEST);
+        self.user.set_env("PKGEXT", PKGEXT);
         if Path::new(SRCDEST).is_dir() {
             self.user.chown(SRCDEST)?;
             self.user.set_env("SRCDEST", SRCDEST);
@@ -307,7 +310,7 @@ impl Build {
                 .file_name()
                 .into_string()
                 .map_err(|n| anyhow::anyhow!("non-UTF-8 filename {n:?}"))?;
-            if !name.contains(".pkg.tar") || name.ends_with(".sig") {
+            if !name.ends_with(PKGEXT) {
                 continue;
             }
             check_filename(&name)?;
@@ -404,7 +407,11 @@ fn run() -> Result<()> {
         (Ok(started), _) => started,
         (Err(err), Ok(Some((url, token)))) => {
             let message = format!("failed while starting: {err:#}");
-            Publisher::new(url, token.clone()).finish(false, &[], &message)?;
+            let publisher = Publisher::new(url, token.clone());
+            if let Err(log_err) = publisher.put_log_text(&format!("{message}\n")) {
+                eprintln!("uploading the log: {log_err:#}");
+            }
+            publisher.finish(false, &[], &message)?;
             bail!("{message}");
         }
         (Err(err), _) => return Err(err.context("starting")),

@@ -73,10 +73,14 @@ builder() {
 		"$@" "$image"
 }
 
-echo "=== hello: split package from a subdirectory, with upload and ccache"
+echo "=== hello: split package from a subdirectory, with upload, ccache and a profile"
 commit=$(fixture_repo hello)
 start_publisher "$work/hello"
-mkdir -p "$work/cache/hello/ccache" "$work/cache/hello/srcdest"
+mkdir -p "$work/cache/hello/ccache" "$work/cache/hello/srcdest" "$work/config/hello"
+cat >"$work/config/hello/makepkg.conf" <<'CONF'
+PKGEXT='.pkg.tar.xz'
+OPTIONS=(strip docs !libtool !staticlibs emptydirs zipman purge debug lto)
+CONF
 builder \
 	-e BUILD_SOURCE_URL="http://127.0.0.1:$port/git/hello.git" \
 	-e BUILD_SOURCE_COMMIT="$commit" \
@@ -84,11 +88,12 @@ builder \
 	-e BUILD_UPLOAD_URL="http://127.0.0.1:$port/api/v1/builds/test" \
 	-e BUILD_UPLOAD_TOKEN_FILE=/run/secrets/upload-token \
 	-v "$work/cache/hello/ccache:/cache/ccache" \
-	-v "$work/cache/hello/srcdest:/cache/srcdest" ||
+	-v "$work/cache/hello/srcdest:/cache/srcdest" \
+	-v "$work/config/hello:/config:ro" ||
 	fail "hello: the builder failed"
 jq -e '.result == "succeeded"' "$work/hello/finish.json" >/dev/null ||
 	fail "hello: finish says $(cat "$work/hello/finish.json")"
-for pkg in aur-operator-test-1.0-1-x86_64 aur-operator-test-data-1.0-1-any; do
+for pkg in aur-operator-test-1.0-1-x86_64 aur-operator-test-data-1.0-1-any aur-operator-test-debug-1.0-1-x86_64; do
 	jq -e --arg f "$pkg.pkg.tar.zst" 'any(.files[]; . == $f)' "$work/hello/finish.json" >/dev/null ||
 		fail "hello: $pkg missing from finish"
 	[[ -f $work/hello/files/$pkg.pkg.tar.zst ]] || fail "hello: $pkg was not uploaded"
