@@ -1,34 +1,24 @@
-//! The parts of `.SRCINFO` the builder needs: the dependencies to install.
-
 use anyhow::{Result, bail};
+use srcinfo::Srcinfo;
 
-/// The dependencies of every section (pkgbase and split packages): `depends`,
-/// `makedepends` and `checkdepends`, generic and for `carch`, with their
-/// version constraints, sorted and deduplicated. Each is checked with
-/// [`check_dependency`]. Runtime `depends` on packages this pkgbase builds
-/// itself are left out: a split package may depend on an unpublished sibling.
-pub fn dependencies(srcinfo: &str, carch: &str) -> Result<Vec<String>> {
-    let entries: Vec<(&str, &str)> = srcinfo
-        .lines()
-        .filter_map(|line| line.trim().split_once(" = "))
-        .map(|(k, v)| (k, v.trim()))
-        .collect();
-    let siblings: Vec<&str> = entries
-        .iter()
-        .filter(|(k, _)| *k == "pkgname")
-        .map(|(_, v)| *v)
-        .collect();
+/// The dependencies to install for building `info` on `carch`, each checked
+/// with [`check_dependency`]. Runtime dependencies on the pkgbase's own
+/// packages are left out: a split package may depend on an unpublished sibling.
+pub fn dependencies(info: &Srcinfo, carch: &str) -> Result<Vec<String>> {
+    let siblings: Vec<&str> = info.pkgnames().collect();
+    let runtime = std::iter::once(&info.pkg)
+        .chain(&info.pkgs)
+        .flat_map(|p| p.depends.arch(carch))
+        .filter(|dep| !siblings.contains(&dependency_name(dep)));
+    let build = info
+        .base
+        .makedepends
+        .arch(carch)
+        .chain(info.base.checkdepends.arch(carch));
     let mut deps = Vec::new();
-    for (key, value) in entries {
-        let base = key.strip_suffix(&format!("_{carch}")).unwrap_or(key);
-        if value.is_empty() || !matches!(base, "depends" | "makedepends" | "checkdepends") {
-            continue;
-        }
-        check_dependency(value)?;
-        let name = &value[..value.find(['<', '>', '=']).unwrap_or(value.len())];
-        if base != "depends" || !siblings.contains(&name) {
-            deps.push(value.to_owned());
-        }
+    for dep in runtime.chain(build).filter(|d| !d.is_empty()) {
+        check_dependency(dep)?;
+        deps.push(dep.to_owned());
     }
     deps.sort();
     deps.dedup();
@@ -36,28 +26,29 @@ pub fn dependencies(srcinfo: &str, carch: &str) -> Result<Vec<String>> {
 }
 
 /// The fingerprints in `validpgpkeys`, for verifying signed sources.
-pub fn pgp_keys(srcinfo: &str) -> Result<Vec<String>> {
+pub fn pgp_keys(info: &Srcinfo) -> Result<Vec<String>> {
     let mut keys = Vec::new();
-    for line in srcinfo.lines() {
-        if let Some(("validpgpkeys", value)) = line.trim().split_once(" = ") {
-            let fpr = value.trim();
-            if fpr.len() != 40 || !fpr.bytes().all(|b| b.is_ascii_hexdigit()) {
-                bail!("invalid validpgpkeys entry {fpr:?} in .SRCINFO");
-            }
-            keys.push(fpr.to_ascii_uppercase());
+    for fpr in &info.base.valid_pgp_keys {
+        if fpr.len() != 40 || !fpr.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid validpgpkeys entry {fpr:?} in .SRCINFO");
         }
+        keys.push(fpr.to_ascii_uppercase());
     }
     keys.sort();
     keys.dedup();
     Ok(keys)
 }
 
+fn dependency_name(dep: &str) -> &str {
+    &dep[..dep.find(['<', '>', '=']).unwrap_or(dep.len())]
+}
+
 /// A dependency is a package name with an optional version constraint
 /// (`foo`, `foo>=1.2`, `foo=1:2.0-1`). Anything else is refused, so nothing
 /// from the repository can reach pacman as an option.
 pub fn check_dependency(dep: &str) -> Result<()> {
-    let name_end = dep.find(['<', '>', '=']).unwrap_or(dep.len());
-    let (name, constraint) = dep.split_at(name_end);
+    let name = dependency_name(dep);
+    let constraint = &dep[name.len()..];
     let name_ok = name
         .chars()
         .next()
@@ -83,13 +74,16 @@ mod tests {
     const SRCINFO: &str = "\
 pkgbase = example
 \tpkgver = 1.0
+\tpkgrel = 1
+\tarch = x86_64
 \tmakedepends = ninja
+\tmakedepends = example-data
 \tmakedepends_x86_64 = nasm
 \tmakedepends_aarch64 = arm-only
 \tcheckdepends = diffutils
-\tmakedepends = example-data
 \tdepends = zlib>=1.2
 \toptdepends = not-installed: for something
+\tvalidpgpkeys = 0123456789abcdef0123456789ABCDEF01234567
 
 pkgname = example
 \tdepends = zlib>=1.2
@@ -100,10 +94,14 @@ pkgname = example-data
 \tdepends =
 ";
 
+    fn parse(s: &str) -> Srcinfo {
+        s.parse().unwrap()
+    }
+
     #[test]
     fn collects_all_sections_for_the_arch() {
         assert_eq!(
-            dependencies(SRCINFO, "x86_64").unwrap(),
+            dependencies(&parse(SRCINFO), "x86_64").unwrap(),
             ["diffutils", "example-data", "nasm", "ninja", "zlib>=1.2"]
         );
     }
@@ -132,15 +130,18 @@ pkgname = example-data
     }
 
     #[test]
-    fn a_bad_dependency_fails_the_parse() {
-        assert!(dependencies("pkgbase = x\n\tdepends = --overwrite=*\n", "x86_64").is_err());
+    fn a_bad_dependency_fails() {
+        let info = parse("pkgbase = x\n\tpkgver = 1\n\tpkgrel = 1\n\tdepends = --overwrite=*\n\npkgname = x\n");
+        assert!(dependencies(&info, "x86_64").is_err());
     }
 
     #[test]
     fn pgp_keys_are_full_fingerprints() {
-        let srcinfo = "pkgbase = x\n\tvalidpgpkeys = 0123456789abcdef0123456789ABCDEF01234567\n";
-        assert_eq!(pgp_keys(srcinfo).unwrap(), ["0123456789ABCDEF0123456789ABCDEF01234567"]);
-        assert!(pgp_keys("pkgbase = x\n\tvalidpgpkeys = --recv-keys\n").is_err());
-        assert!(pgp_keys("pkgbase = x\n\tvalidpgpkeys = DEADBEEF\n").is_err());
+        assert_eq!(
+            pgp_keys(&parse(SRCINFO)).unwrap(),
+            ["0123456789ABCDEF0123456789ABCDEF01234567"]
+        );
+        let bad = parse("pkgbase = x\n\tpkgver = 1\n\tpkgrel = 1\n\tvalidpgpkeys = DEADBEEF\n\npkgname = x\n");
+        assert!(pgp_keys(&bad).is_err());
     }
 }

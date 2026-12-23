@@ -13,7 +13,12 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.105"
+duct = "1.1.2"
+nix = { version = "0.32.0", features = ["user", "fs", "process", "signal"] }
+pgp = "0.23.1"
+procfs = "0.18.0"
 serde_json.workspace = true
+srcinfo = "2.1.0"
 ureq = "3.6.0"
 
 [lints]

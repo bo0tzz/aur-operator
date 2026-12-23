@@ -1,24 +1,27 @@
 //! aur-operator's builder: builds one pkgbase at one commit and uploads the
-//! unsigned packages and the build log to the publisher.
-//!
-//! Contract: docs/design.md § 3 "Builder image". Inputs are env vars and
-//! files under /config and /cache. Outputs are the uploads, or /out without
-//! `BUILD_UPLOAD_URL`. Exits 0 only when the build and the upload succeeded.
+//! unsigned packages and the build log to the publisher. Exits 0 only when
+//! the build and the upload succeeded.
 
-mod proc;
-mod srcinfo;
+mod deps;
+mod keys;
+mod log;
 mod upload;
+mod user;
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
+use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use ::srcinfo::Srcinfo;
 use anyhow::{Context, Result, bail};
+use duct::cmd;
 
-use proc::{BUILDER, Cmd, Log, builder_can_read, kill_builder};
+use log::Log;
 use upload::Publisher;
+use user::Builder;
 
 const SRC: &str = "/build/src";
 /// This run's packages, so old files in a mounted /out are never uploaded.
@@ -65,8 +68,8 @@ fn upload_from_env() -> Result<Option<(String, PathBuf)>> {
 /// One run: where it is, and what it has found so far.
 struct Build {
     log: Log,
+    user: Builder,
     stage: &'static str,
-    env: Vec<(&'static str, &'static OsStr)>,
     dir: PathBuf,
     files: Vec<String>,
 }
@@ -77,15 +80,11 @@ impl Build {
         self.log.line(stage);
     }
 
-    fn builder(&self, program: &str) -> Cmd {
-        Cmd::builder(program, &self.env)
-    }
-
     fn run(&mut self, inputs: &Inputs, upload: Option<&(String, PathBuf)>) -> Result<()> {
         self.stage("checking inputs");
         if let Some((_, token)) = upload {
             File::open(token).with_context(|| format!("cannot read {}", token.display()))?;
-            if builder_can_read(token) {
+            if self.user.can_read(token) {
                 bail!(
                     "the builder user can read {}; mount it readable by root only (mode 0400 or 0600)",
                     token.display()
@@ -96,16 +95,15 @@ impl Build {
         self.setup_pacman()?;
         self.setup_makepkg()?;
         self.fetch_source(inputs)?;
-        let srcinfo = self.install_dependencies()?;
-        self.import_source_keys(&srcinfo)?;
+        let info = self.read_srcinfo()?;
+        self.install_dependencies(&info)?;
+        self.import_source_keys(&info)?;
 
         self.stage("building");
         let built = self
-            .builder("makepkg")
-            .args(["--noconfirm", "--nosign"])
-            .dir(&self.dir)
-            .run(&self.log);
-        kill_builder();
+            .log
+            .run(self.user.cmd("makepkg", ["--noconfirm", "--nosign"]).dir(&self.dir));
+        self.user.kill_all();
         built?;
 
         self.stage("collecting packages");
@@ -129,10 +127,8 @@ impl Build {
             self.log
                 .line("no /config/pacman.conf, using the image's default (official repos only)");
         }
-        Cmd::root("pacman-key").arg("--init").run(&self.log)?;
-        Cmd::root("pacman-key")
-            .args(["--populate", "archlinux"])
-            .run(&self.log)?;
+        self.log.run(cmd!("pacman-key", "--init"))?;
+        self.log.run(cmd!("pacman-key", "--populate", "archlinux"))?;
 
         let mut keys: Vec<PathBuf> = match fs::read_dir("/config/keys") {
             Ok(dir) => dir
@@ -144,13 +140,9 @@ impl Build {
         keys.sort();
         for key in keys {
             self.log.line(format_args!("trusting key {}", key.display()));
-            Cmd::root("pacman-key").arg("--add").arg(&key).run(&self.log)?;
-            let listing = Cmd::root("gpg")
-                .args(["--batch", "--with-colons", "--import-options", "show-only", "--import"])
-                .arg(&key)
-                .output(&self.log)?;
-            for fpr in primary_fingerprints(&listing) {
-                Cmd::root("pacman-key").args(["--lsign-key", fpr]).run(&self.log)?;
+            self.log.run(cmd!("pacman-key", "--add", &key))?;
+            for fpr in keys::fingerprints(&key)? {
+                self.log.run(cmd!("pacman-key", "--lsign-key", fpr))?;
             }
         }
         Ok(())
@@ -160,14 +152,14 @@ impl Build {
         if Path::new("/config/makepkg.conf").exists() {
             fs::copy("/config/makepkg.conf", "/etc/makepkg.conf.d/50-profile.conf")?;
         }
-        self.env.push(("PKGDEST", OsStr::new(PKGDEST)));
+        self.user.set_env("PKGDEST", PKGDEST);
         if Path::new(SRCDEST).is_dir() {
-            own(SRCDEST, &self.log)?;
-            self.env.push(("SRCDEST", OsStr::new(SRCDEST)));
+            self.user.chown(SRCDEST)?;
+            self.user.set_env("SRCDEST", SRCDEST);
         }
         if Path::new(CCACHE).is_dir() {
-            own(CCACHE, &self.log)?;
-            self.env.push(("CCACHE_DIR", OsStr::new(CCACHE)));
+            self.user.chown(CCACHE)?;
+            self.user.set_env("CCACHE_DIR", CCACHE);
             // Last, so the profile can't turn it off by setting BUILDENV.
             fs::write(
                 "/etc/makepkg.conf.d/90-ccache.conf",
@@ -177,43 +169,45 @@ impl Build {
         }
         for dir in [SRC, PKGDEST] {
             fs::create_dir_all(dir)?;
-            own(dir, &self.log)?;
+            self.user.chown(dir)?;
         }
         Ok(())
+    }
+
+    fn git<I>(&self, args: I) -> duct::Expression
+    where
+        I: IntoIterator,
+        I::Item: Into<std::ffi::OsString>,
+    {
+        self.user.cmd("git", args).dir(SRC)
     }
 
     fn fetch_source(&mut self, inputs: &Inputs) -> Result<()> {
         self.stage("fetching the source");
         self.log
             .line(format_args!("{} at {}", inputs.source_url, inputs.commit));
-        let git = |b: &Self| b.builder("git").args(["-C", SRC]);
         let format = if inputs.commit.len() == 64 { "sha256" } else { "sha1" };
-        self.builder("git")
-            .args(["init", "--quiet", &format!("--object-format={format}"), SRC])
-            .run(&self.log)?;
-        git(self)
-            .args(["remote", "add", "origin", &inputs.source_url])
-            .run(&self.log)?;
+        self.log
+            .run(self.git(["init", "--quiet", &format!("--object-format={format}")]))?;
+        self.log
+            .run(self.git(["remote", "add", "origin", &inputs.source_url]))?;
         // Fetching one commit by hash is fast, but not every server allows it.
-        let shallow = git(self)
-            .args(["fetch", "--quiet", "--depth", "1", "origin", &inputs.commit])
-            .run(&self.log);
+        let shallow = self
+            .log
+            .run(self.git(["fetch", "--quiet", "--depth", "1", "origin", &inputs.commit]));
         if shallow.is_err() {
             self.log.line("shallow fetch of the commit failed, fetching everything");
-            git(self)
-                .args([
-                    "fetch",
-                    "--quiet",
-                    "origin",
-                    "+refs/heads/*:refs/remotes/origin/*",
-                    "+refs/tags/*:refs/tags/*",
-                ])
-                .run(&self.log)?;
+            self.log.run(self.git([
+                "fetch",
+                "--quiet",
+                "origin",
+                "+refs/heads/*:refs/remotes/origin/*",
+                "+refs/tags/*:refs/tags/*",
+            ]))?;
         }
-        git(self)
-            .args(["-c", "advice.detachedHead=false", "checkout", "--quiet", &inputs.commit])
-            .run(&self.log)?;
-        let head = git(self).args(["rev-parse", "HEAD"]).output(&self.log)?;
+        self.log
+            .run(self.git(["-c", "advice.detachedHead=false", "checkout", "--quiet", &inputs.commit]))?;
+        let head = self.git(["rev-parse", "HEAD"]).stdin_null().read()?;
         if head.trim() != inputs.commit {
             bail!("checked out {} instead of {}", head.trim(), inputs.commit);
         }
@@ -232,36 +226,33 @@ impl Build {
         Ok(())
     }
 
-    /// Returns the .SRCINFO it read.
-    fn install_dependencies(&mut self) -> Result<String> {
-        self.stage("installing dependencies");
+    fn read_srcinfo(&mut self) -> Result<Srcinfo> {
+        self.stage("reading .SRCINFO");
         let committed = self.dir.join(".SRCINFO");
-        let srcinfo = if fs::symlink_metadata(&committed).is_ok_and(|m| m.is_file()) {
-            self.builder("cat").arg("--").arg(&committed).output(&self.log)?
-        } else if fs::symlink_metadata(&committed).is_ok() {
-            bail!(".SRCINFO is not a regular file");
-        } else {
-            self.log
-                .line("no .SRCINFO in the repository, generating it as the builder");
-            // To a file, not a pipe: a process the PKGBUILD starts could
-            // hold a pipe open forever.
-            let generated = Path::new(STATE).join(".SRCINFO");
-            let printed = self
-                .builder("makepkg")
-                .arg("--printsrcinfo")
-                .dir(&self.dir)
-                .run_to(&self.log, File::create(&generated)?);
-            kill_builder();
-            printed?;
-            fs::read_to_string(&generated)?
+        let text = match fs::symlink_metadata(&committed) {
+            Ok(meta) if meta.is_file() => io::read_to_string(self.user.open(&committed)?)?,
+            Ok(_) => bail!(".SRCINFO is not a regular file"),
+            Err(_) => {
+                self.log
+                    .line("no .SRCINFO in the repository, generating it as the builder");
+                // To a file, not a pipe: a process the PKGBUILD starts could
+                // hold a pipe open forever.
+                let generated = Path::new(STATE).join(".SRCINFO");
+                let printed = self.log.run_to(
+                    self.user.cmd("makepkg", ["--printsrcinfo"]).dir(&self.dir),
+                    File::create(&generated)?,
+                );
+                self.user.kill_all();
+                printed?;
+                fs::read_to_string(&generated)?
+            }
         };
-        let carch = Cmd::root("bash")
-            .args([
-                "-c",
-                "source /etc/makepkg.conf; for f in /etc/makepkg.conf.d/*.conf; do source \"$f\"; done; printf %s \"$CARCH\"",
-            ])
-            .output(&self.log)?;
-        let deps = srcinfo::dependencies(&srcinfo, carch.trim())?;
+        text.parse().context("parsing .SRCINFO")
+    }
+
+    fn install_dependencies(&mut self, info: &Srcinfo) -> Result<()> {
+        self.stage("installing dependencies");
+        let deps = deps::dependencies(info, std::env::consts::ARCH)?;
         self.log.line(format_args!(
             "dependencies: {}",
             if deps.is_empty() {
@@ -272,41 +263,37 @@ impl Build {
         ));
         // A full upgrade with the install, so the pod never has a partial
         // upgrade. pacman -S takes version constraints and provides.
-        Cmd::root("pacman")
-            .args(["-Syu", "--noconfirm", "--needed", "--"])
-            .args(&deps)
-            .run(&self.log)?;
-        Ok(srcinfo)
+        let args = ["-Syu", "--noconfirm", "--needed", "--"]
+            .into_iter()
+            .map(String::from)
+            .chain(deps);
+        self.log.run(duct::cmd("pacman", args))
     }
 
     /// Puts the keys in `validpgpkeys` into the build user's keyring, so
     /// makepkg can verify signed sources: from `keys/pgp/{fingerprint}.asc`
     /// in the repository, the AUR's convention, or else from a keyserver.
-    fn import_source_keys(&mut self, srcinfo: &str) -> Result<()> {
-        let keys = srcinfo::pgp_keys(srcinfo)?;
+    fn import_source_keys(&mut self, info: &Srcinfo) -> Result<()> {
+        let keys = deps::pgp_keys(info)?;
         if keys.is_empty() {
             return Ok(());
         }
         self.stage("importing source signing keys");
         for fpr in keys {
             let file = self.dir.join("keys/pgp").join(format!("{fpr}.asc"));
-            let imported = if file.is_file() {
-                self.builder("gpg")
-                    .args(["--batch", "--import"])
-                    .arg(&file)
-                    .run(&self.log)
+            let gpg = if file.is_file() {
+                self.user
+                    .cmd("gpg", ["--batch".into(), "--import".into(), file.into_os_string()])
             } else {
-                self.builder("gpg")
-                    .args(["--batch", "--recv-keys", &fpr])
-                    .run(&self.log)
+                self.user.cmd("gpg", ["--batch", "--recv-keys", &fpr])
             };
-            if let Err(err) = imported {
+            if let Err(err) = self.log.run(gpg) {
                 self.log.line(format_args!("could not import key {fpr}: {err:#}"));
             }
         }
         // A SIGKILL could lose what keyboxd hasn't written yet.
-        let _ = self.builder("gpgconf").args(["--kill", "all"]).run(&self.log);
-        kill_builder();
+        let _ = self.log.run(self.user.cmd("gpgconf", ["--kill", "all"]));
+        self.user.kill_all();
         Ok(())
     }
 
@@ -336,11 +323,8 @@ impl Build {
         let staged = Path::new(STATE).join("pkg");
         fs::DirBuilder::new().mode(0o700).create(&staged)?;
         for f in &files {
-            let dest = File::create(staged.join(f))?;
-            self.builder("cat")
-                .arg("--")
-                .arg(Path::new(PKGDEST).join(f))
-                .run_to(&self.log, dest)?;
+            let mut src = self.user.open(Path::new(PKGDEST).join(f))?;
+            io::copy(&mut src, &mut File::create(staged.join(f))?)?;
             if Path::new(OUT).is_dir() {
                 write_out(&staged.join(f), f)?;
             }
@@ -349,12 +333,6 @@ impl Build {
         self.files = files;
         Ok(())
     }
-}
-
-/// Gives a directory to the build user. Only the top: what's inside is the
-/// builder's from earlier runs.
-fn own(dir: &str, log: &Log) -> Result<()> {
-    Cmd::root("chown").arg(format!("{BUILDER}:{BUILDER}")).arg(dir).run(log)
 }
 
 /// Copies `src` to /out/`name` through a new file renamed over it: a symlink
@@ -398,26 +376,6 @@ fn check_filename(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The fingerprints of the primary keys in `gpg --with-colons` output.
-fn primary_fingerprints(listing: &str) -> Vec<&str> {
-    let mut fprs = Vec::new();
-    let mut want = false;
-    for line in listing.lines() {
-        let fields: Vec<&str> = line.split(':').collect();
-        match fields.first() {
-            Some(&"pub") => want = true,
-            Some(&"fpr") if want => {
-                if let Some(fpr) = fields.get(9) {
-                    fprs.push(*fpr);
-                }
-                want = false;
-            }
-            _ => {}
-        }
-    }
-    fprs
-}
-
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -428,28 +386,33 @@ fn main() -> ExitCode {
     }
 }
 
+/// Process-wide setup, then the state directory and the log. Root keeps no
+/// supplementary groups, so reads with the builder's fs uid get only the
+/// builder's access.
+fn start(log_path: &Path) -> Result<(Log, Builder)> {
+    nix::unistd::setgroups(&[]).context("dropping supplementary groups")?;
+    nix::sys::prctl::set_no_new_privs().context("setting no_new_privs")?;
+    let user = Builder::lookup()?;
+    fs::DirBuilder::new().mode(0o700).recursive(true).create(STATE)?;
+    Ok((Log::create(log_path)?, user))
+}
+
 fn run() -> Result<()> {
     let upload = upload_from_env();
     let log_path = Path::new(STATE).join("build.log");
-    let log = fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(STATE)
-        .map_err(anyhow::Error::from)
-        .and_then(|()| Log::create(&log_path));
-    let log = match (log, &upload) {
-        (Ok(log), _) => log,
+    let (log, user) = match (start(&log_path), &upload) {
+        (Ok(started), _) => started,
         (Err(err), Ok(Some((url, token)))) => {
-            let message = format!("failed while starting: creating the log: {err:#}");
+            let message = format!("failed while starting: {err:#}");
             Publisher::new(url, token.clone()).finish(false, &[], &message)?;
             bail!("{message}");
         }
-        (Err(err), _) => return Err(err.context("creating the log")),
+        (Err(err), _) => return Err(err.context("starting")),
     };
     let mut build = Build {
         log,
+        user,
         stage: "checking inputs",
-        env: Vec::new(),
         dir: PathBuf::from(SRC),
         files: Vec::new(),
     };
@@ -460,7 +423,7 @@ fn run() -> Result<()> {
         (Err(e), _) | (_, Err(e)) => Err(anyhow::anyhow!("{e:#}")),
     };
     // Nothing of the build's may hold the log open.
-    kill_builder();
+    build.user.kill_all();
     let message = match &result {
         Ok(()) => String::new(),
         Err(err) => {
@@ -527,20 +490,5 @@ mod tests {
         ] {
             assert!(check_filename(bad).is_err(), "{bad:?}");
         }
-    }
-
-    #[test]
-    fn fingerprints_of_primary_keys_only() {
-        let listing = "\
-pub:-:255:22:AAAA:1:::-:::scESC::::::23::0:
-fpr:::::::::0123456789ABCDEF0123456789ABCDEF01234567:
-uid:-::::1::HASH::Someone <someone@example.com>::::::::::0:
-sub:-:255:18:BBBB:1::::::e::::::23:
-fpr:::::::::FEDCBA9876543210FEDCBA9876543210FEDCBA98:
-";
-        assert_eq!(
-            primary_fingerprints(listing),
-            ["0123456789ABCDEF0123456789ABCDEF01234567"]
-        );
     }
 }
