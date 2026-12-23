@@ -794,3 +794,66 @@ async fn resumes_a_finish_interrupted_after_taking_the_uploads() {
     assert_eq!(e.build("znver4.paru.7").status.unwrap().phase, Phase::Succeeded);
     assert!(!e.root.join("publishing/znver4.paru.7").exists());
 }
+
+#[tokio::test]
+async fn a_retry_completes_after_the_package_write_failed() {
+    let e = env();
+    let up = e.uploader("znver4.paru.7", "znver4.paru.7-a").await;
+    e.upload(&up, "a", &pkginfo("paru", "paru", "2.0.4-1", "x86_64")).await;
+    *e.p.cluster.package_write_failures.lock().unwrap() = 1;
+    let err = e.p.finish(&up, succeeded(&["a"])).await.unwrap_err();
+    assert!(matches!(err, PublishError::Internal(_)), "{err}");
+    assert_eq!(e.build("znver4.paru.7").status.unwrap().phase, Phase::Running);
+
+    let artifacts = e.p.finish(&up, succeeded(&["a"])).await.unwrap();
+    assert_eq!(artifacts[0].file, "paru-2.0.4-1-x86_64.pkg.tar.zst");
+    assert_eq!(e.build("znver4.paru.7").status.unwrap().phase, Phase::Succeeded);
+    assert!(e.package("znver4.paru").status.unwrap().published.is_some());
+}
+
+#[tokio::test]
+async fn a_retry_completes_after_an_interrupted_install() {
+    let e = env();
+    let up = e.uploader("znver4.paru.7", "znver4.paru.7-a").await;
+    e.upload(&up, "a", &pkginfo("paru", "paru", "2.0.4-1", "x86_64")).await;
+    e.upload(&up, "b", &pkginfo("paru-debug", "paru", "2.0.4-1", "x86_64"))
+        .await;
+    // As if the publisher stopped after taking the uploads and linking one.
+    let frozen = e.root.join("publishing/znver4.paru.7/uid-znver4.paru.7-a");
+    std::fs::create_dir_all(frozen.parent().unwrap()).unwrap();
+    std::fs::rename(e.root.join("staging/znver4.paru.7/uid-znver4.paru.7-a"), &frozen).unwrap();
+    std::fs::create_dir_all(e.repo()).unwrap();
+    std::fs::hard_link(frozen.join("a"), e.repo().join("paru-2.0.4-1-x86_64.pkg.tar.zst")).unwrap();
+
+    let artifacts = e.p.finish(&up, succeeded(&["a", "b"])).await.unwrap();
+    assert_eq!(artifacts.len(), 2);
+    for a in &artifacts {
+        assert!(e.repo().join(format!("{}.sig", a.file)).exists());
+    }
+}
+
+#[tokio::test]
+async fn repairs_a_split_build_with_one_file_missing() {
+    let e = env();
+    let up = e.uploader("znver4.paru.7", "znver4.paru.7-a").await;
+    e.upload(&up, "a", &pkginfo("paru", "paru", "2.0.4-1", "x86_64")).await;
+    e.upload(&up, "b", &pkginfo("paru-debug", "paru", "2.0.4-1", "x86_64"))
+        .await;
+    e.p.finish(&up, succeeded(&["a", "b"])).await.unwrap();
+    std::fs::remove_file(e.repo().join("paru-2.0.4-1-x86_64.pkg.tar.zst")).unwrap();
+    e.p.audit().await.unwrap();
+    assert!(!e.repo().join("paru-debug-2.0.4-1-x86_64.pkg.tar.zst").exists());
+
+    // The rebuild's intact sibling differs byte for byte (e.g. its build date).
+    let name = e.add_paru_build(8, "2.0.4-1");
+    let up = e.uploader(&name, &format!("{name}-a")).await;
+    e.upload(&up, "a", &pkginfo("paru", "paru", "2.0.4-1", "x86_64")).await;
+    e.upload(
+        &up,
+        "b",
+        &format!("{}# rebuilt\n", pkginfo("paru-debug", "paru", "2.0.4-1", "x86_64")),
+    )
+    .await;
+    e.p.finish(&up, succeeded(&["a", "b"])).await.unwrap();
+    assert!(e.package("znver4.paru").status.unwrap().published.is_some());
+}

@@ -173,12 +173,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         // One finish at a time, and only for a build that is still Running
         // with this pod as its newest: an earlier finish may have committed.
         let _guard = self.lock.lock().await;
-        let up = auth::authorize(&self.cluster, &self.config.namespace, &up.token, &build)
-            .await
-            .map_err(|e| match e {
-                auth::AuthError::Internal(e) => PublishError::Internal(e),
-                e => PublishError::Forbidden(e.to_string()),
-            })?;
+        let up = self.reauthorize(up).await?;
         let uid = up.build.metadata.uid.clone().unwrap_or_default();
         let frozen = self.store.publishing_dir(&build, &up.pod_uid);
         let result = match req.result {
@@ -226,6 +221,15 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             }
         }
         result
+    }
+
+    async fn reauthorize(&self, up: &Uploader) -> Result<Uploader, PublishError> {
+        auth::authorize(&self.cluster, &self.config.namespace, &up.token, build_name(&up.build))
+            .await
+            .map_err(|e| match e {
+                auth::AuthError::Internal(e) => PublishError::Internal(e),
+                e => PublishError::Forbidden(e.to_string()),
+            })
     }
 
     /// The artifacts, when the Package already records this build as published.
@@ -346,15 +350,18 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         }
 
         let targets: Vec<PathBuf> = checked.iter().map(|c| dir.join(&c.file)).collect();
-        let moved = self.install(&checked, &targets, &is_new).await;
-        let result = match moved {
-            Ok(()) => self
-                .tools
+        let result: Result<(), PublishError> = async {
+            self.install(&checked, &targets, &is_new).await?;
+            // Hashing and signing can take minutes; the pod or build may have
+            // changed since finish was authorized.
+            self.reauthorize(up).await?;
+            self.tools
                 .repo_add(&self.store.db_path(&spec.profile, arch), &targets)
                 .await
-                .context("updating the repo database"),
-            Err(e) => Err(e),
-        };
+                .context("updating the repo database")?;
+            Ok(())
+        }
+        .await;
         if let Err(e) = result {
             // Leave the repo as it was: the database never saw these files.
             for (target, new) in targets.iter().zip(&is_new) {
@@ -363,7 +370,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                     let _ = remove_if_exists(&sig_path(target)).await;
                 }
             }
-            return Err(e.into());
+            return Err(e);
         }
 
         let current: Vec<String> = checked.iter().map(|c| c.file.clone()).collect();
@@ -399,9 +406,11 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
     async fn install(&self, checked: &[Checked], targets: &[PathBuf], is_new: &[bool]) -> anyhow::Result<()> {
         for ((c, target), new) in checked.iter().zip(targets).zip(is_new) {
             if *new {
-                tokio::fs::rename(&c.staged, target)
+                // A link, not a move: until the result is recorded, a retried
+                // finish needs the uploads.
+                tokio::fs::hard_link(&c.staged, target)
                     .await
-                    .with_context(|| format!("moving {} into the repo", c.file))?;
+                    .with_context(|| format!("adding {} to the repo", c.file))?;
             }
             if *new || !tokio::fs::try_exists(sig_path(target)).await.unwrap_or(false) {
                 self.tools
@@ -622,14 +631,20 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             };
             match tokio::fs::metadata(&path).await {
                 Ok(meta) if meta.len() == a.size => {}
-                Ok(meta) => {
-                    problems.push(format!("{}: size is {}, not {}", a.file, meta.len(), a.size));
-                    // Delete it, so the rebuild of this version can take its name.
+                Ok(meta) => problems.push(format!("{}: size is {}, not {}", a.file, meta.len(), a.size)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => problems.push(format!("{}: missing", a.file)),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !problems.is_empty() {
+            // The rebuild republishes every package of the pkgbase under the
+            // same names, and its files need not match the intact ones byte
+            // for byte, so none of them may stay.
+            for a in &published.artifacts {
+                if let Some(path) = self.store.artifact_path(&a.url) {
                     remove_if_exists(&path).await?;
                     remove_if_exists(&sig_path(&path)).await?;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => problems.push(format!("{}: missing", a.file)),
-                Err(e) => return Err(e.into()),
             }
         }
         Ok(problems)
@@ -724,7 +739,9 @@ where
     E: Into<axum::BoxError>,
 {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("upload");
-    let tmp = path.with_file_name(format!(".{name}.part"));
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{n}.part"));
     let result = async {
         let mut file = tokio::fs::File::create(&tmp).await.context("creating upload file")?;
         while let Some(chunk) = body.next().await {

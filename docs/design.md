@@ -675,9 +675,9 @@ what exists.
   on the host instead of installing. For a Package with a missing file or
   one of another size, it clears `status.published` and sets an
   `ArtifactMissing` condition. The upstream state then differs from the
-  empty published state, so a build becomes due under the normal rule. A
-  file of another size is deleted, so the rebuild can publish the same
-  version under the same name. The same pass removes the uploads, staged or
+  empty published state, so a build becomes due under the normal rule. All
+  of that publication's files are then deleted, so the rebuild can publish
+  every package of the pkgbase again under the same names. The same pass removes the uploads, staged or
   taken by `finish`, of builds that are gone or no longer `Running`, which
   will never call `finish`. A `Running` build's taken uploads stay, so a
   `finish` interrupted by a restart can be retried. After a lost PVC, the publisher first

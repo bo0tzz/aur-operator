@@ -91,7 +91,7 @@ impl Store {
 
     /// The URL of a repo file, relative to the public base URL.
     pub fn artifact_url(profile: &str, arch: &str, file: &str) -> String {
-        format!("/repo/{profile}/{arch}/{file}")
+        format!("/repo/{profile}/{arch}/{}", percent_encode(file))
     }
 
     /// The path an artifact URL points to, if it is a well-formed repo URL.
@@ -99,8 +99,12 @@ impl Store {
         let rest = url.strip_prefix("/repo/")?;
         let parts: Vec<&str> = rest.split('/').collect();
         match parts.as_slice() {
-            [profile, arch, file] if parts.iter().all(|p| safe_segment(p)) => {
-                Some(self.repo_dir(profile, arch).join(file))
+            [profile, arch, file] => {
+                let file = percent_decode(file)?;
+                [profile, arch, file.as_str()]
+                    .iter()
+                    .all(|p| safe_segment(p))
+                    .then(|| self.repo_dir(profile, arch).join(&file))
             }
             _ => None,
         }
@@ -190,6 +194,37 @@ impl Store {
     }
 }
 
+/// Percent-encodes everything but RFC 3986 unreserved characters and `:@+`,
+/// so a pkgver with `#` or `?` stays part of the path.
+pub fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~:@+".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 pub async fn remove_if_exists(path: &Path) -> std::io::Result<()> {
     match tokio::fs::remove_file(path).await {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -232,9 +267,18 @@ mod tests {
             "/repo/znver4/x86_64/",
             "/repo/a/b/c/d",
             "repo/a/b/c",
+            "/repo/a/b/..%2Fc",
+            "/repo/a/b/%zz",
         ] {
             assert_eq!(store.artifact_path(bad), None, "{bad}");
         }
+        let file = "foo-1.0#rc?1+x-1-any.pkg.tar.zst";
+        let url = Store::artifact_url("znver4", "x86_64", file);
+        assert_eq!(url, "/repo/znver4/x86_64/foo-1.0%23rc%3F1+x-1-any.pkg.tar.zst");
+        assert_eq!(
+            store.artifact_path(&url),
+            Some(PathBuf::from("/data/repo/znver4/x86_64").join(file))
+        );
     }
 
     #[tokio::test]

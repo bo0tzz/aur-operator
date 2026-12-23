@@ -175,6 +175,8 @@ pub mod fake {
         pub profiles: Mutex<Vec<BuildProfile>>,
         /// Fail the next this many status writes with a conflict.
         pub conflicts: Mutex<u32>,
+        /// Fail the next this many Package status writes.
+        pub package_write_failures: Mutex<u32>,
         pub config_maps: Mutex<HashMap<String, BTreeMap<String, String>>>,
     }
 
@@ -255,6 +257,13 @@ pub mod fake {
             replace(&self.builds, &self.conflicts, build)
         }
         async fn replace_package_status(&self, package: &Package) -> Result<(), WriteError> {
+            {
+                let mut f = self.package_write_failures.lock().unwrap();
+                if *f > 0 {
+                    *f -= 1;
+                    return Err(WriteError::Other(anyhow::anyhow!("API unavailable")));
+                }
+            }
             replace(&self.packages, &self.conflicts, package)
         }
         async fn apply_config_map(&self, name: &str, data: BTreeMap<String, String>) -> anyhow::Result<()> {

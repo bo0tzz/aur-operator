@@ -52,8 +52,12 @@ struct PublisherArgs {
     audit_interval: Duration,
 }
 
-fn parse_secs(s: &str) -> Result<Duration, std::num::ParseIntError> {
-    s.parse().map(Duration::from_secs)
+fn parse_secs(s: &str) -> Result<Duration, String> {
+    match s.parse::<u64>() {
+        Ok(0) => Err("must be at least 1 second".into()),
+        Ok(n) => Ok(Duration::from_secs(n)),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[tokio::main]
