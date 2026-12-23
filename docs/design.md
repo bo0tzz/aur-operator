@@ -669,17 +669,18 @@ what exists.
   publisher's public base URL.
 - **The disk is the source of truth for the repo, not the CRDs.** At
   startup, and every hour, the publisher checks each Package's
-  `status.published.artifacts` against the disk (that the file exists and
-  its digest matches). For a Package with a missing or changed file, it
-  clears `status.published` and sets an `ArtifactMissing` condition. A
-  changed file is deleted (its digest is in the condition message), so the
-  rebuild can publish the same version under the same name. The same pass
-  removes the uploads, staged or taken by `finish`, of builds that are gone
-  or no longer `Running`, which will never call `finish`. A `Running`
-  build's taken uploads stay, so a `finish` interrupted by a restart can be
-  retried. The
-  upstream state then differs from the empty published state, so a build
-  becomes due under the normal rule. After a lost PVC, the publisher first
+  `status.published.artifacts` against the disk: that each file exists with
+  its recorded size. Content is hashed once, at publish; after that, pacman
+  verifies each package's signature on download, so a corrupted file fails
+  on the host instead of installing. For a Package with a missing file or
+  one of another size, it clears `status.published` and sets an
+  `ArtifactMissing` condition. The upstream state then differs from the
+  empty published state, so a build becomes due under the normal rule. A
+  file of another size is deleted, so the rebuild can publish the same
+  version under the same name. The same pass removes the uploads, staged or
+  taken by `finish`, of builds that are gone or no longer `Running`, which
+  will never call `finish`. A `Running` build's taken uploads stay, so a
+  `finish` interrupted by a restart can be retried. After a lost PVC, the publisher first
   creates empty repo databases, and everything is rebuilt in dependency
   order.
 - **Object storage** (S3) can be added as a second backend later: the

@@ -58,7 +58,6 @@ fn env() -> Env {
     let config = Config {
         namespace: NS.into(),
         base_url: Some("https://aur.example.com".into()),
-        max_upload_bytes: 1 << 20,
         fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
     };
     let p = Publisher::new(cluster, FakeTools::default(), Store::new(&root), config);
@@ -246,20 +245,13 @@ async fn rejects_non_packages_and_missing_uploads() {
 }
 
 #[tokio::test]
-async fn rejects_bad_upload_names_and_large_uploads() {
+async fn rejects_bad_upload_names() {
     let e = env();
     let up = e.uploader("znver4.paru.7", "znver4.paru.7-a").await;
     for name in ["../x", ".hidden", "a/b", ""] {
         let err = e.p.put_file(&up, name, body(vec![1])).await.unwrap_err();
         assert!(matches!(err, UploadError::BadName(_)), "{name}: {err}");
     }
-    let err =
-        e.p.put_file(&up, "big", body(vec![0; (1 << 20) + 1]))
-            .await
-            .unwrap_err();
-    assert!(matches!(err, UploadError::TooLarge(_)), "{err}");
-    let dir = e.root.join("staging/znver4.paru.7/uid-znver4.paru.7-a");
-    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0, "no partial file left");
 }
 
 #[tokio::test]
@@ -486,7 +478,7 @@ async fn audit_notices_changed_files() {
     let status = e.package("znver4.paru").status.unwrap();
     assert!(status.published.is_none());
     assert!(
-        status.conditions[0].message.contains("digest is"),
+        status.conditions[0].message.contains("size is"),
         "{}",
         status.conditions[0].message
     );

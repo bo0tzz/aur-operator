@@ -63,8 +63,6 @@ pub enum BuildResult {
 pub enum UploadError {
     #[error("invalid file name {0:?}")]
     BadName(String),
-    #[error("upload larger than {0} bytes")]
-    TooLarge(u64),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -90,8 +88,6 @@ pub struct Config {
     pub namespace: String,
     /// The public base URL, for `/setup`. Without it, the request's Host is used.
     pub base_url: Option<String>,
-    /// The largest single upload.
-    pub max_upload_bytes: u64,
     /// The signing key's fingerprint, for `/setup`.
     pub fingerprint: String,
 }
@@ -143,7 +139,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         tokio::fs::create_dir_all(&dir)
             .await
             .context("creating staging directory")?;
-        write_stream(&dir.join(name), body, self.config.max_upload_bytes).await
+        write_stream(&dir.join(name), body).await
     }
 
     /// Stores the build log, replacing an earlier upload of it, and keeps the
@@ -158,12 +154,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         tokio::fs::create_dir_all(&dir)
             .await
             .context("creating log directory")?;
-        write_stream(
-            &self.store.log_path(package, build_name(&up.build)),
-            body,
-            self.config.max_upload_bytes,
-        )
-        .await?;
+        write_stream(&self.store.log_path(package, build_name(&up.build)), body).await?;
         self.store.prune_logs(package).await.context("pruning logs")?;
         Ok(())
     }
@@ -337,7 +328,6 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         tokio::fs::create_dir_all(&dir)
             .await
             .context("creating repo directory")?;
-        // Never overwrite a published file with different content.
         let mut is_new = Vec::new();
         for c in &checked {
             let target = dir.join(&c.file);
@@ -546,9 +536,10 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         Ok(())
     }
 
-    /// Checks every Package's published artifacts against the disk. For a
-    /// Package with a missing or changed file, clears `status.published` and
-    /// sets `ArtifactMissing`, so the controller rebuilds it.
+    /// Checks that every Package's published files exist with their recorded
+    /// size. For a Package with a missing file or one of another size, clears
+    /// `status.published` and sets `ArtifactMissing`, so the controller
+    /// rebuilds it. Content is checked at publish; pacman checks signatures.
     pub async fn audit(&self) -> anyhow::Result<()> {
         let _guard = self.lock.lock().await;
         if let Err(e) = self.collect_staging().await {
@@ -629,10 +620,10 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                 problems.push(format!("{}: invalid URL {}", a.file, a.url));
                 continue;
             };
-            match self.store.digest(&path).await {
-                Ok((digest, _)) if digest == a.digest => {}
-                Ok((digest, _)) => {
-                    problems.push(format!("{}: digest is {digest}, not {}", a.file, a.digest));
+            match tokio::fs::metadata(&path).await {
+                Ok(meta) if meta.len() == a.size => {}
+                Ok(meta) => {
+                    problems.push(format!("{}: size is {}, not {}", a.file, meta.len(), a.size));
                     // Delete it, so the rebuild of this version can take its name.
                     remove_if_exists(&path).await?;
                     remove_if_exists(&sig_path(&path)).await?;
@@ -727,7 +718,7 @@ async fn discard_other_pods(build_dir: &Path, pod_uid: &str) -> anyhow::Result<(
 
 /// Writes a request body to `path` through a temporary file, so a broken
 /// upload never leaves a partial file under the real name.
-async fn write_stream<S, E>(path: &Path, mut body: S, max: u64) -> Result<(), UploadError>
+async fn write_stream<S, E>(path: &Path, mut body: S) -> Result<(), UploadError>
 where
     S: Stream<Item = Result<axum::body::Bytes, E>> + Unpin,
     E: Into<axum::BoxError>,
@@ -736,13 +727,8 @@ where
     let tmp = path.with_file_name(format!(".{name}.part"));
     let result = async {
         let mut file = tokio::fs::File::create(&tmp).await.context("creating upload file")?;
-        let mut written = 0u64;
         while let Some(chunk) = body.next().await {
             let chunk = chunk.map_err(|e| anyhow::anyhow!("reading the upload: {}", e.into()))?;
-            written += chunk.len() as u64;
-            if written > max {
-                return Err(UploadError::TooLarge(max));
-            }
             file.write_all(&chunk).await.context("writing upload")?;
         }
         file.sync_all().await.context("writing upload")?;

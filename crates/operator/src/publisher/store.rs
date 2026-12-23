@@ -11,8 +11,6 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
@@ -26,9 +24,6 @@ pub const LOGS_PER_PACKAGE: usize = 10;
 
 pub struct Store {
     root: PathBuf,
-    /// `path → (size, mtime, digest)`, so the hourly audit doesn't reread
-    /// unchanged files.
-    digests: Mutex<HashMap<PathBuf, (u64, SystemTime, String)>>,
 }
 
 /// A name that is safe as one path component: no separators, not `.` or
@@ -39,10 +34,7 @@ pub fn safe_segment(s: &str) -> bool {
 
 impl Store {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Store {
-            root: root.into(),
-            digests: Mutex::default(),
-        }
+        Store { root: root.into() }
     }
 
     pub fn repo_root(&self) -> PathBuf {
@@ -114,26 +106,12 @@ impl Store {
         }
     }
 
-    /// `sha256:<hex>` and the size of a file, from the cache when its size
-    /// and mtime are unchanged.
+    /// `sha256:<hex>` and the size of a file.
     pub async fn digest(&self, path: &Path) -> std::io::Result<(String, u64)> {
-        let meta = tokio::fs::metadata(path).await?;
-        let (len, mtime) = (meta.len(), meta.modified()?);
-        if let Some((l, m, d)) = self.digests.lock().unwrap().get(path)
-            && *l == len
-            && *m == mtime
-        {
-            return Ok((d.clone(), len));
-        }
         let p = path.to_owned();
-        let (digest, size) = tokio::task::spawn_blocking(move || sha256_file(&p))
+        tokio::task::spawn_blocking(move || sha256_file(&p))
             .await
-            .map_err(std::io::Error::other)??;
-        self.digests
-            .lock()
-            .unwrap()
-            .insert(path.to_owned(), (len, mtime, digest.clone()));
-        Ok((digest, size))
+            .map_err(std::io::Error::other)?
     }
 
     /// Deletes all but the current and the previous file of each of
@@ -177,7 +155,6 @@ impl Store {
                 }
                 remove_if_exists(&dir.join(&file)).await?;
                 remove_if_exists(&dir.join(format!("{file}.sig"))).await?;
-                self.digests.lock().unwrap().remove(&dir.join(&file));
                 deleted.push(file);
             }
         }
@@ -339,7 +316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn digest_cache_notices_changes() {
+    async fn digests_files() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());
         let f = dir.path().join("f");

@@ -47,9 +47,6 @@ struct PublisherArgs {
     /// The public base URL, shown in /setup. Default: https:// and the request's Host.
     #[arg(long, env = "PUBLISHER_BASE_URL")]
     base_url: Option<String>,
-    /// The largest single upload, in bytes.
-    #[arg(long, env = "PUBLISHER_MAX_UPLOAD_BYTES", default_value_t = 8 << 30)]
-    max_upload_bytes: u64,
     /// How often to check the published artifacts against the disk.
     #[arg(long, env = "PUBLISHER_AUDIT_INTERVAL", default_value = "3600", value_parser = parse_secs)]
     audit_interval: Duration,
@@ -82,14 +79,11 @@ async fn run_publisher(args: PublisherArgs) -> anyhow::Result<()> {
     let config = Config {
         namespace: namespace.clone(),
         base_url: args.base_url,
-        max_upload_bytes: args.max_upload_bytes,
         fingerprint: gpg.fingerprint().to_owned(),
     };
     let publisher = Arc::new(Publisher::new(KubeCluster::new(client, namespace), gpg, store, config));
     publisher.publish_key(&public_key).await?;
 
-    // At startup and then every interval: empty databases for new profiles,
-    // and the published artifacts against the disk.
     let p = publisher.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(args.audit_interval);

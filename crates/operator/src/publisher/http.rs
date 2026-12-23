@@ -55,7 +55,6 @@ impl IntoResponse for UploadError {
     fn into_response(self) -> Response {
         let status = match &self {
             UploadError::BadName(_) => StatusCode::BAD_REQUEST,
-            UploadError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             UploadError::Internal(e) => {
                 tracing::error!("storing an upload: {e:#}");
                 StatusCode::INTERNAL_SERVER_ERROR
