@@ -377,14 +377,21 @@ Rules for the controller:
   to drop its files from the repo. If it is wanted again before then, the
   controller clears `unwantedSince`.
 - The **upstream state** is `(commit, version, vcsRef)`, with `vcsRef`
-  empty for non-VCS packages. A build is **due** when the upstream state
-  differs from the published one, no build for that state is running, every
+  empty for non-VCS packages. A build is **due** when its version or
+  `vcsRef` differs from the published one, no build for that state is running, every
   `dependsOn` requirement is met by what the repo publishes now, and the
   review gate allows the commit. A requirement is met by the published
   package's version or one of its `provides`, compared the way pacman does
   (alpm's `vercmp`). So if `bar` starts to need `foo>=2` and the repo still
   has `foo 1`, `bar` waits for `foo 2` to be published. It doesn't wait for
   just any `foo` build.
+- **A new commit with the same version is not an update.** That's how
+  pacman and paru see it too: `paru -Sua` compares versions only. The
+  controller records the commit in `upstream`, but builds it only while
+  that version isn't published yet, e.g. a PKGBUILD fix after a failed
+  build. A published file's name contains its version, so rebuilding a
+  published version would need a version bump pacman can see (`pkgrel`
+  `1` → `1.1`). That comes with the soname-rebuild item.
 - At most `maxConcurrentBuilds` builds run at once (operator setting,
   default 2). Builds over the limit are not created yet; due Packages queue
   in dependency order, oldest first. Without a limit, a new host's first
@@ -393,7 +400,8 @@ Rules for the controller:
   them.
 - Failed builds retry with backoff (default: 3 tries per upstream state).
   After that the Package waits for the upstream state to change: a new
-  commit, or for VCS packages a new `vcsRef`. A change resets the count. The
+  commit or version, or for VCS packages a new `vcsRef`. A change resets the
+  count. The
   `BuildFailed` message names the state that failed.
 
 **Failures must be visible**, not only retried. A failing Package shows up in
