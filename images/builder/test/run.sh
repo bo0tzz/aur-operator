@@ -11,7 +11,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 image=${1:-}
 if [[ -z $image ]]; then
 	image=localhost/aur-operator-builder:test
-	podman build -t "$image" "$here/.."
+	podman build -t "$image" -f "$here/../Containerfile" "$here/../../.."
 fi
 
 work=$(mktemp -d)
@@ -147,19 +147,25 @@ jq -e '.result == "failed" and (.message | test("checking inputs"))' "$work/read
 grep -q 'the builder user can read' "$work/readable/log" || fail "readable token: the log doesn't say why"
 echo "ok"
 
-echo "=== yay: a real AUR package, no upload, artifacts in /out"
-url=https://aur.archlinux.org/yay.git
-commit=$(git ls-remote "$url" refs/heads/master | cut -f1)
-mkdir -p "$work/out" "$work/cache/yay/srcdest"
-builder \
-	-e BUILD_SOURCE_URL="$url" \
-	-e BUILD_SOURCE_COMMIT="$commit" \
-	-v "$work/out:/out" \
-	-v "$work/cache/yay/srcdest:/cache/srcdest" ||
-	fail "yay: the builder failed"
-compgen -G "$work/out/yay-[0-9]*-x86_64.pkg.tar.zst" >/dev/null || fail "yay: no package in /out"
-[[ -f $work/out/build.log ]] || fail "yay: no build.log in /out"
-[[ -n $(podman unshare ls "$work/cache/yay/srcdest") ]] || fail "yay: SRCDEST stayed empty"
-echo "ok"
+# aur PKGBASE: build the AUR's current HEAD of PKGBASE, with no upload.
+aur() {
+	local name=$1 url=https://aur.archlinux.org/$1.git commit out=$work/out/$1
+	echo "=== $name: a real AUR package, no upload, artifacts in /out"
+	commit=$(git ls-remote "$url" refs/heads/master | cut -f1)
+	mkdir -p "$out" "$work/cache/$name/srcdest"
+	builder \
+		-e BUILD_SOURCE_URL="$url" \
+		-e BUILD_SOURCE_COMMIT="$commit" \
+		-v "$out:/out" \
+		-v "$work/cache/$name/srcdest:/cache/srcdest" ||
+		fail "$name: the builder failed"
+	compgen -G "$out/$name-[0-9]*-x86_64.pkg.tar.zst" >/dev/null || fail "$name: no package in /out"
+	[[ -f $out/build.log ]] || fail "$name: no build.log in /out"
+	[[ -n $(podman unshare ls "$work/cache/$name/srcdest") ]] || fail "$name: SRCDEST stayed empty"
+	echo "ok"
+}
+
+aur yay
+aur paru
 
 echo "all builder tests passed"

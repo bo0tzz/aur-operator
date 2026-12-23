@@ -698,21 +698,14 @@ later build trusts. To prevent that:
 `subPath` mounts of one `ReadWriteMany` volume need RWX storage. With only
 `ReadWriteOnce`, the controller can instead pin builds to the cache's node.
 
-**Decision: one RWX volume with `subPath`s, no node pinning.** The
-reference cluster (bo0tzz/clusterfuck) has Rook-Ceph with `ssd-fs`
-(CephFS, RWX) and `ssd-block` (RBD with ext4, RWO). Its ceph-csi mounts
-CephFS with the kernel client, and its nodes run Linux 6.18. The kernel
-CephFS client supports idmapped mounts since Linux 6.7, if the MDS supports
-the owner UID/GID protocol fields (Ceph Squid, 19, and later; the cluster
-runs Rook 1.21, which deploys Squid or newer). ext4 has supported them
-since 5.12. So the cache volume is a CephFS PVC, and builds schedule
-anywhere. The first real build in the cluster confirms that `hostUsers:
-false` mounts it. If it doesn't, the fallback is an RBD volume and node
-pinning. In other clusters, any storage class with idmapped-mount support
-and RWX works. NFS is RWX but has no idmapped-mount support.
+Which one is up to the deployment. The storage class
+must support idmapped mounts for `hostUsers: false`, which NFS doesn't.
 
-The builder `chown`s `/cache/srcdest` and `/cache/ccache` to its build
-user (UID 1000 in the pod) at start, so a new directory needs no setup.
+The builder `chown`s the top of `/cache/srcdest` and `/cache/ccache` to its
+build user (UID 1000 in the pod) at start, so a new directory needs no setup.
+Build pods don't use `fsGroup` for that. With `fsGroup` set, kubelet makes
+the projected upload token group-readable (`0640`) for that group, and the
+PKGBUILD could read it.
 
 ## Repository layout
 
@@ -721,8 +714,9 @@ crates/
   api/          CRD types (kube-rs derive), report format parser and printer
   operator/     the aur-operator binary: intake, controller, publisher
   reporter/     aur-operator-report, the client binary
+  builder/      aur-operator-build, the builder image's entrypoint
 images/
-  builder/      the builder image (Containerfile and entrypoint)
+  builder/      the builder image (Containerfile, tests)
 packaging/
   reporter/     PKGBUILD for the reporter and the pacman hook
 deploy/         CRDs and manifests

@@ -3,9 +3,8 @@ name: builder image
 on:
   push:
     branches: ["**"]
-    paths: ["images/builder/**", ".github/workflows/builder.yaml"]
+    tags: ["v*"]
   pull_request:
-    paths: ["images/builder/**", ".github/workflows/builder.yaml"]
 
 permissions:
   contents: read
@@ -14,13 +13,12 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - run: shellcheck images/builder/build.sh images/builder/test/run.sh
-      # Plain podman, as the builder contract says.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: shellcheck images/builder/test/run.sh
       - run: images/builder/test/run.sh
 
   publish:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: test
     runs-on: ubuntu-24.04
     permissions:
@@ -29,9 +27,20 @@ jobs:
     env:
       IMAGE: ghcr.io/${{ github.repository_owner }}/aur-operator-builder
     steps:
-      - uses: actions/checkout@v7
-      - run: podman build -t "$IMAGE:latest" -t "$IMAGE:sha-${GITHUB_SHA::12}" images/builder
-      - run: podman login ghcr.io -u "${{ github.actor }}" --password-stdin <<<"${{ secrets.GITHUB_TOKEN }}"
-      - run: |
-          podman push "$IMAGE:latest"
-          podman push "$IMAGE:sha-${GITHUB_SHA::12}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: tags
+        run: |
+          if [[ $GITHUB_REF == refs/tags/v* ]]; then
+            echo "tags=$IMAGE:$GITHUB_REF_NAME" >>"$GITHUB_OUTPUT"
+          else
+            echo "tags=$IMAGE:latest $IMAGE:sha-${GITHUB_SHA::12}" >>"$GITHUB_OUTPUT"
+          fi
+      - run: podman build -f images/builder/Containerfile $(printf -- '-t %s ' $TAGS) .
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+      - run: podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - run: for t in $TAGS; do podman push "$t"; done
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
