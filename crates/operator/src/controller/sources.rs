@@ -107,18 +107,22 @@ pub fn scan_tree(root: &Path, sub: &str, depth: u32) -> anyhow::Result<(Vec<Foun
                 .unwrap_or(&dir)
                 .to_string_lossy()
                 .into_owned();
-            match Srcinfo::from_path(&srcinfo_path) {
-                Ok(srcinfo) => found.push(FoundPkgbuild {
-                    path: rel,
-                    srcinfo,
-                    stale: false,
-                }),
-                Err(e) => {
-                    tracing::warn!(path = rel, "no readable .SRCINFO: {e}");
-                    broken.push(rel);
+            if !srcinfo_path.is_file() {
+                broken.push(rel);
+            } else {
+                match Srcinfo::from_path(&srcinfo_path) {
+                    Ok(srcinfo) => found.push(FoundPkgbuild {
+                        path: rel,
+                        srcinfo,
+                        stale: false,
+                    }),
+                    Err(e) => {
+                        tracing::warn!(path = rel, "skipping a bad .SRCINFO: {e}");
+                        broken.push(rel);
+                    }
                 }
+                continue;
             }
-            continue;
         }
         if level >= depth {
             continue;
@@ -168,6 +172,7 @@ mod tests {
             ("group/bar", true),
             ("a/b/c/deep", true),
             ("nosrcinfo", false),
+            ("nosrcinfo/child", true),
         ] {
             let p = root.join(d);
             std::fs::create_dir_all(&p).unwrap();
@@ -185,8 +190,8 @@ mod tests {
                 .map(|f| f.path)
                 .collect()
         };
-        assert_eq!(paths(2), ["foo", "group/bar"]);
-        assert_eq!(paths(4), ["a/b/c/deep", "foo", "group/bar"]);
+        assert_eq!(paths(2), ["foo", "group/bar", "nosrcinfo/child"]);
+        assert_eq!(paths(4), ["a/b/c/deep", "foo", "group/bar", "nosrcinfo/child"]);
         assert_eq!(scan_tree(root, "", 2).unwrap().1, ["nosrcinfo"]);
         let (found, _) = scan_tree(root, "group", 1).unwrap();
         assert_eq!(found.len(), 1);

@@ -47,7 +47,9 @@ use self::job::{JobConfig, build_job, profile_config};
 use self::leader::Elector;
 use self::metrics::Metrics;
 use self::planner::Planner;
-use self::schedule::{Decision, Retries, conditions, decide, is_terminal, new_build, next_build_number, phase, prune};
+use self::schedule::{
+    Decision, Retries, conditions, decide, is_terminal, new_build, next_build_number, phase, prune, superseded,
+};
 
 /// The field manager of the controller's server-side applies.
 pub const FIELD_MANAGER: &str = "aur-operator-controller";
@@ -289,6 +291,7 @@ impl Controller {
     /// scheduling, and fails builds whose Job failed.
     async fn sync_builds(&self, s: &Stores) -> anyhow::Result<Option<Duration>> {
         let builds_api: Api<PackageBuild> = Api::namespaced(self.client.clone(), &self.namespace);
+        let packages_api: Api<Package> = Api::namespaced(self.client.clone(), &self.namespace);
         let jobs_api: Api<Job> = Api::namespaced(self.client.clone(), &self.namespace);
         let jobs: HashMap<String, Arc<Job>> = s.jobs.state().into_iter().map(|j| (j.name_any(), j)).collect();
         let pods = s.pods.state();
@@ -323,6 +326,29 @@ impl Controller {
             }
             let mut status = observed.status;
             if observed.create_job {
+                // A build can wait for its Job (quota) while its Package
+                // moves on; one that no longer matches never starts, and as it
+                // never ran it isn't counted as a try.
+                let current = match packages_api.get_opt(&build.spec.package).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::warn!(build = build.name_any(), "reading its Package: {e:#}");
+                        continue;
+                    }
+                };
+                let stale = match &current {
+                    Some(p) => superseded(&build, p),
+                    None => Some("its Package is gone".into()),
+                };
+                if let Some(why) = stale {
+                    tracing::info!(build = build.name_any(), "dropping a build that never started: {why}");
+                    match builds_api.delete(&build.name_any(), &DeleteParams::default()).await {
+                        Ok(_) => {}
+                        Err(kube::Error::Api(e)) if e.code == 404 => {}
+                        Err(e) => tracing::warn!(build = build.name_any(), "deleting: {e}"),
+                    }
+                    continue;
+                }
                 let Some(profile) = s
                     .profiles
                     .state()

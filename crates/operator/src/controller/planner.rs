@@ -89,7 +89,7 @@ impl Planner {
         profiles: &Store<BuildProfile>,
         packages: &Store<Package>,
     ) -> anyhow::Result<()> {
-        let Some(scanned) = self.scan_sources(sources).await else {
+        let Some(scanned) = self.scan_sources(sources, packages).await else {
             anyhow::bail!("a PKGBUILD repo couldn't be read and has no earlier scan; not planning until it can");
         };
         let profiles = super::usable_profiles(profiles);
@@ -174,7 +174,11 @@ impl Planner {
     }
 
     /// Scans every source. None when one fails and has no earlier scan.
-    async fn scan_sources(&self, sources: &Store<PackageSource>) -> Option<Vec<ScannedSource>> {
+    async fn scan_sources(
+        &self,
+        sources: &Store<PackageSource>,
+        packages: &Store<Package>,
+    ) -> Option<Vec<ScannedSource>> {
         let mut specs: Vec<SourceSpec> = sources.state().iter().map(|s| SourceSpec::from(s.as_ref())).collect();
         specs.retain(|s| s.name != BUILTIN);
         specs.extend(self.config.builtin.clone());
@@ -192,13 +196,31 @@ impl Planner {
         for (spec, result) in results {
             match result {
                 Ok(mut scan) => {
-                    // Keep masking the AUR with a PKGBUILD whose .SRCINFO broke.
-                    if let Some(old) = scans.get(&spec.name).filter(|s| s.spec == spec) {
-                        let kept = old.pkgbuilds.iter().filter(|p| scan.broken.contains(&p.path));
-                        scan.pkgbuilds
-                            .extend(kept.cloned().map(|p| FoundPkgbuild { stale: true, ..p }));
-                        scan.pkgbuilds.sort_by(|a, b| a.path.cmp(&b.path));
+                    // Keep masking the AUR with a PKGBUILD whose .SRCINFO broke:
+                    // from this process's last scan, or after a restart or
+                    // failover from the Package that was planned from it.
+                    let old = scans.get(&spec.name).filter(|s| s.spec == spec);
+                    for path in &scan.broken {
+                        let kept = old
+                            .and_then(|o| o.pkgbuilds.iter().find(|p| &p.path == path))
+                            .map(|p| p.srcinfo.clone())
+                            .or_else(|| {
+                                packages.state().iter().find_map(|p| {
+                                    let s = &p.spec.source;
+                                    (s.package_source.as_deref() == Some(spec.name.as_str()) && &s.path == path)
+                                        .then(|| srcinfo_from_package(p))
+                                        .flatten()
+                                })
+                            });
+                        if let Some(srcinfo) = kept {
+                            scan.pkgbuilds.push(FoundPkgbuild {
+                                path: path.clone(),
+                                srcinfo,
+                                stale: true,
+                            });
+                        }
                     }
+                    scan.pkgbuilds.sort_by(|a, b| a.path.cmp(&b.path));
                     scans.insert(spec.name.clone(), scan.clone());
                     out.push(scan);
                 }
@@ -653,4 +675,50 @@ fn same_set_status(a: &PackageSetStatus, b: &PackageSetStatus) -> bool {
         s
     };
     strip(a) == strip(b)
+}
+
+/// A stand-in `.SRCINFO` for a Package planned from a PKGBUILD whose
+/// `.SRCINFO` can't be read now: its pkgbase, version and pkgnames, enough
+/// for the resolver to keep it in place of the AUR package.
+fn srcinfo_from_package(package: &Package) -> Option<Srcinfo> {
+    let status = package.status.as_ref()?;
+    let version = &status.upstream.as_ref()?.version;
+    let (epoch, rest) = version.split_once(':').unwrap_or(("", version));
+    let (pkgver, pkgrel) = rest.rsplit_once('-')?;
+    let pkgbase = &package.spec.pkgbase;
+    let debug = format!("{pkgbase}-debug");
+    let mut text = format!("pkgbase = {pkgbase}\n\tpkgver = {pkgver}\n\tpkgrel = {pkgrel}\n");
+    if !epoch.is_empty() {
+        text.push_str(&format!("\tepoch = {epoch}\n"));
+    }
+    text.push_str("\tarch = any\n");
+    let names: Vec<&String> = status.pkgnames.iter().filter(|n| **n != debug).collect();
+    if names.is_empty() {
+        return None;
+    }
+    for name in names {
+        text.push_str(&format!("\npkgname = {name}\n"));
+    }
+    text.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controller::schedule::tests::{package, state};
+
+    #[test]
+    fn stands_in_for_an_unreadable_srcinfo_from_the_package() {
+        let mut p = package("foo", Some(state("a", "1:2.0-3")), None);
+        p.status.as_mut().unwrap().pkgnames = vec!["foo".into(), "foo-extra".into(), "foo-debug".into()];
+        let s = srcinfo_from_package(&p).unwrap();
+        assert_eq!(s.base.pkgbase, "foo");
+        assert_eq!(s.base.pkgver, "2.0");
+        assert_eq!(s.base.pkgrel, "3");
+        assert_eq!(s.base.epoch.as_deref(), Some("1"));
+        let names: Vec<&str> = s.pkgs.iter().map(|p| p.pkgname.as_str()).collect();
+        assert_eq!(names, ["foo", "foo-extra"]);
+        p.status.as_mut().unwrap().upstream = None;
+        assert!(srcinfo_from_package(&p).is_none());
+    }
 }

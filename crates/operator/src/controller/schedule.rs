@@ -308,6 +308,27 @@ pub fn label_value(name: &str) -> String {
     }
 }
 
+/// Why a build whose Job doesn't exist yet no longer matches its Package: a
+/// different source or upstream state, or a commit the review gate no longer
+/// allows. None when it may still start.
+pub fn superseded(build: &PackageBuild, package: &Package) -> Option<String> {
+    let src = &build.spec.source;
+    if src.url != package.spec.source.url || src.path != package.spec.source.path {
+        return Some("the Package's source changed".into());
+    }
+    let up = package.status.as_ref().and_then(|s| s.upstream.as_ref());
+    if up.is_none_or(|up| up.commit != src.commit || up.vcs_ref != build.spec.vcs_ref) {
+        return Some("the Package's upstream state changed".into());
+    }
+    if let Some(review) = &package.spec.review
+        && review.required
+        && review.approved_commit != src.commit
+    {
+        return Some(format!("commit {} is no longer approved", short(&src.commit)));
+    }
+    None
+}
+
 /// The builds to delete: all but the newest and, if older, the newest failed one.
 pub fn prune(package: &str, builds: &[&PackageBuild]) -> Vec<String> {
     let Some(newest) = newest(package, builds) else {
@@ -557,6 +578,25 @@ pub(crate) mod tests {
 
     fn decide_simple(p: &Package, builds: &[&PackageBuild]) -> Decision {
         decide(p, builds, |_| None, true, Retries::default(), ts(NOW))
+    }
+
+    #[test]
+    fn a_queued_build_is_superseded_by_changes_to_its_package() {
+        let p = package("foo", Some(state("a", "1-1")), None);
+        let b = build(&p, 1, Phase::Pending, 1, None);
+        assert_eq!(superseded(&b, &p), None);
+        let mut moved = p.clone();
+        moved.status.as_mut().unwrap().upstream = Some(state("b", "1-2"));
+        assert!(superseded(&b, &moved).is_some());
+        let mut resourced = p.clone();
+        resourced.spec.source.url = "https://example.com/foo.git".into();
+        assert!(superseded(&b, &resourced).is_some());
+        let mut gated = p.clone();
+        gated.spec.review = Some(Review {
+            required: true,
+            approved_commit: "b".repeat(40),
+        });
+        assert!(superseded(&b, &gated).unwrap().contains("no longer approved"));
     }
 
     #[test]
