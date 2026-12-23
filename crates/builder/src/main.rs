@@ -230,8 +230,10 @@ impl Build {
     fn install_dependencies(&mut self) -> Result<String> {
         self.stage("installing dependencies");
         let committed = self.dir.join(".SRCINFO");
-        let srcinfo = if committed.is_file() {
-            fs::read_to_string(&committed)?
+        let srcinfo = if fs::symlink_metadata(&committed).is_ok_and(|m| m.is_file()) {
+            self.builder("cat").arg("--").arg(&committed).output(&self.log)?
+        } else if fs::symlink_metadata(&committed).is_ok() {
+            bail!(".SRCINFO is not a regular file");
         } else {
             self.log
                 .line("no .SRCINFO in the repository, generating it as the builder");
@@ -349,30 +351,29 @@ fn own(dir: &str, log: &Log) -> Result<()> {
     Cmd::root("chown").arg(format!("{BUILDER}:{BUILDER}")).arg(dir).run(log)
 }
 
-/// Copies `src` to /out/`name` as a new file. Whatever was there before, a
-/// symlink included, is removed rather than written through.
+/// Copies `src` to /out/`name` through a new file renamed over it: a symlink
+/// there is replaced, not written through, and a failed copy keeps the old file.
 fn write_out(src: &Path, name: &str) -> Result<()> {
     let dest = Path::new(OUT).join(name);
-    match fs::remove_file(&dest) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(e).with_context(|| format!("replacing {}", dest.display()));
-        }
-        _ => {}
-    }
-    let mut out = File::options()
+    let tmp = Path::new(OUT).join(format!(".{name}.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let written = File::options()
         .write(true)
         .create_new(true)
-        .open(&dest)
-        .with_context(|| format!("creating {}", dest.display()))?;
-    std::io::copy(&mut File::open(src)?, &mut out).with_context(|| format!("writing {}", dest.display()))?;
+        .open(&tmp)
+        .and_then(|mut out| std::io::copy(&mut File::open(src)?, &mut out))
+        .and_then(|_| fs::rename(&tmp, &dest));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("writing {}", dest.display()))?;
     Ok(())
 }
 
+/// The publisher names files itself, so this only keeps a name to one safe
+/// path segment.
 fn check_filename(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.starts_with('.')
-        || !name.chars().all(|c| c.is_ascii_alphanumeric() || "@._+:-".contains(c))
-    {
+    if name.is_empty() || name.starts_with('.') || !name.bytes().all(|c| c.is_ascii_graphic() && c != b'/') {
         bail!("unexpected package filename {name:?}");
     }
     Ok(())
@@ -483,6 +484,7 @@ mod tests {
     #[test]
     fn package_filenames() {
         check_filename("qt6-base-1:6.5+2-1-x86_64.pkg.tar.zst").unwrap();
+        check_filename("foo-1.0#rc1-1-any.pkg.tar.zst").unwrap();
         for bad in ["../x.pkg.tar.zst", "a b.pkg.tar.zst", "a\n.pkg.tar.zst", ".pkg.tar.zst"] {
             assert!(check_filename(bad).is_err(), "{bad:?}");
         }

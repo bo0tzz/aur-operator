@@ -162,6 +162,24 @@ jq -e '.result == "failed" and (.message | test("BUILD_SOURCE_COMMIT"))' "$work/
 	fail "bad input: finish says $(cat "$work/bad-input/finish.json" 2>/dev/null)"
 echo "ok"
 
+link_srcinfo() {
+	ln -s /etc/shadow "$1/.SRCINFO"
+}
+
+echo "=== srcinfo link: a .SRCINFO symlink out of the checkout is refused"
+commit=$(fixture_repo srcinfo-link link_srcinfo)
+start_publisher "$work/srcinfo-link"
+if builder \
+	-e BUILD_SOURCE_URL="http://127.0.0.1:$port/git/srcinfo-link.git" \
+	-e BUILD_SOURCE_COMMIT="$commit" \
+	-e BUILD_UPLOAD_URL="http://127.0.0.1:$port/api/v1/builds/test" \
+	-e BUILD_UPLOAD_TOKEN_FILE=/run/secrets/upload-token; then
+	fail "srcinfo link: the builder exited 0"
+fi
+jq -e '.result == "failed" and (.message | test("not a regular file"))' "$work/srcinfo-link/finish.json" >/dev/null ||
+	fail "srcinfo link: finish says $(cat "$work/srcinfo-link/finish.json" 2>/dev/null)"
+echo "ok"
+
 # sign_source DIR: signs DIR/data.txt with a new key, and puts the public key
 # where the AUR keeps them, keys/pgp/{fingerprint}.asc.
 sign_source() {

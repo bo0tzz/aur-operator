@@ -1,0 +1,11 @@
+# Test package for the builder image: run.sh makes .SRCINFO a symlink out of
+# the checkout, which the builder must refuse.
+pkgname=aur-operator-srcinfo-link
+pkgver=1.0
+pkgrel=1
+arch=(any)
+license=(MIT)
+
+package() {
+	:
+}
