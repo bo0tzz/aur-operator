@@ -76,6 +76,7 @@ pkgbase = example
 \tpkgver = 1.0
 \tpkgrel = 1
 \tarch = x86_64
+\tarch = aarch64
 \tmakedepends = ninja
 \tmakedepends = example-data
 \tmakedepends_x86_64 = nasm
