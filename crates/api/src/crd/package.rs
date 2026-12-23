@@ -83,6 +83,15 @@ pub struct PackageStatus {
     /// AUR/source dependencies, from `.SRCINFO` at `upstream.commit`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<Dependency>,
+    /// Requirements from `.SRCINFO` that no official repo package, Package or
+    /// source meets. The Package isn't built while any remain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_depends: Vec<String>,
+    /// The `metadata.generation` whose `spec.source` `pkgnames`, `dependsOn`,
+    /// `unresolvedDepends` and `upstream` were read from. The Package isn't
+    /// built while it lags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_generation: Option<i64>,
     /// The latest state seen in the source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream: Option<UpstreamState>,
@@ -108,6 +117,9 @@ pub enum WantedByKind {
     PackageSet,
     /// Another wanted Package depends on it.
     Package,
+    /// The operator itself: built-in packages such as `aur-operator-reporter`,
+    /// which every profile's repo always contains.
+    Operator,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

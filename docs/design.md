@@ -62,9 +62,14 @@ These come from the design discussion (session `49f10f44`):
 | Builder image | Job pod | builds one pkgbase at one commit, uploads the unsigned result |
 | Publisher | cluster | checks and signs uploads, runs `repo-add`, serves the repo |
 
-Intake, controller and publisher start as modules of one binary
-(`aur-operator`). They talk only through the CRDs and HTTP contracts below,
-so they can be split later.
+Intake, controller and publisher are modules of one binary (`aur-operator`),
+run as two Deployments: `aur-operator controller` (intake and controller) and
+`aur-operator publisher`. They talk only through the CRDs and HTTP contracts
+below. The controller passes the publisher's in-cluster URL (its Service) to
+build Jobs, which upload there and install from its repo. The controller
+Deployment can run several replicas: each serves intake, and the holder of
+the Lease `aur-operator-controller` runs the planner and reconciler. A
+replica that loses the Lease exits and restarts.
 
 ## 1. Report
 
@@ -126,10 +131,14 @@ Content-Type: text/plain; charset=utf-8
 - `arch`: `uname -m`, e.g. `x86_64`.
 - `profile`: the build profile this host wants, e.g. `znver4`. It must name a
   `BuildProfile` (see below). The reporter reads it from its config file.
-- The token is per host. Intake keeps a Secret that maps token hashes to host
-  names, and refuses a report for any other host. Hosts never hold Kubernetes
-  credentials.
-- Each report replaces the previous one. The same report twice is a no-op.
+- The token is per host. Intake keeps a Secret, `aur-operator-hosts`, that
+  maps token hashes to host names: each key is the hex SHA-256 of a token and
+  its value is the host. It refuses a report for any other host. Hosts never
+  hold Kubernetes credentials. `aur-operator add-host {host}` prints a new
+  token for a host, stores its hash and drops the host's old ones.
+- Each report replaces the previous one. The same report twice is a no-op:
+  intake doesn't write the PackageSet, so `reportedAt` is when the report
+  last changed.
 
 Responses: `200` stored, `400` bad body or unknown profile, `401`/`403` bad
 token or wrong host. The `200` body is plain text, one line per package in
@@ -311,7 +320,9 @@ gets its own `Package`.
 Name: `{profile}.{pkgbase}`. A pkgbase may contain characters that object
 names can't (`+`, `_`, `@`, upper case). In that case the name is lowercased,
 those characters become `-`, and a short hash of the real pkgbase is appended,
-e.g. `znver4.gtk2-extra-3f9a`. `spec.pkgbase` always holds the real name.
+e.g. `znver4.gtk2-extra-3f9a`. `spec.pkgbase` always holds the real name. A
+BuildProfile's name must be a DNS label (no dots, at most 63 characters), so
+the first `.` ends the profile; the controller ignores other profiles.
 
 ```yaml
 apiVersion: aur-operator.bo0tzz.me/v1alpha1
@@ -343,11 +354,15 @@ status:
       name: shiva
     - kind: Package           # wanted as a dependency
       name: znver4.some-other-pkg
+    - kind: Operator          # built in: aur-operator-reporter
+      name: aur-operator-reporter
   unwantedSince: null         # set when wantedBy becomes empty
   pkgnames: [paru, paru-debug]   # from .SRCINFO at `upstream.commit`
   dependsOn:                  # AUR/source dependencies, from .SRCINFO at upstream.commit
     - package: znver4.foo
       requirement: foo>=2     # as written in depends/makedepends/checkdepends
+  unresolvedDepends: []      # requirements nothing provides; blocks the build
+  observedGeneration: 3       # the spec generation the fields above were read for
   upstream:                   # latest seen in the source
     commit: 0123abcd...
     version: 2.0.4-1
@@ -376,9 +391,11 @@ Rules for the controller:
   paru's crates (`aur-depends`, `raur`, `alpm`, `srcinfo`). Official repo
   packages are not Packages.
 - When `wantedBy` becomes empty, the controller sets `unwantedSince`. After a
-  grace period (default 14 days) it deletes the Package and asks the publisher
-  to drop its files from the repo. If it is wanted again before then, the
-  controller clears `unwantedSince`.
+  grace period (default 14 days) it deletes the Package, if nothing of it is
+  published. Until the publisher can drop a deleted Package's files from the
+  repo, a published Package stays, unwanted. If it is wanted
+  again before then, the controller clears `unwantedSince`. An unwanted
+  Package is not rebuilt.
 - The **upstream state** is `(commit, version, vcsRef)`, with `vcsRef`
   empty for non-VCS packages. A build is **due** when its version or
   `vcsRef` differs from the published one, no build for that state is running, every
@@ -395,6 +412,21 @@ Rules for the controller:
   build. A published file's name contains its version, so rebuilding a
   published version would need a version bump pacman can see (`pkgrel`
   `1` → `1.1`). That comes with the soname-rebuild item.
+- **VCS packages** (paru's devel suffixes: `-git`, `-svn`, …) set their
+  version in `pkgver()` at build time, and the publisher records the built
+  version in `published.version`. So for them a build is due when `vcsRef`
+  differs from the published one. `vcsRef` is the commit of each git source
+  in `.SRCINFO` (following its `#branch=` or `#tag=`, or `HEAD`), from `git
+  ls-remote`, joined by `,`. A VCS package with no watched git source goes by
+  `commit` instead. Those URLs come from `.SRCINFO`, which anyone can write,
+  so the controller follows only http(s) URLs to hosts that resolve to public
+  addresses, without redirects, and pins git's connection to the addresses it
+  checked (`http.curloptResolve`).
+- A requirement on one of the dependency's pkgnames is checked against its
+  published version. One met through `provides` only needs the dependency to
+  be published, since the provides of the published files aren't recorded.
+- In the MVP the review gate allows exactly `approvedCommit`, not its
+  ancestors.
 - At most `maxConcurrentBuilds` builds run at once (operator setting,
   default 2). Builds over the limit are not created yet; due Packages queue
   in dependency order, oldest first. Without a limit, a new host's first
@@ -404,8 +436,18 @@ Rules for the controller:
 - Failed builds retry with backoff (default: 3 tries per upstream state).
   After that the Package waits for the upstream state to change: a new
   commit or version, or for VCS packages a new `vcsRef`. A change resets the
-  count. The
-  `BuildFailed` message names the state that failed.
+  count. The `BuildFailed` message names the state that failed. The waits are
+  5 minutes after the first failure and 4 times longer after each later one.
+  Each PackageBuild carries its try number in the annotation
+  `aur-operator.bo0tzz.me/attempt`; retention keeps the newest failed build,
+  so the count survives.
+- **Who writes what.** The controller applies `Package.spec` (without
+  `review`) with server-side apply. Status is shared: the controller writes
+  `wantedBy`, `unwantedSince`, `pkgnames`, `dependsOn`, `upstream`,
+  `lastBuild` and the `Ready`, `Building`, `BuildFailed` and `Blocked`
+  conditions; the publisher writes `published` and `ArtifactMissing`. Each
+  reads the object and replaces its status guarded by `resourceVersion`, so
+  neither overwrites the other's fields.
 
 **Failures must be visible**, not only retried. A failing Package shows up in
 four places:
@@ -465,7 +507,12 @@ status:
 
 `phase` becomes `Succeeded` only after the publisher has published the
 artifacts. A Job that exits 0 without a successful `finish` call counts as
-`Failed`.
+`Failed`. The controller sets `Running` once the build pod is scheduled
+(before it can upload), and `Failed` when the Job fails, times out or
+disappears, or when the Job completes and the publisher hasn't recorded
+`finish` a minute later. A Job the API server refuses (admission,
+validation) fails the build with the server's message. One refused for a full
+quota is retried without spending a try.
 
 ### The Job
 
@@ -505,6 +552,18 @@ The builder item has to check this against the cache volume's storage class
 So a Job can still run more than one pod, after an eviction. The publisher
 accepts uploads only from the Job's newest pod (see [Auth](#auth)) and
 discards anything an earlier pod uploaded.
+
+The pod's `/config` is a projected volume of two ConfigMaps. The controller
+writes `aur-operator-profile-{profile}` for each BuildProfile: `pacman.conf`
+(`core`, `extra`, then `[aur-operator]` with `Server =
+{publisher}/repo/{profile}/$arch`) and `makepkg.conf` (the profile's
+`makepkgConf`). The publisher writes `aur-operator-repo-key` with the repo's
+public key as `key.asc`, mounted as `/config/keys/aur-operator.asc`.
+`BUILD_UPLOAD_URL` is `{publisher}/api/v1/builds/{build}`, where
+`{publisher}` is the publisher's in-cluster URL. With a cache PVC set, the
+Job mounts its `srcdest/{pkgbase}` and `ccache/{profile}/{pkgbase}`
+subPaths. The Job's name is the build's, or a prefix of it with a hash when
+the name is longer than a label value (63 characters).
 
 ## 3. Builder image
 
@@ -697,7 +756,7 @@ what exists.
 | Builder pod → publisher | A projected service account token, audience `aur-operator-publisher`, valid 1 hour, bound to the pod. The publisher sends it in a `TokenReview` with `spec.audiences: [aur-operator-publisher]` (without that, the API server checks for its own audience and rejects the token). It accepts only `status.authenticated: true` with `aur-operator-publisher` in `status.audiences`. The response names the pod (`authentication.kubernetes.io/pod-name` and `pod-uid` in `user.extra`). The publisher looks up the pod and follows its ownerReference to the Job and the PackageBuild. The pod must be the Job's newest pod and the build must be `Running`. No secret is minted or stored, and the token dies with the pod |
 | Controller, publisher → Kubernetes API | Their own service account with RBAC: the CRDs, Jobs, Pods (read), Events, and `tokenreviews` create |
 | Builder pod → Kubernetes API | None: `automountServiceAccountToken: false`, and the builder service account has no RBAC |
-| Controller ↔ publisher | The same process in the MVP. If they are split later, the same `TokenReview` scheme with service accounts |
+| Controller ↔ publisher | No direct calls: the controller writes PackageBuilds and Jobs, the publisher writes `published` status, both through the Kubernetes API. Builds reach the publisher with the builder pod's token above |
 
 For a local `podman run` there is no upload, or an operator-issued token for
 debugging.
@@ -730,6 +789,7 @@ crates/
   reporter/     aur-operator-report, the client binary
 images/
   builder/      the builder image (Containerfile and entrypoint)
+  operator/     the aur-operator image (Arch-based: the controller links libalpm)
 packaging/
   reporter/     PKGBUILD for the reporter and the pacman hook
 deploy/         CRDs and manifests

@@ -1,0 +1,724 @@
+//! The planner: PackageSets and PackageSources → Packages.
+//!
+//! Each round resolves every profile's reported packages, reads each
+//! pkgbase's `.SRCINFO` at its newest commit, and writes the Packages' spec
+//! and the planner's part of their status (`wantedBy`, `unwantedSince`,
+//! `pkgnames`, `dependsOn`, `upstream`). Packages nobody wants any more are
+//! deleted after a grace period. The PackageSets get `resolved` and
+//! `unresolved`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use anyhow::Context;
+use aur_operator_api::crd::{
+    BuildProfile, Condition, Package, PackageSet, PackageSetStatus, PackageSource, PackageSpec, ResolvedPackage, Time,
+    UnresolvedPackage, UpstreamState, WantedBy, WantedByKind, condition,
+};
+use futures_util::{StreamExt, stream};
+use k8s_openapi::jiff::{SignedDuration, Timestamp};
+use kube::api::{Api, DeleteParams, Patch, PatchParams, PostParams};
+use kube::runtime::reflector::Store;
+use kube::{Client, ResourceExt};
+use srcinfo::Srcinfo;
+
+use super::plan::{BaseFacts, edges, source_ref, wanted_by};
+use super::resolve::{FoundBase, Origin, Resolver};
+use super::sources::{self, BUILTIN, FoundPkgbuild, ScannedSource, SourceSpec};
+use super::{FIELD_MANAGER, git};
+use crate::names::package_name;
+use crate::publisher::is_vcs;
+
+/// The package the built-in source always builds into every profile's repo.
+pub const REPORTER: &str = "aur-operator-reporter";
+
+/// How many rounds of dependency resolution a plan may take.
+const MAX_ROUNDS: usize = 4;
+/// How many git operations run at once.
+const GIT_CONCURRENCY: usize = 8;
+
+#[derive(Clone, Debug)]
+pub struct PlannerConfig {
+    pub aur_url: String,
+    pub builtin: Option<SourceSpec>,
+    pub unwanted_grace: Duration,
+    pub scratch: PathBuf,
+}
+
+pub struct Planner {
+    client: Client,
+    namespace: String,
+    resolver: Resolver,
+    config: PlannerConfig,
+    /// `.SRCINFO`s by (url, commit, path); a commit's never changes.
+    srcinfos: Mutex<HashMap<(String, String, String), Srcinfo>>,
+    /// The last good scan of each source, used when a clone fails.
+    scans: Mutex<HashMap<String, ScannedSource>>,
+}
+
+/// What the planner knows about one pkgbase in one profile.
+struct Planned {
+    found: FoundBase,
+    facts: Option<BaseFacts>,
+    vcs_ref: Option<String>,
+}
+
+impl Planner {
+    pub fn new(client: Client, namespace: String, resolver: Resolver, config: PlannerConfig) -> Planner {
+        Planner {
+            client,
+            namespace,
+            resolver,
+            config,
+            srcinfos: Mutex::default(),
+            scans: Mutex::default(),
+        }
+    }
+
+    fn packages_api(&self) -> Api<Package> {
+        Api::namespaced(self.client.clone(), &self.namespace)
+    }
+
+    /// One planning round over everything.
+    pub async fn plan(
+        &self,
+        sets: &Store<PackageSet>,
+        sources: &Store<PackageSource>,
+        profiles: &Store<BuildProfile>,
+        packages: &Store<Package>,
+    ) -> anyhow::Result<()> {
+        let Some(scanned) = self.scan_sources(sources, packages).await else {
+            anyhow::bail!("a PKGBUILD repo couldn't be read and has no earlier scan; not planning until it can");
+        };
+        let profiles = super::usable_profiles(profiles);
+        let sets = sets.state();
+        let packages = packages.state();
+        let now = Timestamp::now();
+
+        let mut desired_names = BTreeSet::new();
+        let mut set_status: BTreeMap<String, PackageSetStatus> = BTreeMap::new();
+        let mut planned_profiles = BTreeSet::new();
+        for profile in &profiles {
+            let name = profile.name_any();
+            let arch = profile.spec.arch;
+            let members: Vec<_> = sets.iter().filter(|s| s.spec.profile == name).collect();
+            let mut reported: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for set in &members {
+                if set.spec.arch != arch {
+                    set_status.insert(
+                        set.name_any(),
+                        set_failed(
+                            set,
+                            "ArchMismatch",
+                            format!(
+                                "the host reports arch {} but profile {name} builds {}",
+                                set.spec.arch, arch
+                            ),
+                        ),
+                    );
+                    continue;
+                }
+                reported.insert(
+                    set.name_any(),
+                    set.spec.packages.iter().map(|p| p.name.clone()).collect(),
+                );
+            }
+            match self.plan_profile(profile, &reported, &scanned, &packages).await {
+                Ok(result) => {
+                    planned_profiles.insert(name.clone());
+                    desired_names.extend(result.packages);
+                    for set in &members {
+                        if let Some(names) = reported.get(&set.name_any()) {
+                            set_status.insert(set.name_any(), set_resolved(set, names, &result.targets, &name));
+                        }
+                    }
+                }
+                Err(e) => tracing::error!(profile = name, "planning failed: {e:#}"),
+            }
+        }
+        for set in &sets {
+            if !profiles.iter().any(|p| p.name_any() == set.spec.profile) {
+                set_status.insert(
+                    set.name_any(),
+                    set_failed(
+                        set,
+                        "UnknownProfile",
+                        format!("BuildProfile {} doesn't exist", set.spec.profile),
+                    ),
+                );
+            }
+        }
+
+        // Packages of planned profiles that the plan didn't produce, and of
+        // profiles that are gone, nobody wants.
+        for package in &packages {
+            let profile_gone = !profiles.iter().any(|p| p.name_any() == package.spec.profile);
+            let planned = planned_profiles.contains(&package.spec.profile);
+            if (planned || profile_gone)
+                && !desired_names.contains(&package.name_any())
+                && let Err(e) = self.unwant(package, now).await
+            {
+                tracing::warn!(package = package.name_any(), "marking unwanted: {e:#}");
+            }
+        }
+        for set in &sets {
+            if let Some(status) = set_status.remove(&set.name_any())
+                && let Err(e) = self.write_set_status(set, status).await
+            {
+                tracing::warn!(set = set.name_any(), "writing status: {e:#}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Scans every source. None when one fails and has no earlier scan.
+    async fn scan_sources(
+        &self,
+        sources: &Store<PackageSource>,
+        packages: &Store<Package>,
+    ) -> Option<Vec<ScannedSource>> {
+        let mut specs: Vec<SourceSpec> = sources.state().iter().map(|s| SourceSpec::from(s.as_ref())).collect();
+        specs.retain(|s| s.name != BUILTIN);
+        specs.extend(self.config.builtin.clone());
+        let results: Vec<(SourceSpec, anyhow::Result<ScannedSource>)> = stream::iter(specs)
+            .map(|spec| async move {
+                let r = sources::scan(&spec, &self.config.scratch).await;
+                (spec, r)
+            })
+            .buffer_unordered(GIT_CONCURRENCY)
+            .collect()
+            .await;
+        let mut scans = self.scans.lock().unwrap();
+        let mut out = Vec::new();
+        let mut ok = true;
+        for (spec, result) in results {
+            match result {
+                Ok(mut scan) => {
+                    // Keep masking the AUR with a PKGBUILD whose .SRCINFO broke:
+                    // from this process's last scan, or after a restart or
+                    // failover from the Package that was planned from it.
+                    let old = scans.get(&spec.name).filter(|s| s.spec == spec);
+                    for path in &scan.broken {
+                        let kept = old
+                            .and_then(|o| o.pkgbuilds.iter().find(|p| &p.path == path))
+                            .map(|p| p.srcinfo.clone())
+                            .or_else(|| {
+                                packages.state().iter().find_map(|p| {
+                                    let s = &p.spec.source;
+                                    (s.package_source.as_deref() == Some(spec.name.as_str()) && &s.path == path)
+                                        .then(|| srcinfo_from_package(p))
+                                        .flatten()
+                                })
+                            });
+                        if let Some(srcinfo) = kept {
+                            scan.pkgbuilds.push(FoundPkgbuild {
+                                path: path.clone(),
+                                srcinfo,
+                                stale: true,
+                            });
+                        }
+                    }
+                    scan.pkgbuilds.sort_by(|a, b| a.path.cmp(&b.path));
+                    scans.insert(spec.name.clone(), scan.clone());
+                    out.push(scan);
+                }
+                Err(e) => {
+                    tracing::warn!(source = spec.name, "scanning failed: {e:#}");
+                    // A stale scan only helps while the spec is the same.
+                    match scans.get(&spec.name).filter(|s| s.spec == spec) {
+                        Some(old) => out.push(old.clone()),
+                        None => ok = false,
+                    }
+                }
+            }
+        }
+        scans.retain(|name, _| out.iter().any(|s| &s.spec.name == name));
+        sources::by_priority(&mut out);
+        ok.then_some(out)
+    }
+
+    async fn plan_profile(
+        &self,
+        profile: &BuildProfile,
+        reported: &BTreeMap<String, Vec<String>>,
+        scanned: &[ScannedSource],
+        packages: &[std::sync::Arc<Package>],
+    ) -> anyhow::Result<ProfileResult> {
+        let profile_name = profile.name_any();
+        let arch = profile.spec.arch;
+        let mut targets: BTreeSet<String> = reported.values().flatten().cloned().collect();
+        let builtin = self.config.builtin.is_some();
+        if builtin {
+            targets.insert(REPORTER.to_owned());
+        }
+        let existing: HashMap<String, &Package> = packages
+            .iter()
+            .filter(|p| p.spec.profile == profile_name)
+            .map(|p| (p.spec.pkgbase.clone(), p.as_ref()))
+            .collect();
+
+        let resolved = self
+            .resolver
+            .resolve(arch, targets.into_iter().collect(), Vec::new(), scanned.to_vec())
+            .await?;
+        let target_map = resolved.targets.clone();
+        let mut planned: BTreeMap<String, Planned> = BTreeMap::new();
+        let mut new_bases = resolved.bases.clone();
+        let mut official = BTreeSet::new();
+        let mut asked = BTreeSet::new();
+        let mut unmet = BTreeSet::new();
+        for round in 0..MAX_ROUNDS {
+            self.read_facts(&new_bases, scanned, arch, &existing, &mut planned)
+                .await;
+            let facts: BTreeMap<String, BaseFacts> = planned
+                .iter()
+                .filter_map(|(b, p)| Some((b.clone(), p.facts.clone()?)))
+                .collect();
+            let all_deps: Vec<String> = facts
+                .values()
+                .flat_map(|f| f.deps.iter().cloned())
+                .filter(|d| !asked.contains(d))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let is_official = self.resolver.official(arch, all_deps.clone()).await?;
+            for (dep, off) in all_deps.into_iter().zip(is_official) {
+                asked.insert(dep.clone());
+                if off {
+                    official.insert(dep);
+                }
+            }
+            let missing: BTreeSet<String> = edges(&profile_name, &facts, &official)
+                .1
+                .into_values()
+                .flatten()
+                .collect();
+            let to_resolve: Vec<String> = missing.difference(&unmet).cloned().collect();
+            if to_resolve.is_empty() || round + 1 == MAX_ROUNDS {
+                break;
+            }
+            // Dependencies of split packages that aur-depends didn't need:
+            // resolve them as dependencies, and remember what stays unmet.
+            unmet.extend(to_resolve.iter().cloned());
+            let more = self
+                .resolver
+                .resolve(arch, Vec::new(), to_resolve, scanned.to_vec())
+                .await?;
+            new_bases = more
+                .bases
+                .into_iter()
+                .filter(|b| !planned.contains_key(&b.pkgbase))
+                .collect();
+            if new_bases.is_empty() {
+                break;
+            }
+        }
+
+        let facts: BTreeMap<String, BaseFacts> = planned
+            .iter()
+            .filter_map(|(b, p)| Some((b.clone(), p.facts.clone()?)))
+            .collect();
+        let (mut edges, unmet) = edges(&profile_name, &facts, &official);
+        for (pkgbase, missing) in unmet.iter().filter(|(_, m)| !m.is_empty()) {
+            tracing::warn!(profile = profile_name, pkgbase, ?missing, "dependencies found nowhere");
+        }
+        // A base whose .SRCINFO couldn't be read keeps the dependencies it had,
+        // so they stay wanted.
+        let mut kept = BTreeSet::new();
+        for pkgbase in planned.iter().filter(|(_, p)| p.facts.is_none()).map(|(b, _)| b) {
+            let old = existing
+                .get(pkgbase)
+                .and_then(|e| e.status.as_ref())
+                .map(|s| s.depends_on.clone())
+                .unwrap_or_default();
+            kept.extend(old.iter().map(|d| d.package.clone()));
+            edges.insert(pkgbase.clone(), old);
+        }
+        let mut wanted = wanted_by(&profile_name, reported, &target_map, &edges);
+        if builtin && let Some(pkgbase) = target_map.get(REPORTER) {
+            wanted.entry(pkgbase.clone()).or_default().push(WantedBy {
+                kind: WantedByKind::Operator,
+                name: REPORTER.to_owned(),
+            });
+        }
+
+        let mut names = BTreeSet::new();
+        for (pkgbase, p) in &planned {
+            let Some(wanted_by) = wanted.get(pkgbase).filter(|w| !w.is_empty()) else {
+                continue;
+            };
+            let name = package_name(&profile_name, pkgbase);
+            names.insert(name.clone());
+            let source_url = |s: &str| scanned.iter().find(|x| x.spec.name == s).map(|x| x.spec.url.clone());
+            let source = match (&p.facts, &p.found.origin) {
+                (Some(f), _) => f.source.clone(),
+                (None, origin @ Origin::Source { source, .. }) => {
+                    source_ref(origin, pkgbase, &self.config.aur_url, source_url(source).as_deref())
+                }
+                (None, origin) => source_ref(origin, pkgbase, &self.config.aur_url, None),
+            };
+            let spec = PackageSpec {
+                pkgbase: pkgbase.clone(),
+                profile: profile_name.clone(),
+                source,
+                review: None,
+            };
+            let result = self
+                .write_package(
+                    &name,
+                    spec,
+                    wanted_by.clone(),
+                    p,
+                    edges.get(pkgbase).cloned().unwrap_or_default(),
+                    unmet.get(pkgbase).cloned().unwrap_or_default(),
+                )
+                .await;
+            if let Err(e) = result {
+                tracing::warn!(package = name, "writing: {e:#}");
+            }
+        }
+        names.extend(kept);
+        Ok(ProfileResult {
+            packages: names,
+            targets: target_map
+                .into_iter()
+                .filter(|(_, b)| wanted.contains_key(b))
+                .map(|(n, b)| (n, package_name(&profile_name, &b)))
+                .collect(),
+        })
+    }
+
+    /// Reads commit, `.SRCINFO` and vcsRef for each base not yet planned.
+    async fn read_facts(
+        &self,
+        bases: &[FoundBase],
+        scanned: &[ScannedSource],
+        arch: aur_operator_api::Arch,
+        existing: &HashMap<String, &Package>,
+        planned: &mut BTreeMap<String, Planned>,
+    ) {
+        let todo: Vec<FoundBase> = bases
+            .iter()
+            .filter(|b| !planned.contains_key(&b.pkgbase))
+            .cloned()
+            .collect();
+        let results: Vec<Planned> = stream::iter(todo)
+            .map(|found| async move {
+                let facts = match self.base_facts(&found, scanned, arch).await {
+                    Ok(f) => Some(f),
+                    Err(e) => {
+                        tracing::warn!(pkgbase = found.pkgbase, "reading the source failed: {e:#}");
+                        None
+                    }
+                };
+                let old_ref = existing
+                    .get(&found.pkgbase)
+                    .and_then(|p| p.status.as_ref()?.upstream.as_ref())
+                    .map(|u| u.vcs_ref.clone());
+                let vcs_ref = match &facts {
+                    Some(f) if !f.vcs_sources.is_empty() => match vcs_ref(f).await {
+                        Ok(r) => Some(r),
+                        Err(e) => {
+                            tracing::warn!(pkgbase = found.pkgbase, "checking the upstream ref failed: {e:#}");
+                            old_ref
+                        }
+                    },
+                    Some(_) => Some(String::new()),
+                    None => old_ref,
+                };
+                Planned { found, facts, vcs_ref }
+            })
+            .buffer_unordered(GIT_CONCURRENCY)
+            .collect()
+            .await;
+        for p in results {
+            planned.insert(p.found.pkgbase.clone(), p);
+        }
+    }
+
+    async fn base_facts(
+        &self,
+        found: &FoundBase,
+        scanned: &[ScannedSource],
+        arch: aur_operator_api::Arch,
+    ) -> anyhow::Result<BaseFacts> {
+        let vcs = is_vcs(&found.pkgbase);
+        match &found.origin {
+            Origin::Aur => {
+                let source = source_ref(&found.origin, &found.pkgbase, &self.config.aur_url, None);
+                let commit = git::ls_remote(&source.url, "HEAD").await?;
+                let key = (source.url.clone(), commit.clone(), String::new());
+                let cached = self.srcinfos.lock().unwrap().get(&key).cloned();
+                let srcinfo = match cached {
+                    Some(s) => s,
+                    None => {
+                        let dir = tempfile::tempdir_in(&self.config.scratch)?;
+                        let text = git::show_file(&source.url, &commit, ".SRCINFO", dir.path())
+                            .await?
+                            .context("the AUR repo has no .SRCINFO")?;
+                        let s: Srcinfo = text.parse().context("parsing .SRCINFO")?;
+                        let mut cache = self.srcinfos.lock().unwrap();
+                        if cache.len() > 10_000 {
+                            cache.clear();
+                        }
+                        cache.insert(key, s.clone());
+                        s
+                    }
+                };
+                anyhow::ensure!(
+                    srcinfo.base.pkgbase == found.pkgbase,
+                    ".SRCINFO names pkgbase {}",
+                    srcinfo.base.pkgbase
+                );
+                Ok(BaseFacts::new(source, commit, &srcinfo, arch, vcs))
+            }
+            Origin::Source { source, path } => {
+                let scan = scanned
+                    .iter()
+                    .find(|s| &s.spec.name == source)
+                    .context("the source is gone")?;
+                let found_pkgbuild = scan
+                    .pkgbuilds
+                    .iter()
+                    .find(|p| &p.path == path && p.srcinfo.base.pkgbase == found.pkgbase)
+                    .context("the PKGBUILD is gone")?;
+                anyhow::ensure!(
+                    !found_pkgbuild.stale,
+                    "{path}/.SRCINFO in {source} is missing or unreadable; keeping the last state read"
+                );
+                let source_ref = source_ref(
+                    &found.origin,
+                    &found.pkgbase,
+                    &self.config.aur_url,
+                    Some(&scan.spec.url),
+                );
+                Ok(BaseFacts::new(
+                    source_ref,
+                    scan.commit.clone(),
+                    &found_pkgbuild.srcinfo,
+                    arch,
+                    vcs,
+                ))
+            }
+        }
+    }
+
+    async fn write_package(
+        &self,
+        name: &str,
+        spec: PackageSpec,
+        wanted_by: Vec<WantedBy>,
+        planned: &Planned,
+        depends_on: Vec<aur_operator_api::crd::Dependency>,
+        unresolved: Vec<String>,
+    ) -> anyhow::Result<()> {
+        let api = self.packages_api();
+        let mut obj = Package::new(name, spec);
+        obj.metadata.namespace = Some(self.namespace.clone());
+        let applied = api
+            .patch(name, &PatchParams::apply(FIELD_MANAGER).force(), &Patch::Apply(&obj))
+            .await
+            .context("applying the spec")?;
+        let mut next = applied.clone();
+        let status = next.status.get_or_insert_default();
+        status.wanted_by = wanted_by;
+        status.unwanted_since = None;
+        if let Some(f) = &planned.facts {
+            status.pkgnames = f.pkgnames.clone();
+            status.upstream = Some(UpstreamState {
+                commit: f.commit.clone(),
+                version: f.version.clone(),
+                vcs_ref: planned.vcs_ref.clone().unwrap_or_default(),
+            });
+            status.depends_on = depends_on;
+            status.unresolved_depends = unresolved;
+            status.observed_generation = applied.metadata.generation;
+        }
+        if next.status != applied.status {
+            api.replace_status(name, &PostParams::default(), &next)
+                .await
+                .context("writing the status")?;
+        }
+        Ok(())
+    }
+
+    /// Clears `wantedBy`, starts the grace period, and deletes the Package once it is over.
+    async fn unwant(&self, package: &Package, now: Timestamp) -> anyhow::Result<()> {
+        let name = package.name_any();
+        let api = self.packages_api();
+        let since = package.status.as_ref().and_then(|s| s.unwanted_since.clone());
+        if let Some(since) = &since {
+            let grace = SignedDuration::try_from(self.config.unwanted_grace).unwrap_or(SignedDuration::MAX);
+            let published = package.status.as_ref().is_some_and(|s| s.published.is_some());
+            // Until the publisher drops a deleted Package's files, deleting a
+            // published one would orphan them and block its rebuild under the
+            // same file names.
+            if published {
+                tracing::debug!(package = name, "unwanted but published: kept");
+            } else if since.0.checked_add(grace).is_ok_and(|end| end <= now) {
+                tracing::info!(package = name, "deleting: unwanted since {}", since.0);
+                api.delete(&name, &DeleteParams::default()).await?;
+                return Ok(());
+            }
+        }
+        let mut next = package.clone();
+        let status = next.status.get_or_insert_default();
+        status.wanted_by.clear();
+        status.unwanted_since = since.or(Some(Time(now)));
+        if next.status != package.status {
+            api.replace_status(&name, &PostParams::default(), &next).await?;
+        }
+        Ok(())
+    }
+
+    async fn write_set_status(&self, set: &PackageSet, status: PackageSetStatus) -> anyhow::Result<()> {
+        if set.status.as_ref().is_some_and(|old| same_set_status(old, &status)) {
+            return Ok(());
+        }
+        let api: Api<PackageSet> = Api::namespaced(self.client.clone(), &self.namespace);
+        let mut next = set.clone();
+        next.status = Some(status);
+        api.replace_status(&set.name_any(), &PostParams::default(), &next)
+            .await?;
+        Ok(())
+    }
+}
+
+struct ProfileResult {
+    /// The Packages the plan wants.
+    packages: BTreeSet<String>,
+    /// Reported name → Package name.
+    targets: BTreeMap<String, String>,
+}
+
+/// The upstream refs of a VCS package's http(s) git sources, joined by `,`.
+/// Sources over other protocols aren't followed (`git::ls_remote_untrusted`).
+async fn vcs_ref(facts: &BaseFacts) -> anyhow::Result<String> {
+    let mut refs = Vec::new();
+    let followed = facts.vcs_sources.iter().filter(|s| git::is_followed_url(&s.url));
+    for s in followed {
+        refs.push(git::ls_remote_untrusted(&s.url, &s.git_ref).await?);
+    }
+    Ok(refs.join(","))
+}
+
+fn ready(set: &PackageSet, ok: bool, reason: &str, message: String) -> Condition {
+    let status = if ok { "True" } else { "False" };
+    let old = set.status.as_ref().and_then(|s| {
+        s.conditions
+            .iter()
+            .find(|c| c.type_ == condition::READY && c.status == status)
+    });
+    Condition {
+        type_: condition::READY.to_owned(),
+        status: status.to_owned(),
+        reason: reason.to_owned(),
+        message,
+        last_transition_time: old.map_or_else(|| Time(Timestamp::now()), |c| c.last_transition_time.clone()),
+        observed_generation: set.metadata.generation,
+    }
+}
+
+fn set_failed(set: &PackageSet, reason: &str, message: String) -> PackageSetStatus {
+    PackageSetStatus {
+        observed_generation: set.metadata.generation,
+        resolved: Vec::new(),
+        unresolved: set
+            .spec
+            .packages
+            .iter()
+            .map(|p| UnresolvedPackage { name: p.name.clone() })
+            .collect(),
+        conditions: vec![ready(set, false, reason, message)],
+    }
+}
+
+fn set_resolved(
+    set: &PackageSet,
+    names: &[String],
+    targets: &BTreeMap<String, String>,
+    profile: &str,
+) -> PackageSetStatus {
+    let mut resolved = Vec::new();
+    let mut unresolved = Vec::new();
+    for name in names {
+        match targets.get(name) {
+            Some(package) => resolved.push(ResolvedPackage {
+                name: name.clone(),
+                package: package.clone(),
+            }),
+            None => unresolved.push(UnresolvedPackage { name: name.clone() }),
+        }
+    }
+    let message = format!(
+        "{} of {} packages resolved in profile {profile}",
+        resolved.len(),
+        names.len()
+    );
+    PackageSetStatus {
+        observed_generation: set.metadata.generation,
+        resolved,
+        unresolved,
+        conditions: vec![ready(set, true, "Resolved", message)],
+    }
+}
+
+/// Equal apart from condition times.
+fn same_set_status(a: &PackageSetStatus, b: &PackageSetStatus) -> bool {
+    let strip = |s: &PackageSetStatus| {
+        let mut s = s.clone();
+        for c in &mut s.conditions {
+            c.last_transition_time = Time(Timestamp::UNIX_EPOCH);
+        }
+        s
+    };
+    strip(a) == strip(b)
+}
+
+/// A stand-in `.SRCINFO` for a Package planned from a PKGBUILD whose
+/// `.SRCINFO` can't be read now: its pkgbase, version and pkgnames, enough
+/// for the resolver to keep it in place of the AUR package.
+fn srcinfo_from_package(package: &Package) -> Option<Srcinfo> {
+    let status = package.status.as_ref()?;
+    let version = &status.upstream.as_ref()?.version;
+    let (epoch, rest) = version.split_once(':').unwrap_or(("", version));
+    let (pkgver, pkgrel) = rest.rsplit_once('-')?;
+    let pkgbase = &package.spec.pkgbase;
+    let debug = format!("{pkgbase}-debug");
+    let mut text = format!("pkgbase = {pkgbase}\n\tpkgver = {pkgver}\n\tpkgrel = {pkgrel}\n");
+    if !epoch.is_empty() {
+        text.push_str(&format!("\tepoch = {epoch}\n"));
+    }
+    text.push_str("\tarch = any\n");
+    let names: Vec<&String> = status.pkgnames.iter().filter(|n| **n != debug).collect();
+    if names.is_empty() {
+        return None;
+    }
+    for name in names {
+        text.push_str(&format!("\npkgname = {name}\n"));
+    }
+    text.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controller::schedule::tests::{package, state};
+
+    #[test]
+    fn stands_in_for_an_unreadable_srcinfo_from_the_package() {
+        let mut p = package("foo", Some(state("a", "1:2.0-3")), None);
+        p.status.as_mut().unwrap().pkgnames = vec!["foo".into(), "foo-extra".into(), "foo-debug".into()];
+        let s = srcinfo_from_package(&p).unwrap();
+        assert_eq!(s.base.pkgbase, "foo");
+        assert_eq!(s.base.pkgver, "2.0");
+        assert_eq!(s.base.pkgrel, "3");
+        assert_eq!(s.base.epoch.as_deref(), Some("1"));
+        let names: Vec<&str> = s.pkgs.iter().map(|p| p.pkgname.as_str()).collect();
+        assert_eq!(names, ["foo", "foo-extra"]);
+        p.status.as_mut().unwrap().upstream = None;
+        assert!(srcinfo_from_package(&p).is_none());
+    }
+}

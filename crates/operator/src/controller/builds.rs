@@ -1,0 +1,338 @@
+//! A PackageBuild's status from its Job and pods, without I/O
+//! (`docs/design.md` § PackageBuild and § The Job).
+//!
+//! The controller moves a build from `Pending` to `Running` once its pod is
+//! scheduled, and to `Failed` when the Job fails. Only the publisher sets
+//! `Succeeded`, after it has published the artifacts; a Job that completes
+//! without that counts as `Failed`.
+
+use std::time::Duration;
+
+use aur_operator_api::crd::{PackageBuild, PackageBuildStatus, Phase, Time, pod_scheduled_condition};
+use k8s_openapi::api::batch::v1::Job;
+use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::jiff::{SignedDuration, Timestamp};
+use kube::ResourceExt;
+
+use super::schedule::is_terminal;
+
+/// How long the publisher has to record `finish` after the pod exits 0.
+pub const FINISH_GRACE: Duration = Duration::from_secs(60);
+
+/// What to do about a build.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Observed {
+    /// Create its Job.
+    pub create_job: bool,
+    /// The new status, when it changed.
+    pub status: Option<PackageBuildStatus>,
+    /// Look again after this long.
+    pub requeue: Option<Duration>,
+}
+
+fn condition<'a>(job: &'a Job, type_: &str) -> Option<&'a k8s_openapi::api::batch::v1::JobCondition> {
+    job.status
+        .as_ref()?
+        .conditions
+        .as_ref()?
+        .iter()
+        .find(|c| c.type_ == type_ && c.status == "True")
+}
+
+/// The newest pod, by creation time.
+fn newest_pod<'a>(pods: &[&'a Pod]) -> Option<&'a Pod> {
+    pods.iter()
+        .copied()
+        .max_by_key(|p| (p.metadata.creation_timestamp.clone().map(|t| t.0), p.name_any()))
+}
+
+/// Why the build pod failed: its exit code and termination message (the
+/// end of its log, with `FallbackToLogsOnError`).
+fn pod_failure(pod: &Pod) -> Option<String> {
+    let statuses = pod.status.as_ref()?.container_statuses.as_ref()?;
+    let terminated = statuses.iter().find_map(|s| s.state.as_ref()?.terminated.as_ref())?;
+    let mut out = format!("exit code {}", terminated.exit_code);
+    if let Some(reason) = terminated.reason.as_deref().filter(|r| !r.is_empty() && *r != "Error") {
+        out.push_str(&format!(" ({reason})"));
+    }
+    if let Some(message) = terminated.message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        let tail: String = message
+            .chars()
+            .rev()
+            .take(1024)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        out.push_str(": ");
+        out.push_str(&tail);
+    }
+    Some(out)
+}
+
+/// Looks at a build's Job and its pods.
+pub fn observe(build: &PackageBuild, job: Option<&Job>, pods: &[&Pod], now: Timestamp) -> Observed {
+    let old = build.status.clone().unwrap_or_default();
+    if is_terminal(old.phase) {
+        return Observed::default();
+    }
+    let mut status = old.clone();
+    let now_t = Time(now);
+    let fail = |status: &mut PackageBuildStatus, message: String| {
+        status.phase = Phase::Failed;
+        status.finished_at = Some(now_t.clone());
+        status.message = message;
+    };
+
+    let mut out = Observed::default();
+    match job {
+        None if old.job.is_some() => fail(
+            &mut status,
+            format!(
+                "Job {} was deleted before the build finished",
+                old.job.as_deref().unwrap_or_default()
+            ),
+        ),
+        // The caller records `job` once the Job exists.
+        None => out.create_job = true,
+        Some(job) => {
+            status.job = Some(job.name_any());
+            let pod = newest_pod(pods);
+            if let Some(scheduled) = pod.and_then(|p| {
+                p.status
+                    .as_ref()?
+                    .conditions
+                    .as_ref()?
+                    .iter()
+                    .find(|c| c.type_ == "PodScheduled")
+            }) {
+                let mirrored = pod_scheduled_condition(scheduled, now_t.clone(), build.metadata.generation);
+                // Keep the old time when nothing changed, so the status settles.
+                let unchanged = status.conditions.iter().any(|c| {
+                    c.type_ == mirrored.type_
+                        && c.status == mirrored.status
+                        && c.reason == mirrored.reason
+                        && c.message == mirrored.message
+                });
+                if !unchanged {
+                    status.conditions.retain(|c| c.type_ != mirrored.type_);
+                    status.conditions.push(mirrored.clone());
+                }
+                if mirrored.status == "True" && status.phase == Phase::Pending {
+                    status.phase = Phase::Running;
+                    status.started_at = Some(now_t.clone());
+                }
+            }
+
+            if let Some(failed) = condition(job, "Failed") {
+                let mut message = match failed.reason.as_deref() {
+                    Some("DeadlineExceeded") => format!(
+                        "timed out after {}s",
+                        job.spec
+                            .as_ref()
+                            .and_then(|s| s.active_deadline_seconds)
+                            .unwrap_or_default()
+                    ),
+                    _ => "the build pod failed".to_owned(),
+                };
+                if let Some(detail) = pod.and_then(pod_failure) {
+                    message.push_str(": ");
+                    message.push_str(&detail);
+                }
+                fail(&mut status, message);
+            } else if let Some(complete) = condition(job, "Complete").or_else(|| condition(job, "SuccessCriteriaMet")) {
+                let done = job
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.completion_time.clone())
+                    .or(complete.last_transition_time.clone())
+                    .map(|t| t.0)
+                    .unwrap_or(now);
+                let deadline = done
+                    .checked_add(SignedDuration::try_from(FINISH_GRACE).unwrap_or_default())
+                    .unwrap_or(now);
+                if deadline <= now {
+                    fail(
+                        &mut status,
+                        "the build pod exited 0 but the publisher never recorded its finish".to_owned(),
+                    );
+                } else {
+                    out.requeue = Some(FINISH_GRACE);
+                }
+            }
+        }
+    }
+    if status != old {
+        out.status = Some(status);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use k8s_openapi::api::batch::v1::{JobCondition, JobStatus};
+    use k8s_openapi::api::core::v1::{
+        ContainerState, ContainerStateTerminated, ContainerStatus, PodCondition, PodStatus,
+    };
+
+    use super::*;
+    use crate::controller::schedule::tests::{build, package, state, ts};
+
+    const NOW: &str = "2026-12-23T12:00:00Z";
+
+    fn b(phase: Phase, job: Option<&str>) -> PackageBuild {
+        let p = package("paru", Some(state("a", "1-1")), None);
+        let mut b = build(&p, 7, phase, 1, None);
+        let s = b.status.as_mut().unwrap();
+        s.job = job.map(str::to_owned);
+        s.message.clear();
+        s.log_url = None;
+        b
+    }
+
+    fn job(conditions: &[(&str, &str)], completed: Option<&str>) -> Job {
+        Job {
+            metadata: kube::api::ObjectMeta {
+                name: Some("p.paru.7".into()),
+                ..Default::default()
+            },
+            spec: Some(k8s_openapi::api::batch::v1::JobSpec {
+                active_deadline_seconds: Some(5400),
+                ..Default::default()
+            }),
+            status: Some(JobStatus {
+                conditions: Some(
+                    conditions
+                        .iter()
+                        .map(|(t, r)| JobCondition {
+                            type_: (*t).into(),
+                            status: "True".into(),
+                            reason: Some((*r).into()),
+                            ..Default::default()
+                        })
+                        .collect(),
+                ),
+                completion_time: completed.map(|c| Time(ts(c))),
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn pod(scheduled: bool, exit: Option<(i32, &str)>) -> Pod {
+        Pod {
+            metadata: kube::api::ObjectMeta {
+                name: Some("p.paru.7-abcde".into()),
+                creation_timestamp: Some(Time(ts("2026-12-23T11:00:00Z"))),
+                ..Default::default()
+            },
+            spec: None,
+            status: Some(PodStatus {
+                conditions: Some(vec![PodCondition {
+                    type_: "PodScheduled".into(),
+                    status: if scheduled { "True" } else { "False" }.into(),
+                    reason: (!scheduled).then(|| "Unschedulable".into()),
+                    message: (!scheduled).then(|| "0/3 nodes are available".into()),
+                    ..Default::default()
+                }]),
+                container_statuses: exit.map(|(code, message)| {
+                    vec![ContainerStatus {
+                        name: "build".into(),
+                        state: Some(ContainerState {
+                            terminated: Some(ContainerStateTerminated {
+                                exit_code: code,
+                                message: Some(message.into()),
+                                reason: Some("Error".into()),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }]
+                }),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn a_new_build_gets_a_job() {
+        let o = observe(&b(Phase::Pending, None), None, &[], ts(NOW));
+        assert!(o.create_job);
+        assert_eq!(o.status, None);
+    }
+
+    #[test]
+    fn a_lost_job_fails_the_build() {
+        let o = observe(&b(Phase::Running, Some("p.paru.7")), None, &[], ts(NOW));
+        let s = o.status.unwrap();
+        assert_eq!(s.phase, Phase::Failed);
+        assert!(s.message.contains("was deleted"));
+        assert!(!o.create_job);
+    }
+
+    #[test]
+    fn mirrors_scheduling_and_starts_running() {
+        let build = b(Phase::Pending, Some("p.paru.7"));
+        let j = job(&[], None);
+        let unschedulable = pod(false, None);
+        let o = observe(&build, Some(&j), &[&unschedulable], ts(NOW));
+        let s = o.status.unwrap();
+        assert_eq!(s.phase, Phase::Pending);
+        assert_eq!(s.conditions[0].reason, "Unschedulable");
+        assert_eq!(s.conditions[0].message, "0/3 nodes are available");
+
+        let mut pending = build.clone();
+        pending.status = Some(s);
+        // Nothing new: no write.
+        assert_eq!(observe(&pending, Some(&j), &[&unschedulable], ts(NOW)).status, None);
+
+        let scheduled = pod(true, None);
+        let s = observe(&pending, Some(&j), &[&scheduled], ts(NOW)).status.unwrap();
+        assert_eq!(s.phase, Phase::Running);
+        assert_eq!(s.conditions.len(), 1);
+        assert_eq!(s.conditions[0].status, "True");
+        assert!(s.started_at.is_some());
+    }
+
+    #[test]
+    fn failed_jobs_fail_the_build_with_the_pods_message() {
+        let build = b(Phase::Running, Some("p.paru.7"));
+        let j = job(&[("Failed", "BackoffLimitExceeded")], None);
+        let p = pod(true, Some((4, "==> ERROR: A failure occurred in build().")));
+        let s = observe(&build, Some(&j), &[&p], ts(NOW)).status.unwrap();
+        assert_eq!(s.phase, Phase::Failed);
+        assert_eq!(
+            s.message,
+            "the build pod failed: exit code 4: ==> ERROR: A failure occurred in build()."
+        );
+        let j = job(&[("Failed", "DeadlineExceeded")], None);
+        let s = observe(&build, Some(&j), &[], ts(NOW)).status.unwrap();
+        assert_eq!(s.message, "timed out after 5400s");
+    }
+
+    #[test]
+    fn a_completed_job_without_finish_fails_after_a_grace_period() {
+        let build = b(Phase::Running, Some("p.paru.7"));
+        let j = job(&[("Complete", "")], Some("2026-12-23T11:59:30Z"));
+        let o = observe(&build, Some(&j), &[], ts(NOW));
+        assert_eq!(o.status, None);
+        assert_eq!(o.requeue, Some(FINISH_GRACE));
+        let j = job(&[("Complete", "")], Some("2026-12-23T11:50:00Z"));
+        let s = observe(&build, Some(&j), &[], ts(NOW)).status.unwrap();
+        assert_eq!(s.phase, Phase::Failed);
+        assert!(s.message.contains("never recorded its finish"));
+    }
+
+    #[test]
+    fn terminal_builds_are_left_alone() {
+        let j = job(&[("Failed", "BackoffLimitExceeded")], None);
+        assert_eq!(
+            observe(&b(Phase::Succeeded, Some("p.paru.7")), Some(&j), &[], ts(NOW)),
+            Observed::default()
+        );
+        assert_eq!(
+            observe(&b(Phase::Failed, None), None, &[], ts(NOW)),
+            Observed::default()
+        );
+    }
+}
