@@ -416,8 +416,9 @@ Rules for the controller:
   in `.SRCINFO` (following its `#branch=` or `#tag=`, or `HEAD`), from `git
   ls-remote`, joined by `,`. A VCS package with no watched git source goes by
   `commit` instead. Those URLs come from `.SRCINFO`, which anyone can write,
-  so the controller follows only http(s) and `git://` URLs to hosts that resolve
-  to public addresses, without redirects.
+  so the controller follows only http(s) URLs to hosts that resolve to public
+  addresses, without redirects, and pins git's connection to the addresses it
+  checked (`http.curloptResolve`).
 - A requirement on one of the dependency's pkgnames is checked against its
   published version. One met through `provides` only needs the dependency to
   be published, since the provides of the published files aren't recorded.
@@ -506,8 +507,9 @@ artifacts. A Job that exits 0 without a successful `finish` call counts as
 `Failed`. The controller sets `Running` once the build pod is scheduled
 (before it can upload), and `Failed` when the Job fails, times out or
 disappears, or when the Job completes and the publisher hasn't recorded
-`finish` a minute later. A Job the API server refuses (admission, validation) fails
-the build with the server's message.
+`finish` a minute later. A Job the API server refuses (admission,
+validation) fails the build with the server's message. One refused for a full
+quota is retried without spending a try.
 
 ### The Job
 

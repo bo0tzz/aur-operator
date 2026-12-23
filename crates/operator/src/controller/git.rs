@@ -58,8 +58,8 @@ async fn ls_remote_with(config: &[&str], url: &str, git_ref: &str) -> anyhow::Re
     pick_ref(&out, git_ref).with_context(|| format!("{url} has no ref {git_ref}"))
 }
 
-/// Git config for remotes named by untrusted metadata: only the protocols
-/// `check_public_url` allows, and no redirects, which could lead elsewhere.
+/// Git config for remotes named by untrusted metadata: only http(s), and no
+/// redirects, which could lead elsewhere.
 const UNTRUSTED_CONFIG: &[&str] = &[
     "-c",
     "protocol.allow=never",
@@ -68,26 +68,28 @@ const UNTRUSTED_CONFIG: &[&str] = &[
     "-c",
     "protocol.http.allow=always",
     "-c",
-    "protocol.git.allow=always",
-    "-c",
     "http.followRedirects=false",
 ];
 
 /// `ls_remote` for a URL from an AUR package's `.SRCINFO`, which anyone can
-/// write: refuses anything but http(s) and git:// to hosts that resolve
-/// only to public addresses.
+/// write: refuses anything but http(s) to hosts that resolve only to public
+/// addresses, and pins git's connection to the addresses checked, so a second
+/// DNS answer can't point it elsewhere.
 pub async fn ls_remote_untrusted(url: &str, git_ref: &str) -> anyhow::Result<String> {
-    check_public_url(url).await?;
-    ls_remote_with(UNTRUSTED_CONFIG, url, git_ref).await
+    let resolve = check_public_url(url).await?;
+    let mut config = UNTRUSTED_CONFIG.to_vec();
+    config.extend(["-c", &resolve]);
+    ls_remote_with(&config, url, git_ref).await
 }
 
-async fn check_public_url(url: &str) -> anyhow::Result<()> {
+/// Checks `url` and returns the `http.curloptResolve` setting that pins its
+/// host to the addresses checked.
+async fn check_public_url(url: &str) -> anyhow::Result<String> {
     let (scheme, rest) = url.split_once("://").context("not a URL")?;
     let default_port = match scheme {
         "https" => 443,
         "http" => 80,
-        "git" => 9418,
-        _ => bail!("{url}: only https, http and git URLs are followed"),
+        _ => bail!("{url}: only https and http URLs are followed"),
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
@@ -114,7 +116,14 @@ async fn check_public_url(url: &str) -> anyhow::Result<()> {
     if let Some(a) = addrs.iter().find(|a| !is_public(a.ip())) {
         bail!("{url}: {host} resolves to {}, which isn't a public address", a.ip());
     }
-    Ok(())
+    let pinned: Vec<String> = addrs
+        .iter()
+        .map(|a| match a.ip() {
+            std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+            v4 => v4.to_string(),
+        })
+        .collect();
+    Ok(format!("http.curloptResolve={host}:{port}:{}", pinned.join(",")))
 }
 
 fn is_public(ip: std::net::IpAddr) -> bool {
@@ -248,7 +257,11 @@ pub(crate) mod tests {
         ] {
             assert!(check_public_url(url).await.is_err(), "{url}");
         }
-        assert!(check_public_url("https://140.82.121.4/x.git").await.is_ok());
+        assert_eq!(
+            check_public_url("https://140.82.121.4/x.git").await.unwrap(),
+            "http.curloptResolve=140.82.121.4:443:140.82.121.4"
+        );
+        assert!(check_public_url("git://140.82.121.4/x.git").await.is_err());
     }
 
     #[test]

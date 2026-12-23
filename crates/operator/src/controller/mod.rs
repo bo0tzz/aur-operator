@@ -226,6 +226,7 @@ pub async fn run(
 /// The most often the reconciler runs without a change.
 const RESYNC: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(5);
+const QUOTA_RETRY: Duration = Duration::from_secs(60);
 
 impl Controller {
     /// One reconciler pass. Returns when to run again at the latest.
@@ -341,6 +342,16 @@ impl Controller {
                             continue;
                         }
                     },
+                    // A full quota frees up as finished Jobs expire: wait without spending a try.
+                    Err(kube::Error::Api(e)) if e.code == 403 && e.message.contains("exceeded quota") => {
+                        tracing::info!(
+                            build = build.name_any(),
+                            "creating the Job waits for quota: {}",
+                            e.message
+                        );
+                        requeue = Some(requeue.map_or(QUOTA_RETRY, |r: Duration| r.min(QUOTA_RETRY)));
+                        continue;
+                    }
                     // A refusal that a retry won't change, such as admission or validation.
                     Err(kube::Error::Api(e)) if (400..500).contains(&e.code) && e.code != 429 => {
                         let st = fail(format!("the API server refused the Job: {}", e.message));
