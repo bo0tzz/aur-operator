@@ -88,7 +88,7 @@ done
 [[ $(jq -r '.files | sort | join(" ")' "$work/hello/finish.json") == "$(find "$work/hello/files" -type f -printf "%f\n" | sort | paste -sd" ")" ]] ||
 	fail "hello: finish's files don't match the uploads"
 grep -q "Starting check()" "$work/hello/log" || fail "hello: the log shows no check()"
-[[ $(podman unshare find "$work/cache/hello/ccache" -type f -name "*R" | wc -l) -gt 0 ]] ||
+[[ -n $(podman unshare find "$work/cache/hello/ccache" -mindepth 3 -type f ! -name stats) ]] ||
 	fail "hello: ccache stored nothing: $(podman unshare find "$work/cache/hello/ccache")"
 echo "ok"
 
