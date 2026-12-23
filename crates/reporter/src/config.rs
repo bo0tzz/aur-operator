@@ -12,7 +12,7 @@ pub const DEFAULT_PATH: &str = "/etc/aur-operator/reporter.conf";
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// The base URL that serves `/api/v1/reports`.
+    /// The base URL of the host-facing paths, without their prefix.
     pub server: String,
     pub token: String,
     pub profile: String,

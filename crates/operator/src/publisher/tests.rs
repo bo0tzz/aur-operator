@@ -153,7 +153,10 @@ async fn publishes_a_build() {
             "paru-debug-2.0.4-1-x86_64.pkg.tar.zst"
         ]
     );
-    assert_eq!(artifacts[0].url, "/repo/znver4/x86_64/paru-2.0.4-1-x86_64.pkg.tar.zst");
+    assert_eq!(
+        artifacts[0].url,
+        "/pacman/repo/znver4/x86_64/paru-2.0.4-1-x86_64.pkg.tar.zst"
+    );
     assert!(artifacts[0].digest.starts_with("sha256:"));
     for f in &files {
         assert!(e.repo().join(f).exists());
@@ -667,15 +670,15 @@ async fn http_flow() {
     let (status, _) = send(get("/api/v1/builds/..%2F..%2Fetc/log")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    let (status, _) = send(get("/repo/znver4/x86_64/paru-2.0.4-1-x86_64.pkg.tar.zst")).await;
+    let (status, _) = send(get("/pacman/repo/znver4/x86_64/paru-2.0.4-1-x86_64.pkg.tar.zst")).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _) = send(get("/repo/znver4/x86_64/paru-2.0.4-1-x86_64.pkg.tar.zst.sig")).await;
+    let (status, _) = send(get("/pacman/repo/znver4/x86_64/paru-2.0.4-1-x86_64.pkg.tar.zst.sig")).await;
     assert_eq!(status, StatusCode::OK);
 
-    let (status, body) = send(get("/setup?profile=znver4")).await;
+    let (status, body) = send(get("/pacman/setup?profile=znver4")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        body.contains("Server = https://aur.example.com/repo/znver4/$arch"),
+        body.contains("Server = https://aur.example.com/pacman/repo/znver4/$arch"),
         "{body}"
     );
     assert!(

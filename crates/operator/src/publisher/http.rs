@@ -1,8 +1,9 @@
 //! The publisher's HTTP API: the builder uploads (`docs/design.md` § 3
-//! Outputs), logs, the static repo, the key and `/setup`.
+//! Outputs) and logs, and for hosts the static repo, the key and the setup page.
 
 use std::sync::Arc;
 
+use aur_operator_api::paths;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -23,9 +24,9 @@ pub fn router<C: Cluster, T: RepoTools>(publisher: Arc<Publisher<C, T>>) -> Rout
         .route("/api/v1/builds/{build}/files/{file}", put(put_file::<C, T>))
         .route("/api/v1/builds/{build}/log", put(put_log::<C, T>).get(get_log::<C, T>))
         .route("/api/v1/builds/{build}/finish", post(finish::<C, T>))
-        .route("/setup", get(setup::<C, T>))
+        .route(paths::SETUP, get(setup::<C, T>))
         .route("/healthz", get(|| async { "ok" }))
-        .nest_service("/repo", repo)
+        .nest_service(paths::REPO, repo)
         .with_state(publisher)
 }
 
@@ -205,11 +206,11 @@ pub fn setup_text(base: &str, profile: &str, fingerprint: &str) -> String {
 # 1. Add the repo to /etc/pacman.conf, after the official repos:
 
 [aur-operator]
-Server = {base}/repo/{profile}/$arch
+Server = {base}{repo}/{profile}/$arch
 
 # 2. Import and locally sign the repo key:
 
-curl -fsSL {base}/repo/key.asc | sudo pacman-key --add -
+curl -fsSL {base}{key} | sudo pacman-key --add -
 sudo pacman-key --lsign-key {fingerprint}
 
 # 3. Install the reporter:
@@ -227,6 +228,8 @@ profile = "{profile}"
 #    transaction.
 
 sudo aur-operator-report
-"#
+"#,
+        repo = paths::REPO,
+        key = paths::KEY,
     )
 }

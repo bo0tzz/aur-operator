@@ -90,9 +90,9 @@ fn reject(msg: impl Into<String>) -> PublishError {
 pub struct Config {
     /// The namespace of the operator, its builds and their pods.
     pub namespace: String,
-    /// The public base URL, for `/setup`. Without it, the request's Host is used.
+    /// The public base URL, for the setup page. Without it, the request's Host is used.
     pub base_url: Option<String>,
-    /// The signing key's fingerprint, for `/setup`.
+    /// The signing key's fingerprint, for the setup page.
     pub fingerprint: String,
 }
 
@@ -516,7 +516,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         anyhow::bail!("package {name} kept changing")
     }
 
-    /// Publishes the public key: at `/repo/key.asc` for hosts, and in
+    /// Publishes the public key: at `/pacman/repo/key.asc` for hosts, and in
     /// ConfigMap [`REPO_KEY_CONFIG_MAP`] for the builder pods' `/config/keys/`.
     pub async fn publish_key(&self, armored: &str) -> anyhow::Result<()> {
         tokio::fs::create_dir_all(self.store.repo_root()).await?;

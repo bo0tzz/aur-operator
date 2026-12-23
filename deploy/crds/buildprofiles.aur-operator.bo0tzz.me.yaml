@@ -27,12 +27,12 @@ spec:
       openAPIV3Schema:
         description: >-
           A build target. Each profile gets its own repo, served at
-          `/repo/{profile}/{arch}/`.
+          `/pacman/repo/{profile}/{arch}/`.
         properties:
           spec:
             description: >-
               A build target. Each profile gets its own repo, served at
-              `/repo/{profile}/{arch}/`.
+              `/pacman/repo/{profile}/{arch}/`.
             properties:
               arch:
                 description: >-

@@ -11,13 +11,13 @@ use crate::Arch;
 /// The build timeout when a profile sets none: the Job's `activeDeadlineSeconds`.
 pub const DEFAULT_TIMEOUT: time::Duration = time::Duration::from_secs(3 * 60 * 60);
 
-/// A build target. Each profile gets its own repo, served at `/repo/{profile}/{arch}/`.
+/// A build target. Each profile gets its own repo, served at `/pacman/repo/{profile}/{arch}/`.
 #[derive(CustomResource, KubeSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[kube(
     group = "aur-operator.bo0tzz.me",
     version = "v1alpha1",
     kind = "BuildProfile",
-    doc = "A build target. Each profile gets its own repo, served at `/repo/{profile}/{arch}/`.",
+    doc = "A build target. Each profile gets its own repo, served at `/pacman/repo/{profile}/{arch}/`.",
     shortname = "bprof",
     category = "aur-operator",
     printcolumn = r#"{"name":"Arch","type":"string","jsonPath":".spec.arch"}"#,

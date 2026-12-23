@@ -11,10 +11,10 @@ use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::Context;
-use aur_operator_api::Arch;
 use aur_operator_api::crd::{BuildProfile, Package, PackageSet, PackageSetSpec, Time, condition};
 use aur_operator_api::report::Version;
 use aur_operator_api::report::{Report, is_valid_host};
+use aur_operator_api::{Arch, paths};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -53,7 +53,7 @@ pub fn token_hash(token: &str) -> String {
 
 pub fn router<B: Backend>(backend: Arc<B>) -> Router {
     Router::new()
-        .route("/api/v1/reports/{host}", put(report::<B>))
+        .route(&format!("{}/{{host}}", paths::REPORTS), put(report::<B>))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .with_state(backend)
 }
@@ -372,7 +372,7 @@ mod tests {
         (status, String::from_utf8(body.to_vec()).unwrap())
     }
 
-    const URI: &str = "/api/v1/reports/shiva?arch=x86_64&profile=znver4";
+    const URI: &str = "/pacman/reports/shiva?arch=x86_64&profile=znver4";
     const BODY: &str = "paru 2.0.4-1\nfoo 1.2-1\n";
 
     #[tokio::test]
@@ -395,18 +395,18 @@ mod tests {
         let fake = Arc::new(Fake::default());
         assert_eq!(put(&fake, URI, None, BODY).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(put(&fake, URI, Some("nope"), BODY).await.0, StatusCode::UNAUTHORIZED);
-        let other = "/api/v1/reports/vishnu?arch=x86_64&profile=znver4";
+        let other = "/pacman/reports/vishnu?arch=x86_64&profile=znver4";
         assert_eq!(
             put(&fake, other, Some("shiva-token"), BODY).await.0,
             StatusCode::FORBIDDEN
         );
-        let bad_profile = "/api/v1/reports/shiva?arch=x86_64&profile=nope";
+        let bad_profile = "/pacman/reports/shiva?arch=x86_64&profile=nope";
         let (status, body) = put(&fake, bad_profile, Some("shiva-token"), BODY).await;
         assert_eq!(
             (status, body.as_str()),
             (StatusCode::BAD_REQUEST, "unknown profile nope\n")
         );
-        let bad_arch = "/api/v1/reports/shiva?arch=aarch64&profile=znver4";
+        let bad_arch = "/pacman/reports/shiva?arch=aarch64&profile=znver4";
         assert_eq!(
             put(&fake, bad_arch, Some("shiva-token"), BODY).await.0,
             StatusCode::BAD_REQUEST
