@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use aur_operator_api::paths;
 use sha2::{Digest, Sha256};
 
 use super::pkginfo::split_file_name;
@@ -91,12 +92,12 @@ impl Store {
 
     /// The URL of a repo file, relative to the public base URL.
     pub fn artifact_url(profile: &str, arch: &str, file: &str) -> String {
-        format!("/repo/{profile}/{arch}/{}", percent_encode(file))
+        format!("{}/{profile}/{arch}/{}", paths::REPO, percent_encode(file))
     }
 
     /// The path an artifact URL points to, if it is a well-formed repo URL.
     pub fn artifact_path(&self, url: &str) -> Option<PathBuf> {
-        let rest = url.strip_prefix("/repo/")?;
+        let rest = url.strip_prefix(paths::REPO)?.strip_prefix('/')?;
         let parts: Vec<&str> = rest.split('/').collect();
         match parts.as_slice() {
             [profile, arch, file] => {
@@ -256,25 +257,26 @@ mod tests {
     fn artifact_paths_stay_in_the_repo() {
         let store = Store::new("/data");
         assert_eq!(
-            store.artifact_path("/repo/znver4/x86_64/paru-2.0.4-1-x86_64.pkg.tar.zst"),
+            store.artifact_path("/pacman/repo/znver4/x86_64/paru-2.0.4-1-x86_64.pkg.tar.zst"),
             Some(PathBuf::from(
                 "/data/repo/znver4/x86_64/paru-2.0.4-1-x86_64.pkg.tar.zst"
             ))
         );
         for bad in [
-            "/repo/znver4/../../etc/passwd",
-            "/repo/../x86_64/f",
-            "/repo/znver4/x86_64/",
-            "/repo/a/b/c/d",
-            "repo/a/b/c",
-            "/repo/a/b/..%2Fc",
-            "/repo/a/b/%zz",
+            "/pacman/repo/znver4/../../etc/passwd",
+            "/pacman/repo/../x86_64/f",
+            "/pacman/repo/znver4/x86_64/",
+            "/pacman/repo/a/b/c/d",
+            "pacman/repo/a/b/c",
+            "/repo/a/b/c",
+            "/pacman/repo/a/b/..%2Fc",
+            "/pacman/repo/a/b/%zz",
         ] {
             assert_eq!(store.artifact_path(bad), None, "{bad}");
         }
         let file = "foo-1.0#rc?1+x-1-any.pkg.tar.zst";
         let url = Store::artifact_url("znver4", "x86_64", file);
-        assert_eq!(url, "/repo/znver4/x86_64/foo-1.0%23rc%3F1+x-1-any.pkg.tar.zst");
+        assert_eq!(url, "/pacman/repo/znver4/x86_64/foo-1.0%23rc%3F1+x-1-any.pkg.tar.zst");
         assert_eq!(
             store.artifact_path(&url),
             Some(PathBuf::from("/data/repo/znver4/x86_64").join(file))

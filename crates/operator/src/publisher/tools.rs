@@ -73,7 +73,7 @@ impl Gpg {
         &self.fingerprint
     }
 
-    /// The armored public key, for `/repo/key.asc`.
+    /// The armored public key, for `/pacman/repo/key.asc`.
     pub async fn export_public(&self) -> anyhow::Result<String> {
         let out = Command::new("gpg")
             .arg("--batch")

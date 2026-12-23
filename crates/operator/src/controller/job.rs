@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use aur_operator_api::arch::KUBERNETES_ARCH_LABEL;
 use aur_operator_api::crd::{BuildProfile, PackageBuild};
+use aur_operator_api::paths;
 use k8s_openapi::api::batch::v1::{
     Job, JobSpec, PodFailurePolicy, PodFailurePolicyOnPodConditionsPattern, PodFailurePolicyRule,
 };
@@ -235,8 +236,9 @@ pub fn profile_config(profile: &BuildProfile, namespace: &str, publisher_url: &s
     }
     // Last, so the official repos win when both have a package.
     pacman.push_str(&format!(
-        "\n[aur-operator]\nSigLevel = Required\nServer = {}/repo/{name}/$arch\n",
-        publisher_url.trim_end_matches('/')
+        "\n[aur-operator]\nSigLevel = Required\nServer = {}{}/{name}/$arch\n",
+        publisher_url.trim_end_matches('/'),
+        paths::REPO
     ));
     ConfigMap {
         metadata: ObjectMeta {
@@ -358,9 +360,9 @@ mod tests {
         let data = cm.data.unwrap();
         let pacman = &data["pacman.conf"];
         assert!(pacman.contains("[core]\nInclude = /etc/pacman.d/mirrorlist"));
-        assert!(
-            pacman.ends_with("[aur-operator]\nSigLevel = Required\nServer = http://publisher:8080/repo/znver4/$arch\n")
-        );
+        assert!(pacman.ends_with(
+            "[aur-operator]\nSigLevel = Required\nServer = http://publisher:8080/pacman/repo/znver4/$arch\n"
+        ));
         assert!(pacman.find("[extra]").unwrap() < pacman.find("[aur-operator]").unwrap());
         assert_eq!(data["makepkg.conf"], "CFLAGS=\"-march=znver4\"\n");
         assert_eq!(cm.metadata.name.unwrap(), "aur-operator-profile-znver4");

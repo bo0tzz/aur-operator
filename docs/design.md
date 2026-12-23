@@ -71,6 +71,14 @@ Deployment can run several replicas: each serves intake, and the holder of
 the Lease `aur-operator-controller` runs the planner and reconciler. A
 replica that loses the Lease exits and restarts.
 
+Everything a host uses is under one path prefix, `/pacman`, on the public
+hostname: the repo and its key under `/pacman/repo/` and the setup page at
+`/pacman/setup` (publisher), and reports at `/pacman/reports/` (intake). The
+public route sends `/pacman/reports/` to intake and the rest of `/pacman/` to
+the publisher. The builders' API, `/api/v1/builds/`, stays outside the
+prefix: builders reach it through the publisher's Service, and it is not
+routed publicly.
+
 ## 1. Report
 
 ### What the reporter sends
@@ -119,7 +127,7 @@ The body carries no metadata, so it stays usable outside aur-operator:
 ### Transport
 
 ```
-PUT /api/v1/reports/{host}?arch={arch}&profile={profile}
+PUT /pacman/reports/{host}?arch={arch}&profile={profile}
 Authorization: Bearer {host token}
 Content-Type: text/plain; charset=utf-8
 
@@ -197,7 +205,7 @@ needs nothing from the AUR:
    hook before the config existed, and editing the config doesn't run pacman.
 
 The publisher serves these steps, with the right URL and key filled in, at
-`/setup`.
+`/pacman/setup`.
 
 ## 2. Custom resources
 
@@ -255,12 +263,12 @@ Arch's own default flags (`-march=x86-64 -mtune=generic`). Its packages match
 what the official repos would build, and it runs on any x86_64 node. Tuned
 profiles such as `znver4` are opt-in.
 
-The repo for profile `P` and arch `A` is served at `/repo/P/A/`, and its
+The repo for profile `P` and arch `A` is served at `/pacman/repo/P/A/`, and its
 database is named `aur-operator`. A host's `pacman.conf`:
 
 ```ini
 [aur-operator]
-Server = https://aur.example.com/repo/znver4/$arch
+Server = https://aur.example.com/pacman/repo/znver4/$arch
 ```
 
 ### PackageSource (written by the admin, optional)
@@ -385,7 +393,7 @@ status:
     at: "2026-12-23T12:10:00Z"
     artifacts:                # see "Artifacts and storage"
       - file: paru-2.0.4-1-x86_64.pkg.tar.zst
-        url: /repo/znver4/x86_64/paru-2.0.4-1-x86_64.pkg.tar.zst
+        url: /pacman/repo/znver4/x86_64/paru-2.0.4-1-x86_64.pkg.tar.zst
         digest: sha256:9f86d0...
         size: 4310221
   lastBuild:
@@ -567,7 +575,7 @@ discards anything an earlier pod uploaded.
 The pod's `/config` is a projected volume of two ConfigMaps. The controller
 writes `aur-operator-profile-{profile}` for each BuildProfile: `pacman.conf`
 (`core`, `extra`, then `[aur-operator]` with `Server =
-{publisher}/repo/{profile}/$arch`) and `makepkg.conf` (the profile's
+{publisher}/pacman/repo/{profile}/$arch`) and `makepkg.conf` (the profile's
 `makepkgConf`). The publisher writes `aur-operator-repo-key` with the repo's
 public key as `key.asc`, mounted as `/config/keys/aur-operator.asc`.
 `BUILD_UPLOAD_URL` is `{publisher}/api/v1/builds/{build}`, where
@@ -696,9 +704,9 @@ The publisher receives builds, checks them, signs them, and serves the repo.
   then adds all of a build's packages with one `repo-add --sign` (no
   `--remove`: that would delete the old file, which pruning keeps), so the
   repo never shows half a build. The repo database is signed too.
-- **Serving.** It serves `/repo/{profile}/{arch}/` as static files: the
+- **Serving.** It serves `/pacman/repo/{profile}/{arch}/` as static files: the
   `aur-operator.db`/`.files` databases and their `.sig`, plus the packages and
-  their `.sig`. The public key is at `/repo/key.asc`. It is also in the
+  their `.sig`. The public key is at `/pacman/repo/key.asc`. It is also in the
   ConfigMap `aur-operator-repo-key` (key `key.asc`), which the controller
   mounts into builder pods at `/config/keys/`. Clients import it with
   `pacman-key --add` and `pacman-key --lsign-key`.

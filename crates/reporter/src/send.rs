@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use anyhow::{Result, bail};
+use aur_operator_api::paths;
 use aur_operator_api::report::Report;
 use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig};
@@ -26,7 +27,12 @@ pub fn send(target: &Target, report: &Report) -> Result<String> {
         .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
         .build()
         .into();
-    let url = format!("{}/api/v1/reports/{}", target.server.trim_end_matches('/'), target.host);
+    let url = format!(
+        "{}{}/{}",
+        target.server.trim_end_matches('/'),
+        paths::REPORTS,
+        target.host
+    );
     let mut response = agent
         .put(&url)
         .query("arch", target.arch)
@@ -115,7 +121,7 @@ mod tests {
         assert_eq!(answer, "paru building: 2.0.4-1 -> 2.2.1-1");
         assert_eq!(
             request_line,
-            "PUT /api/v1/reports/shiva?arch=x86_64&profile=znver4 HTTP/1.1"
+            "PUT /pacman/reports/shiva?arch=x86_64&profile=znver4 HTTP/1.1"
         );
         assert!(
             headers.contains(&"authorization: bearer secret".to_owned()),

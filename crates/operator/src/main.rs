@@ -51,7 +51,7 @@ struct PublisherArgs {
     /// Where to keep the keyring. It is rebuilt from the key at every start.
     #[arg(long, env = "PUBLISHER_GNUPGHOME", default_value = "/tmp/aur-operator-gnupg")]
     gnupg_home: PathBuf,
-    /// The public base URL, shown in /setup. Default: https:// and the request's Host.
+    /// The public base URL, shown in /pacman/setup. Default: https:// and the request's Host.
     #[arg(long, env = "PUBLISHER_BASE_URL")]
     base_url: Option<String>,
     /// How often to check the published artifacts against the disk.
