@@ -36,6 +36,10 @@ async fn git(args: &[&str], cwd: Option<&Path>) -> anyhow::Result<String> {
 /// The commit a ref points to on a remote. `git_ref` is `HEAD`, a branch, a
 /// tag or a full ref name. For an annotated tag this is the commit it tags.
 pub async fn ls_remote(url: &str, git_ref: &str) -> anyhow::Result<String> {
+    ls_remote_with(&[], url, git_ref).await
+}
+
+async fn ls_remote_with(config: &[&str], url: &str, git_ref: &str) -> anyhow::Result<String> {
     let patterns: Vec<String> = if git_ref.starts_with("refs/tags/") {
         vec![git_ref.to_owned(), format!("{git_ref}^{{}}")]
     } else if git_ref == "HEAD" || git_ref.starts_with("refs/") {
@@ -47,10 +51,104 @@ pub async fn ls_remote(url: &str, git_ref: &str) -> anyhow::Result<String> {
             format!("refs/tags/{git_ref}^{{}}"),
         ]
     };
-    let mut args = vec!["ls-remote", "--", url];
+    let mut args = config.to_vec();
+    args.extend(["ls-remote", "--", url]);
     args.extend(patterns.iter().map(String::as_str));
     let out = git(&args, None).await?;
     pick_ref(&out, git_ref).with_context(|| format!("{url} has no ref {git_ref}"))
+}
+
+/// Git config for remotes named by untrusted metadata: only the protocols
+/// `check_public_url` allows, and no redirects, which could lead elsewhere.
+const UNTRUSTED_CONFIG: &[&str] = &[
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "protocol.https.allow=always",
+    "-c",
+    "protocol.http.allow=always",
+    "-c",
+    "protocol.git.allow=always",
+    "-c",
+    "http.followRedirects=false",
+];
+
+/// `ls_remote` for a URL from an AUR package's `.SRCINFO`, which anyone can
+/// write: refuses anything but http(s) and git:// to hosts that resolve
+/// only to public addresses.
+pub async fn ls_remote_untrusted(url: &str, git_ref: &str) -> anyhow::Result<String> {
+    check_public_url(url).await?;
+    ls_remote_with(UNTRUSTED_CONFIG, url, git_ref).await
+}
+
+async fn check_public_url(url: &str) -> anyhow::Result<()> {
+    let (scheme, rest) = url.split_once("://").context("not a URL")?;
+    let default_port = match scheme {
+        "https" => 443,
+        "http" => 80,
+        "git" => 9418,
+        _ => bail!("{url}: only https, http and git URLs are followed"),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = match host_port.strip_prefix('[') {
+        Some(v6) => {
+            let (host, after) = v6.split_once(']').context("bad IPv6 host")?;
+            (host, after.strip_prefix(':'))
+        }
+        None => match host_port.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (host_port, None),
+        },
+    };
+    let port: u16 = match port {
+        Some(p) => p.parse().with_context(|| format!("{url}: bad port"))?,
+        None => default_port,
+    };
+    anyhow::ensure!(!host.is_empty(), "{url}: no host");
+    let addrs: Vec<_> = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("resolving {host}"))?
+        .collect();
+    anyhow::ensure!(!addrs.is_empty(), "{host} doesn't resolve");
+    if let Some(a) = addrs.iter().find(|a| !is_public(a.ip())) {
+        bail!("{url}: {host} resolves to {}, which isn't a public address", a.ip());
+    }
+    Ok(())
+}
+
+fn is_public(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && v4.octets()[2] == 0)
+                || (a == 198 && (18..20).contains(&b)))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public(IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+                || first == 0x2001 && v6.segments()[1] == 0x0db8
+                || (first == 0x64 && v6.segments()[1] == 0xff9b))
+        }
+    }
 }
 
 /// Picks the commit for `git_ref` from `ls-remote` output: a branch first,
@@ -113,6 +211,45 @@ pub(crate) mod tests {
                        2222222222222222222222222222222222222222\trefs/tags/v1\n\
                        3333333333333333333333333333333333333333\trefs/tags/v1^{}\n\
                        4444444444444444444444444444444444444444\tHEAD\n";
+
+    #[test]
+    fn only_public_addresses_are_public() {
+        for ip in ["140.82.121.4", "2a01:4f8::1"] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::a00:1",
+        ] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn untrusted_urls_must_be_public_http_or_git() {
+        for url in [
+            "file:///etc",
+            "ssh://git@example.com/x.git",
+            "https://127.0.0.1/x.git",
+            "https://[::1]:8443/x.git",
+            "http://169.254.169.254/latest",
+            "git://localhost/x",
+            "https://user@10.0.0.1:443/x",
+        ] {
+            assert!(check_public_url(url).await.is_err(), "{url}");
+        }
+        assert!(check_public_url("https://140.82.121.4/x.git").await.is_ok());
+    }
 
     #[test]
     fn picks_branches_peeled_tags_and_head() {

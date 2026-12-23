@@ -291,9 +291,21 @@ impl Planner {
             .iter()
             .filter_map(|(b, p)| Some((b.clone(), p.facts.clone()?)))
             .collect();
-        let (edges, unmet) = edges(&profile_name, &facts, &official);
+        let (mut edges, unmet) = edges(&profile_name, &facts, &official);
         for (pkgbase, missing) in unmet.iter().filter(|(_, m)| !m.is_empty()) {
             tracing::warn!(profile = profile_name, pkgbase, ?missing, "dependencies found nowhere");
+        }
+        // A base whose .SRCINFO couldn't be read keeps the dependencies it had,
+        // so they stay wanted.
+        let mut kept = BTreeSet::new();
+        for pkgbase in planned.iter().filter(|(_, p)| p.facts.is_none()).map(|(b, _)| b) {
+            let old = existing
+                .get(pkgbase)
+                .and_then(|e| e.status.as_ref())
+                .map(|s| s.depends_on.clone())
+                .unwrap_or_default();
+            kept.extend(old.iter().map(|d| d.package.clone()));
+            edges.insert(pkgbase.clone(), old);
         }
         let mut wanted = wanted_by(&profile_name, reported, &target_map, &edges);
         if builtin && let Some(pkgbase) = target_map.get(REPORTER) {
@@ -338,6 +350,7 @@ impl Planner {
                 tracing::warn!(package = name, "writing: {e:#}");
             }
         }
+        names.extend(kept);
         Ok(ProfileResult {
             packages: names,
             targets: target_map
@@ -505,7 +518,13 @@ impl Planner {
         let since = package.status.as_ref().and_then(|s| s.unwanted_since.clone());
         if let Some(since) = &since {
             let grace = SignedDuration::try_from(self.config.unwanted_grace).unwrap_or(SignedDuration::MAX);
-            if since.0.checked_add(grace).is_ok_and(|end| end <= now) {
+            let published = package.status.as_ref().is_some_and(|s| s.published.is_some());
+            // Until the publisher drops a deleted Package's files, deleting a
+            // published one would orphan them and block its rebuild under the
+            // same file names.
+            if published {
+                tracing::debug!(package = name, "unwanted but published: kept");
+            } else if since.0.checked_add(grace).is_ok_and(|end| end <= now) {
                 tracing::info!(package = name, "deleting: unwanted since {}", since.0);
                 api.delete(&name, &DeleteParams::default()).await?;
                 return Ok(());
@@ -545,7 +564,7 @@ struct ProfileResult {
 async fn vcs_ref(facts: &BaseFacts) -> anyhow::Result<String> {
     let mut refs = Vec::new();
     for s in &facts.vcs_sources {
-        refs.push(git::ls_remote(&s.url, &s.git_ref).await?);
+        refs.push(git::ls_remote_untrusted(&s.url, &s.git_ref).await?);
     }
     Ok(refs.join(","))
 }

@@ -62,9 +62,11 @@ These come from the design discussion (session `49f10f44`):
 | Builder image | Job pod | builds one pkgbase at one commit, uploads the unsigned result |
 | Publisher | cluster | checks and signs uploads, runs `repo-add`, serves the repo |
 
-Intake, controller and publisher start as modules of one binary
-(`aur-operator`). They talk only through the CRDs and HTTP contracts below,
-so they can be split later.
+Intake, controller and publisher are modules of one binary (`aur-operator`),
+run as two Deployments: `aur-operator controller` (intake and controller) and
+`aur-operator publisher`. They talk only through the CRDs and HTTP contracts
+below. The controller passes the publisher's in-cluster URL (its Service) to
+build Jobs, which upload there and install from its repo.
 
 ## 1. Report
 
@@ -315,7 +317,9 @@ gets its own `Package`.
 Name: `{profile}.{pkgbase}`. A pkgbase may contain characters that object
 names can't (`+`, `_`, `@`, upper case). In that case the name is lowercased,
 those characters become `-`, and a short hash of the real pkgbase is appended,
-e.g. `znver4.gtk2-extra-3f9a`. `spec.pkgbase` always holds the real name.
+e.g. `znver4.gtk2-extra-3f9a`. `spec.pkgbase` always holds the real name. A
+BuildProfile's name must be a DNS label (no dots, at most 63 characters), so
+the first `.` ends the profile; the controller ignores other profiles.
 
 ```yaml
 apiVersion: aur-operator.bo0tzz.me/v1alpha1
@@ -384,8 +388,9 @@ Rules for the controller:
   paru's crates (`aur-depends`, `raur`, `alpm`, `srcinfo`). Official repo
   packages are not Packages.
 - When `wantedBy` becomes empty, the controller sets `unwantedSince`. After a
-  grace period (default 14 days) it deletes the Package. The publisher is to
-  drop its files from the repo then; until it does, they stay. If it is wanted
+  grace period (default 14 days) it deletes the Package, if nothing of it is
+  published. Until the publisher can drop a deleted Package's files from the
+  repo, a published Package stays, unwanted. If it is wanted
   again before then, the controller clears `unwantedSince`. An unwanted
   Package is not rebuilt.
 - The **upstream state** is `(commit, version, vcsRef)`, with `vcsRef`
@@ -410,7 +415,9 @@ Rules for the controller:
   differs from the published one. `vcsRef` is the commit of each git source
   in `.SRCINFO` (following its `#branch=` or `#tag=`, or `HEAD`), from `git
   ls-remote`, joined by `,`. A VCS package with no watched git source goes by
-  `commit` instead.
+  `commit` instead. Those URLs come from `.SRCINFO`, which anyone can write,
+  so the controller follows only http(s) and `git://` URLs to hosts that resolve
+  to public addresses, without redirects.
 - A requirement on one of the dependency's pkgnames is checked against its
   published version. One met through `provides` only needs the dependency to
   be published, since the provides of the published files aren't recorded.
@@ -499,7 +506,8 @@ artifacts. A Job that exits 0 without a successful `finish` call counts as
 `Failed`. The controller sets `Running` once the build pod is scheduled
 (before it can upload), and `Failed` when the Job fails, times out or
 disappears, or when the Job completes and the publisher hasn't recorded
-`finish` a minute later.
+`finish` a minute later. A Job the API server refuses (admission, validation) fails
+the build with the server's message.
 
 ### The Job
 
@@ -743,7 +751,7 @@ what exists.
 | Builder pod → publisher | A projected service account token, audience `aur-operator-publisher`, valid 1 hour, bound to the pod. The publisher sends it in a `TokenReview` with `spec.audiences: [aur-operator-publisher]` (without that, the API server checks for its own audience and rejects the token). It accepts only `status.authenticated: true` with `aur-operator-publisher` in `status.audiences`. The response names the pod (`authentication.kubernetes.io/pod-name` and `pod-uid` in `user.extra`). The publisher looks up the pod and follows its ownerReference to the Job and the PackageBuild. The pod must be the Job's newest pod and the build must be `Running`. No secret is minted or stored, and the token dies with the pod |
 | Controller, publisher → Kubernetes API | Their own service account with RBAC: the CRDs, Jobs, Pods (read), Events, and `tokenreviews` create |
 | Builder pod → Kubernetes API | None: `automountServiceAccountToken: false`, and the builder service account has no RBAC |
-| Controller ↔ publisher | The same process in the MVP. If they are split later, the same `TokenReview` scheme with service accounts |
+| Controller ↔ publisher | No direct calls: the controller writes PackageBuilds and Jobs, the publisher writes `published` status, both through the Kubernetes API. Builds reach the publisher with the builder pod's token above |
 
 For a local `podman run` there is no upload, or an operator-issued token for
 debugging.

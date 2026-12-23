@@ -16,6 +16,12 @@ const MAX_LABEL: usize = 63;
 /// embed it, so it has to leave them room.
 pub const MAX_PROFILE: usize = 63;
 
+/// A BuildProfile name the controller plans for: a DNS label (no dots, at most
+/// 63 characters), so the first `.` of a Package name ends the profile.
+pub fn is_profile_name(s: &str) -> bool {
+    s.len() <= MAX_PROFILE && is_subdomain(s) && !s.contains('.')
+}
+
 /// The first `len` hex digits of the SHA-256 of `s`.
 fn short_hash(s: &str, len: usize) -> String {
     let digest = Sha256::digest(s.as_bytes());
@@ -95,6 +101,14 @@ mod tests {
     fn plain_names_pass_through() {
         assert_eq!(package_name("znver4", "paru"), "znver4.paru");
         assert_eq!(package_name("x86-64", "python-foo.bar"), "x86-64.python-foo.bar");
+    }
+
+    #[test]
+    fn profile_names_are_dns_labels() {
+        assert!(is_profile_name("znver4"));
+        assert!(is_profile_name("x86-64"));
+        assert!(!is_profile_name("work.dev"));
+        assert!(!is_profile_name(&"p".repeat(MAX_PROFILE + 1)));
     }
 
     #[test]

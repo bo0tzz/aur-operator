@@ -156,12 +156,19 @@ async fn handle<B: Backend>(
         tracing::info!(host, packages = report.len(), "stored a report");
     }
 
-    let lines = attention(backend, existing.as_ref(), &report).await?;
+    let lines = attention(backend, existing.as_ref(), &query.profile, &report).await?;
     Ok(text(StatusCode::OK, lines.join("\n")))
 }
 
-/// One line per reported package that is failing or building.
-async fn attention<B: Backend>(backend: &B, set: Option<&PackageSet>, report: &Report) -> anyhow::Result<Vec<String>> {
+/// One line per reported package that is failing or building in `profile`.
+/// The PackageSet's mapping can still be from an earlier report for another
+/// profile, until the planner catches up.
+async fn attention<B: Backend>(
+    backend: &B,
+    set: Option<&PackageSet>,
+    profile: &str,
+    report: &Report,
+) -> anyhow::Result<Vec<String>> {
     let Some(status) = set.and_then(|s| s.status.as_ref()) else {
         return Ok(Vec::new());
     };
@@ -178,7 +185,9 @@ async fn attention<B: Backend>(backend: &B, set: Option<&PackageSet>, report: &R
                 seen.entry(resolved.package.clone()).or_insert(p)
             }
         };
-        let Some(package) = package else { continue };
+        let Some(package) = package.as_ref().filter(|p| p.spec.profile == profile) else {
+            continue;
+        };
         if let Some(line) = attention_line(&resolved.name, installed, package) {
             lines.push(line);
         }
@@ -413,6 +422,7 @@ mod tests {
     async fn lists_failing_and_building_packages() {
         let mut failing = package("paru", Some(state("a", "2.0.4-1")), None);
         failing.metadata.name = Some("znver4.paru".into());
+        failing.spec.profile = "znver4".into();
         failing.status.as_mut().unwrap().conditions = vec![aur_operator_api::crd::Condition {
             type_: condition::BUILD_FAILED.into(),
             status: "True".into(),
@@ -430,6 +440,7 @@ mod tests {
             None,
         );
         building.metadata.name = Some("znver4.foo".into());
+        building.spec.profile = "znver4".into();
         building.status.as_mut().unwrap().conditions = vec![aur_operator_api::crd::Condition {
             type_: condition::BUILDING.into(),
             status: "True".into(),
@@ -438,7 +449,7 @@ mod tests {
             last_transition_time: Time(Timestamp::now()),
             observed_generation: None,
         }];
-        let fake = Arc::new(Fake {
+        let mut fake = Arc::new(Fake {
             packages: vec![failing, building],
             ..Default::default()
         });
@@ -462,6 +473,13 @@ mod tests {
             body,
             "foo building: 1.2-1 -> 1.3-1\nparu failed: build znver4.paru.7 failed 3 times, waiting for a new commit\n"
         );
+
+        // A mapping left from a report for another profile shows nothing.
+        for p in Arc::get_mut(&mut fake).unwrap().packages.iter_mut() {
+            p.spec.profile = "other".into();
+        }
+        let (_, body) = put(&fake, URI, Some("shiva-token"), BODY).await;
+        assert_eq!(body, "");
     }
 
     #[test]

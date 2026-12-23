@@ -311,22 +311,45 @@ impl Controller {
                     tracing::warn!(build = build.name_any(), "no BuildProfile {}", build.spec.profile);
                     continue;
                 };
+                let fail = |message: String| {
+                    let mut st = build.status.clone().unwrap_or_default();
+                    st.phase = Phase::Failed;
+                    st.finished_at = Some(Time(Timestamp::now()));
+                    st.message = message;
+                    st
+                };
                 let job = match build_job(&build, &profile, &self.settings.job) {
                     Ok(j) => j,
                     Err(e) => {
-                        let mut st = build.status.clone().unwrap_or_default();
-                        st.phase = Phase::Failed;
-                        st.finished_at = Some(Time(Timestamp::now()));
-                        st.message = format!("can't create the Job: {e:#}");
+                        let st = fail(format!("can't create the Job: {e:#}"));
                         self.write_build_status(&builds_api, &build, st).await;
                         continue;
                     }
                 };
                 match jobs_api.create(&PostParams::default(), &job).await {
                     Ok(_) => {}
-                    Err(kube::Error::Api(e)) if e.code == 409 => {}
+                    Err(kube::Error::Api(e)) if e.code == 409 => match jobs_api.get_opt(&job_name).await {
+                        Ok(Some(j)) if owned_by(&j, build.as_ref()) => {}
+                        Ok(Some(_)) => {
+                            let st = fail(format!("Job {job_name} already exists and isn't this build's"));
+                            self.write_build_status(&builds_api, &build, st).await;
+                            continue;
+                        }
+                        Ok(None) => continue,
+                        Err(e) => {
+                            tracing::warn!(build = build.name_any(), "getting Job {job_name}: {e:#}");
+                            continue;
+                        }
+                    },
+                    // A refusal that a retry won't change, such as admission or validation.
+                    Err(kube::Error::Api(e)) if (400..500).contains(&e.code) && e.code != 429 => {
+                        let st = fail(format!("the API server refused the Job: {}", e.message));
+                        self.write_build_status(&builds_api, &build, st).await;
+                        continue;
+                    }
                     Err(e) => {
                         tracing::warn!(build = build.name_any(), "creating the Job: {e}");
+                        requeue = Some(requeue.map_or(RETRY, |r: Duration| r.min(RETRY)));
                         continue;
                     }
                 }
@@ -509,19 +532,18 @@ fn owned_by<A: Resource, B: Resource>(obj: &A, owner: &B) -> bool {
         .any(|r| r.controller == Some(true) && Some(r.uid.as_str()) == uid)
 }
 
-/// The BuildProfiles the controller plans for: those whose names leave room
-/// in the names generated from them.
+/// The BuildProfiles the controller plans for: those named with a DNS label
+/// (`names::is_profile_name`).
 pub(crate) fn usable_profiles(store: &Store<BuildProfile>) -> Vec<Arc<BuildProfile>> {
     store
         .state()
         .into_iter()
         .filter(|p| {
-            let ok = p.name_any().len() <= crate::names::MAX_PROFILE;
+            let ok = crate::names::is_profile_name(&p.name_any());
             if !ok {
                 tracing::warn!(
                     profile = p.name_any(),
-                    "ignoring a BuildProfile with a name over {} characters",
-                    crate::names::MAX_PROFILE
+                    "ignoring a BuildProfile whose name isn't a DNS label (no dots, at most 63 characters)"
                 );
             }
             ok
