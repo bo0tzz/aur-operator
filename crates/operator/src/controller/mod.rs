@@ -181,7 +181,7 @@ pub async fn run(
     tracing::info!("watches ready");
     let _ = stores_tx.send(Some(stores.clone()));
 
-    let identity = std::env::var("POD_NAME").unwrap_or_else(|_| format!("aur-operator-{}", std::process::id()));
+    let identity = crate::lease::identity("aur-operator");
     let elector = Elector::new(client.clone(), &namespace, CONTROLLER_LEASE, identity);
     let renewed = tokio::select! {
         r = &mut watches => {
@@ -236,7 +236,7 @@ pub async fn run(
     let (planning_abort, reconciling_abort) = (planning.abort_handle(), reconciling.abort_handle());
     let err = tokio::select! {
         r = watches => r.err().map_or(anyhow::anyhow!("the watches stopped"), Into::into),
-        e = elector.hold(renewed) => e,
+        e = elector.hold(renewed, |_| {}) => e,
         r = planning => r.err().map_or(anyhow::anyhow!("the planner stopped"), Into::into),
         r = reconciling => r.err().map_or(anyhow::anyhow!("the reconciler stopped"), Into::into),
     };

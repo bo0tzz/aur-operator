@@ -117,8 +117,7 @@ async fn run_publisher(args: PublisherArgs) -> anyhow::Result<()> {
         base_url: args.base_url,
         fingerprint: gpg.fingerprint().to_owned(),
     };
-    let identity =
-        std::env::var("POD_NAME").unwrap_or_else(|_| format!("aur-operator-publisher-{}", std::process::id()));
+    let identity = lease::identity("aur-operator-publisher");
     let lock = RepoLock::with_lease(lease::Elector::new(
         client.clone(),
         &namespace,

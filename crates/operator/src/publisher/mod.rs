@@ -27,7 +27,7 @@ use tokio::io::AsyncWriteExt;
 
 use self::auth::Uploader;
 use self::cluster::{Cluster, WriteError};
-use self::lock::RepoLock;
+use self::lock::{LeaseLost, RepoLock};
 use self::pkginfo::{PKGEXT, PkgInfo};
 use self::store::{Store, remove_if_exists, safe_segment};
 use self::tools::RepoTools;
@@ -82,6 +82,9 @@ pub enum PublishError {
     /// unreachable; the build may retry.
     #[error("authorization check failed: {0:#}")]
     Unavailable(anyhow::Error),
+    /// Another replica may be writing the repo now; the build may retry.
+    #[error(transparent)]
+    LeaseLost(#[from] LeaseLost),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -204,7 +207,11 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                     }
                     // Not this build's fault: leave it and every upload for a
                     // retry or for the replacement pod.
-                    Err(e @ (PublishError::Forbidden(_) | PublishError::Unavailable(_))) => return Err(e),
+                    Err(
+                        e @ (PublishError::Forbidden(_) | PublishError::Unavailable(_) | PublishError::LeaseLost(_)),
+                    ) => {
+                        return Err(e);
+                    }
                     Err(e) => {
                         let message = match &e {
                             PublishError::Rejected(m) => format!("rejected: {m}"),
@@ -359,10 +366,12 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
 
         let targets: Vec<PathBuf> = checked.iter().map(|c| dir.join(&c.file)).collect();
         let result: Result<(), PublishError> = async {
+            self.lock.check()?;
             self.install(&checked, &targets, &is_new).await?;
             // Hashing and signing can take minutes; the pod or build may have
             // changed since finish was authorized.
             self.reauthorize(up).await?;
+            self.lock.check()?;
             self.tools
                 .repo_add(&self.store.db_path(&spec.profile, arch), &targets)
                 .await
@@ -371,6 +380,9 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         }
         .await;
         if let Err(e) = result {
+            if matches!(e, PublishError::LeaseLost(_)) {
+                return Err(e);
+            }
             // Leave the repo as it was: the database never saw these files.
             for (target, new) in targets.iter().zip(&is_new) {
                 if *new {
@@ -383,10 +395,14 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
 
         let current: Vec<String> = checked.iter().map(|c| c.file.clone()).collect();
         let names: Vec<&str> = checked.iter().map(|c| c.info.pkgname.as_str()).collect();
-        match self.store.prune(&dir, &names, &current, &previous_files).await {
-            Ok(deleted) if !deleted.is_empty() => tracing::info!(?deleted, "pruned old packages"),
-            Ok(_) => {}
-            Err(e) => tracing::warn!("pruning {}: {e}", dir.display()),
+        if let Err(e) = self.lock.check() {
+            tracing::warn!("not pruning {}: {e}", dir.display());
+        } else {
+            match self.store.prune(&dir, &names, &current, &previous_files).await {
+                Ok(deleted) if !deleted.is_empty() => tracing::info!(?deleted, "pruned old packages"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("pruning {}: {e}", dir.display()),
+            }
         }
 
         let artifacts = checked
@@ -544,6 +560,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                 continue;
             }
             tokio::fs::create_dir_all(self.store.repo_dir(name, arch)).await?;
+            self.lock.check()?;
             self.tools
                 .repo_add(&db, &[])
                 .await
@@ -619,6 +636,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                     .and_then(|b| b.status)
                     .is_some_and(|s| s.phase == Phase::Running);
                 if !running {
+                    self.lock.check()?;
                     tracing::info!(build, "removing uploads of a build that will not finish");
                     remove_dir_if_exists(&e.path()).await?;
                 }
@@ -645,6 +663,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             }
         }
         if !problems.is_empty() {
+            self.lock.check()?;
             // The rebuild republishes every package of the pkgbase under the
             // same names, and its files need not match the intact ones byte
             // for byte, so none of them may stay.
@@ -746,25 +765,22 @@ where
     S: Stream<Item = Result<axum::body::Bytes, E>> + Unpin,
     E: Into<axum::BoxError>,
 {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("upload");
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".{name}.{n}.part"));
-    let result = async {
-        let mut file = tokio::fs::File::create(&tmp).await.context("creating upload file")?;
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|e| anyhow::anyhow!("reading the upload: {}", e.into()))?;
-            file.write_all(&chunk).await.context("writing upload")?;
-        }
-        file.sync_all().await.context("writing upload")?;
-        tokio::fs::rename(&tmp, path).await.context("storing upload")?;
-        Ok(())
+    let dir = path.parent().context("upload path has no directory")?;
+    let (file, tmp) = tempfile::Builder::new()
+        .prefix(".upload-")
+        .suffix(".part")
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o644))
+        .tempfile_in(dir)
+        .context("creating upload file")?
+        .into_parts();
+    let mut file = tokio::fs::File::from_std(file);
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|e| anyhow::anyhow!("reading the upload: {}", e.into()))?;
+        file.write_all(&chunk).await.context("writing upload")?;
     }
-    .await;
-    if result.is_err() {
-        let _ = remove_if_exists(&tmp).await;
-    }
-    result
+    file.sync_all().await.context("writing upload")?;
+    tmp.persist(path).context("storing upload")?;
+    Ok(())
 }
 
 #[cfg(test)]

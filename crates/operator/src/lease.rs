@@ -64,13 +64,17 @@ impl Elector {
     /// Returns before it could pass to another replica: when another replica
     /// took it, or when no renewal has succeeded by the deadline, even one
     /// still waiting on the API server.
-    pub async fn hold(&self, mut renewed: Instant) -> anyhow::Error {
+    /// Calls `on_renew` with each renewal's start.
+    pub async fn hold(&self, mut renewed: Instant, on_renew: impl Fn(Instant)) -> anyhow::Error {
         loop {
-            let deadline = renewed + LEASE_DURATION - MARGIN;
+            let deadline = held_until(renewed);
             tokio::time::sleep_until((Instant::now() + RENEW_EVERY).min(deadline)).await;
             let start = Instant::now();
             match tokio::time::timeout_at(deadline, self.try_hold(Timestamp::now())).await {
-                Ok(Ok(true)) => renewed = start,
+                Ok(Ok(true)) => {
+                    renewed = start;
+                    on_renew(start);
+                }
                 Ok(Ok(false)) => return anyhow::anyhow!("another replica took the Lease {}", self.name),
                 Ok(Err(e)) => tracing::warn!("renewing the Lease: {e:#}"),
                 Err(_) => return anyhow::anyhow!("couldn't renew the Lease {} in time", self.name),
@@ -129,6 +133,12 @@ impl Elector {
     /// Gives the Lease up if this replica holds it, so the next holder
     /// needn't wait for it to expire.
     pub async fn release(&self) -> anyhow::Result<()> {
+        tokio::time::timeout(RENEW_EVERY, self.try_release())
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("releasing the Lease {} timed out", self.name)))
+    }
+
+    async fn try_release(&self) -> anyhow::Result<()> {
         loop {
             let Some(mut lease) = self.api.get_opt(&self.name).await.context("reading the Lease")? else {
                 return Ok(());
@@ -149,6 +159,20 @@ impl Elector {
             }
         }
     }
+}
+
+/// Until when a Lease taken or renewed by a request that started at
+/// `renewed` is safely ours.
+pub fn held_until(renewed: Instant) -> Instant {
+    renewed + LEASE_DURATION - MARGIN
+}
+
+/// A holder identity unique to this process, so two processes never take
+/// each other for the holder, even with the same pod name or PID.
+pub fn identity(prefix: &str) -> String {
+    let pod = std::env::var("POD_NAME").ok().filter(|p| !p.is_empty());
+    let suffix: u64 = rand::random();
+    format!("{}-{suffix:016x}", pod.as_deref().unwrap_or(prefix))
 }
 
 fn expired(spec: &LeaseSpec, now: Timestamp) -> bool {
@@ -173,6 +197,11 @@ mod tests {
             lease_duration_seconds: Some(secs),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn identities_with_the_same_prefix_differ() {
+        assert_ne!(identity("publisher"), identity("publisher"));
     }
 
     #[test]
