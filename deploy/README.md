@@ -1,9 +1,12 @@
 # Deploying aur-operator
 
 Everything runs in the namespace `aur-operator`. The publisher's route is an
-`HTTPRoute`, so the cluster needs the Gateway API CRDs and a Gateway with a
-listener for the repo's hostname. If that Gateway is in another namespace,
-its listener's `allowedRoutes.namespaces` must admit `aur-operator`.
+`HTTPRoute`, so the cluster needs the Gateway API CRDs and a Gateway with an
+HTTPS listener (with TLS) for the repo's hostname. Hosts send their report
+token to that hostname, so it must be HTTPS. If the Gateway has more than one
+listener, select the HTTPS one with `sectionName` in the route's
+`parentRefs`. If the Gateway is in another namespace, its listener's
+`allowedRoutes.namespaces` must admit `aur-operator`.
 
 1. Create a kustomize overlay of `deploy/publisher` for your cluster (see
    below).
@@ -49,12 +52,11 @@ databases and packages signed with the old key would fail in builds.
 
 Patch these in your overlay:
 
-- `PUBLISHER_BASE_URL` in `deployment.yaml`: the public URL of the repo,
-  shown in `/setup`.
-- `httproute.yaml`: `parentRefs` (with `namespace` if the Gateway is in
-  another namespace) and the hostname. It routes `/repo` and `/setup` to the
-  publisher and `/api/v1/reports` to intake, the server URL that `/setup`
-  gives hosts.
+- `PUBLISHER_BASE_URL` in `deployment.yaml`: the public `https://` URL of
+  the repo, shown in `/setup`.
+- `httproute.yaml`: `parentRefs` (with `namespace` and `sectionName` as
+  needed) and the hostname. It routes `/repo` and `/setup` to the publisher
+  and `/api/v1/reports` to intake, the server URL that `/setup` gives hosts.
   Builders upload through the Service `aur-operator-publisher`, which the
   controller's default `CONTROLLER_PUBLISHER_URL` points at.
 - The size of the PVC in `pvc.yaml`. The volume holds:

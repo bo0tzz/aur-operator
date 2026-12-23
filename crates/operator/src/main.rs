@@ -105,6 +105,7 @@ async fn run_publisher(args: PublisherArgs) -> anyhow::Result<()> {
         }
     }
     .context("importing the signing key")?;
+    signing_key::check_matches_published(&gpg, &store.key_path()).await?;
     let public_key = gpg.export_public().await?;
     tracing::info!(fingerprint = gpg.fingerprint(), namespace, "signing key loaded");
 

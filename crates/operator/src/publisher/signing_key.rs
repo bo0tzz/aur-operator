@@ -48,6 +48,24 @@ pub async fn load_or_create(secrets: &Api<Secret>, name: &str, published_key: &P
     }
 }
 
+/// Fails if `published_key` exists and holds another key than `gpg`'s: the
+/// repo's signatures would then not match the key builders and hosts trust.
+pub async fn check_matches_published(gpg: &Gpg, published_key: &Path) -> anyhow::Result<()> {
+    if !tokio::fs::try_exists(published_key).await? {
+        return Ok(());
+    }
+    let published = gpg.fingerprints_in(published_key).await?;
+    if published != [gpg.fingerprint()] {
+        bail!(
+            "the repo was signed with key {}, but the signing key is {}. \
+             Restore the key the repo was signed with, or delete the repo directory on the volume to rebuild everything with this key",
+            published.join(", "),
+            gpg.fingerprint()
+        );
+    }
+    Ok(())
+}
+
 fn key_from(secret: &Secret, name: &str) -> anyhow::Result<String> {
     let Some(ByteString(bytes)) = secret.data.as_ref().and_then(|d| d.get(SECRET_DATA_KEY)) else {
         bail!("Secret {name} has no {SECRET_DATA_KEY}");

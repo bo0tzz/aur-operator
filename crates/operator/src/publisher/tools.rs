@@ -56,7 +56,7 @@ impl Gpg {
             gpg(&["--with-colons", "--list-secret-keys"]).output().await?,
         )?;
         let listing = String::from_utf8_lossy(&out.stdout);
-        let fingerprints = secret_key_fingerprints(&listing);
+        let fingerprints = primary_fingerprints(&listing, "sec");
         let [fingerprint] = fingerprints.as_slice() else {
             bail!(
                 "the signing key file must hold exactly one secret key, found {}",
@@ -98,6 +98,21 @@ impl Gpg {
             .await?;
         Ok(String::from_utf8(check("gpg --export", out)?.stdout)?)
     }
+
+    /// The primary keys' fingerprints in a public key file, without importing it.
+    pub async fn fingerprints_in(&self, file: &Path) -> anyhow::Result<Vec<String>> {
+        let out = Command::new("gpg")
+            .arg("--batch")
+            .arg("--homedir")
+            .arg(&self.home)
+            .args(["--with-colons", "--show-keys"])
+            .arg(file)
+            .output()
+            .await
+            .context("running gpg")?;
+        let listing = String::from_utf8_lossy(&check("gpg --show-keys", out)?.stdout).into_owned();
+        Ok(primary_fingerprints(&listing, "pub"))
+    }
 }
 
 async fn generate_in(home: &Path, user_id: &str) -> anyhow::Result<String> {
@@ -126,20 +141,20 @@ async fn generate_in(home: &Path, user_id: &str) -> anyhow::Result<String> {
     Ok(String::from_utf8(check("gpg --export-secret-keys", out)?.stdout)?)
 }
 
-/// The primary secret keys' fingerprints in `gpg --with-colons` output: each
-/// `sec` line is followed by its `fpr` line.
-fn secret_key_fingerprints(listing: &str) -> Vec<String> {
+/// The primary keys' fingerprints in `gpg --with-colons` output: each `record`
+/// (`sec` or `pub`) line is followed by its `fpr` line.
+fn primary_fingerprints(listing: &str, record: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut after_sec = false;
+    let mut after_record = false;
     for line in listing.lines() {
         let fields: Vec<&str> = line.split(':').collect();
         match fields.first() {
-            Some(&"sec") => after_sec = true,
-            Some(&"fpr") if after_sec => {
+            Some(&r) if r == record => after_record = true,
+            Some(&"fpr") if after_record => {
                 if let Some(f) = fields.get(9) {
                     out.push((*f).to_owned());
                 }
-                after_sec = false;
+                after_record = false;
             }
             _ => {}
         }
@@ -230,7 +245,7 @@ mod tests {
                        ssb:u:255:18:1111111111111111:1766491200::::::e:::+:::cv25519::\n\
                        fpr:::::::::1111111111111111111111111111111111111111:\n";
         assert_eq!(
-            secret_key_fingerprints(listing),
+            primary_fingerprints(listing, "sec"),
             ["0123456789ABCDEF0123456789ABCDEF01234567"]
         );
     }
