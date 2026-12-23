@@ -90,6 +90,7 @@ pub fn build_job(build: &PackageBuild, profile: &BuildProfile, config: &JobConfi
         Volume {
             name: "upload-token".into(),
             projected: Some(ProjectedVolumeSource {
+                default_mode: Some(0o400),
                 sources: Some(vec![VolumeProjection {
                     service_account_token: Some(ServiceAccountTokenProjection {
                         audience: Some(PUBLISHER_AUDIENCE.into()),
@@ -98,7 +99,6 @@ pub fn build_job(build: &PackageBuild, profile: &BuildProfile, config: &JobConfi
                     }),
                     ..Default::default()
                 }]),
-                ..Default::default()
             }),
             ..Default::default()
         },
@@ -317,6 +317,8 @@ mod tests {
         let token = &pod["volumes"][0]["projected"]["sources"][0]["serviceAccountToken"];
         assert_eq!(token["audience"], "aur-operator-publisher");
         assert_eq!(token["expirationSeconds"], 3600);
+        assert_eq!(pod["volumes"][0]["projected"]["defaultMode"], 0o400);
+        assert!(pod["securityContext"]["fsGroup"].is_null());
         let env: BTreeMap<String, String> = pod["containers"][0]["env"]
             .as_array()
             .unwrap()
