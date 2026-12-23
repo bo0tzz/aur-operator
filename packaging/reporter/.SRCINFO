@@ -12,6 +12,7 @@ pkgbase = aur-operator-reporter
 	depends = gcc-libs
 	depends = ca-certificates
 	options = !debug
+	options = !lto
 	backup = etc/aur-operator/reporter.conf
 	source = aur-operator-report.hook
 	source = reporter.conf
