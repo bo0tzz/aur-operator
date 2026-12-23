@@ -63,10 +63,18 @@ pub struct Resolver {
     tx: mpsc::Sender<Job>,
 }
 
+/// The AUR answers requests without a User-Agent with a bot challenge page.
+const USER_AGENT: &str = concat!(
+    "aur-operator/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/bo0tzz/aur-operator)"
+);
+
 struct State {
     db_root: PathBuf,
     mirror: String,
     aur_rpc_url: String,
+    http: reqwest::Client,
     handles: HashMap<Arch, (Alpm, Instant)>,
     rt: tokio::runtime::Runtime,
 }
@@ -77,11 +85,13 @@ impl Resolver {
     pub fn start(db_root: PathBuf, mirror: String, aur_rpc_url: String) -> anyhow::Result<Resolver> {
         let (tx, rx) = mpsc::channel::<Job>();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let http = reqwest::Client::builder().user_agent(USER_AGENT).build()?;
         std::thread::Builder::new().name("resolver".into()).spawn(move || {
             let mut state = State {
                 db_root,
                 mirror,
                 aur_rpc_url,
+                http,
                 handles: HashMap::new(),
                 rt,
             };
@@ -190,7 +200,7 @@ impl State {
         deps: &[String],
         sources: &[ScannedSource],
     ) -> anyhow::Result<Resolved> {
-        let raur = raur::Handle::new_with_url(&self.aur_rpc_url);
+        let raur = raur::Handle::new_with_settings(self.http.clone(), &self.aur_rpc_url);
         // Borrow the handle and the runtime separately.
         self.alpm(arch)?;
         let alpm = &self.handles[&arch].0;
@@ -315,11 +325,17 @@ mod tests {
     }
 
     /// A fake AUR RPC: `info` answers from `pkgs`, `search` finds nothing.
+    /// Like the real one, it answers a request without a User-Agent with HTML.
     async fn fake_aur(pkgs: Vec<serde_json::Value>) -> String {
         async fn rpc(
             State(pkgs): State<Arc<Vec<serde_json::Value>>>,
+            headers: axum::http::HeaderMap,
             Form(form): Form<Vec<(String, String)>>,
-        ) -> axum::Json<serde_json::Value> {
+        ) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            if headers.get("user-agent").is_none() {
+                return axum::response::Html("<title>Oh noes!</title>").into_response();
+            }
             let is_info = form.iter().any(|(k, v)| k == "type" && v == "info");
             let wanted: Vec<&String> = form.iter().filter(|(k, _)| k == "arg[]").map(|(_, v)| v).collect();
             let results: Vec<&serde_json::Value> = if is_info {
@@ -333,6 +349,7 @@ mod tests {
                 "version": 5, "type": if is_info { "multiinfo" } else { "search" },
                 "resultcount": results.len(), "results": results,
             }))
+            .into_response()
         }
         let app = axum::Router::new().route("/rpc/", post(rpc)).with_state(Arc::new(pkgs));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
