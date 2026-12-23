@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use anyhow::{Context, bail};
+use pgp::composed::{ArmorOptions, Deserializable, KeyType, SecretKeyParamsBuilder, SignedPublicKey};
+use pgp::types::KeyDetails;
 use tokio::process::Command;
 
 pub trait RepoTools: Send + Sync + 'static {
@@ -18,7 +20,7 @@ pub trait RepoTools: Send + Sync + 'static {
 
 /// gpg and repo-add with a key in a private `GNUPGHOME`.
 pub struct Gpg {
-    home: PathBuf,
+    home: tempfile::TempDir,
     fingerprint: String,
 }
 
@@ -36,17 +38,17 @@ fn check(what: &str, out: Output) -> anyhow::Result<Output> {
 
 impl Gpg {
     /// Imports the secret key in `key_file` (armored or binary, without a
-    /// passphrase) into a fresh keyring at `home`.
-    pub async fn import(home: &Path, key_file: &Path) -> anyhow::Result<Gpg> {
-        tokio::fs::create_dir_all(home).await?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700)).await?;
-        }
+    /// passphrase) into a new keyring in `parent`, which lives as long as the `Gpg`.
+    pub async fn import(parent: &Path, key_file: &Path) -> anyhow::Result<Gpg> {
+        tokio::fs::create_dir_all(parent).await?;
+        let home = tempfile::Builder::new()
+            .prefix("keyring-")
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir_in(parent)?;
+        let dir = home.path();
         let gpg = |args: &[&str]| {
             let mut c = Command::new("gpg");
-            c.arg("--batch").arg("--homedir").arg(home).args(args);
+            c.arg("--batch").arg("--homedir").arg(dir).args(args);
             c
         };
         let out = gpg(&["--import"]).arg(key_file).output().await.context("running gpg")?;
@@ -64,9 +66,22 @@ impl Gpg {
             );
         };
         Ok(Gpg {
-            home: home.to_owned(),
+            home,
             fingerprint: fingerprint.clone(),
         })
+    }
+
+    /// Generates a new ed25519 signing key without a passphrase and returns it
+    /// as an armored secret key.
+    pub fn generate(user_id: &str) -> anyhow::Result<String> {
+        let params = SecretKeyParamsBuilder::default()
+            .key_type(KeyType::Ed25519Legacy)
+            .can_certify(true)
+            .can_sign(true)
+            .primary_user_id(user_id.into())
+            .build()?;
+        let key = params.generate(&mut rand::rng())?;
+        Ok(key.to_armored_string(ArmorOptions::default())?)
     }
 
     pub fn fingerprint(&self) -> &str {
@@ -78,12 +93,18 @@ impl Gpg {
         let out = Command::new("gpg")
             .arg("--batch")
             .arg("--homedir")
-            .arg(&self.home)
+            .arg(self.home.path())
             .args(["--armor", "--export", &self.fingerprint])
             .output()
             .await?;
         Ok(String::from_utf8(check("gpg --export", out)?.stdout)?)
     }
+}
+
+/// The fingerprint of the primary key in an armored public key.
+pub fn public_key_fingerprint(armored: &str) -> anyhow::Result<String> {
+    let (key, _) = SignedPublicKey::from_string(armored)?;
+    Ok(format!("{:X}", key.fingerprint()))
 }
 
 /// The primary secret keys' fingerprints in `gpg --with-colons` output: each
@@ -115,7 +136,7 @@ impl RepoTools for Gpg {
             .arg("--batch")
             .arg("--yes")
             .arg("--homedir")
-            .arg(&self.home)
+            .arg(self.home.path())
             .args([
                 "--local-user",
                 &self.fingerprint,
@@ -135,7 +156,7 @@ impl RepoTools for Gpg {
 
     async fn repo_add(&self, db: &Path, packages: &[PathBuf]) -> anyhow::Result<()> {
         let out = Command::new("repo-add")
-            .env("GNUPGHOME", &self.home)
+            .env("GNUPGHOME", self.home.path())
             .args(["--sign", "--key", &self.fingerprint, "--nocolor"])
             .arg(db)
             .args(packages)

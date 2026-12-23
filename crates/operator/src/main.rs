@@ -16,6 +16,7 @@ mod names;
 mod publisher;
 
 use publisher::cluster::KubeCluster;
+use publisher::signing_key;
 use publisher::store::Store;
 use publisher::tools::Gpg;
 use publisher::{Config, Publisher};
@@ -45,10 +46,19 @@ struct PublisherArgs {
     /// The store: a volume mounted read-write only here.
     #[arg(long, env = "PUBLISHER_DATA_DIR", default_value = "/data")]
     data_dir: PathBuf,
-    /// The secret signing key (one key, no passphrase), e.g. mounted from a Secret.
+    /// A file with the secret signing key (one key, no passphrase). Unset: the key
+    /// in `--signing-key-secret`.
     #[arg(long, env = "PUBLISHER_SIGNING_KEY")]
-    signing_key: PathBuf,
-    /// Where to keep the keyring. It is rebuilt from the key at every start.
+    signing_key: Option<PathBuf>,
+    /// The Secret that holds the signing key. The publisher generates the key
+    /// and creates the Secret if it doesn't exist.
+    #[arg(
+        long,
+        env = "PUBLISHER_SIGNING_KEY_SECRET",
+        default_value = "aur-operator-signing-key"
+    )]
+    signing_key_secret: String,
+    /// Where to keep the keyring. Each start makes a new one in it, from the key.
     #[arg(long, env = "PUBLISHER_GNUPGHOME", default_value = "/tmp/aur-operator-gnupg")]
     gnupg_home: PathBuf,
     /// The public base URL, shown in /pacman/setup. Default: https:// and the request's Host.
@@ -83,10 +93,20 @@ async fn main() -> anyhow::Result<()> {
 async fn run_publisher(args: PublisherArgs) -> anyhow::Result<()> {
     let client = kube::Client::try_default().await.context("connecting to Kubernetes")?;
     let namespace = client.default_namespace().to_owned();
-    let gpg = Gpg::import(&args.gnupg_home, &args.signing_key)
-        .await
-        .context("importing the signing key")?;
     let store = Store::new(&args.data_dir);
+    let gpg = match &args.signing_key {
+        Some(file) => Gpg::import(&args.gnupg_home, file).await,
+        None => {
+            let secrets = kube::Api::namespaced(client.clone(), &namespace);
+            let key = signing_key::load_or_create(&secrets, &args.signing_key_secret, &store.repo_root()).await?;
+            tokio::fs::create_dir_all(&args.gnupg_home).await?;
+            let mut file = tempfile::NamedTempFile::new_in(&args.gnupg_home)?;
+            std::io::Write::write_all(&mut file, key.as_bytes())?;
+            Gpg::import(&args.gnupg_home, file.path()).await
+        }
+    }
+    .context("importing the signing key")?;
+    signing_key::check_matches_published(&gpg, &store.key_path()).await?;
     let public_key = gpg.export_public().await?;
     tracing::info!(fingerprint = gpg.fingerprint(), namespace, "signing key loaded");
 
