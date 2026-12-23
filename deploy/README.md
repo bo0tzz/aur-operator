@@ -1,59 +1,81 @@
 # Deploying aur-operator
 
-Everything runs in the namespace `aur-operator`:
+Everything runs in the namespace `aur-operator`. The publisher's route is an
+`HTTPRoute`, so the cluster needs the Gateway API CRDs and a Gateway with a
+listener for the repo's hostname. If that Gateway is in another namespace,
+its listener's `allowedRoutes.namespaces` must admit `aur-operator`.
 
-```sh
-kubectl create namespace aur-operator
-kubectl apply -f deploy/crds
-kubectl apply -k deploy/profiles
-kubectl apply -k deploy/controller
-kubectl apply -k deploy/publisher
-```
+1. Create the namespace and the publisher's signing key Secret (see below).
+2. Create a kustomize overlay of `deploy/publisher` for your cluster (see
+   below).
+3. Apply everything:
+
+   ```sh
+   kubectl apply -f deploy/crds
+   kubectl apply -k deploy/profiles
+   kubectl apply -k deploy/controller
+   kubectl apply -k path/to/your/publisher-overlay
+   ```
 
 ## Publisher
 
-The publisher signs builds and serves the pacman repo. Before you apply
-`deploy/publisher`, create its signing key and adjust the manifests for your
-cluster.
+The publisher signs builds and serves the pacman repo.
 
 ### Signing key
 
 The publisher needs one secret key without a passphrase. It imports the key
-into a new keyring at every start. Generate the key on a trusted machine,
-in a throwaway keyring:
+into a new keyring at every start. Generate the key on a trusted machine, in
+a private throwaway directory:
 
 ```sh
-export GNUPGHOME=$(mktemp -d)
+kubectl create namespace aur-operator
+umask 077
+dir=$(mktemp -d)
+export GNUPGHOME=$dir/gnupg
+mkdir "$GNUPGHOME"
 gpg --batch --passphrase '' --quick-gen-key 'aur-operator <aur@example.com>' ed25519 sign never
-gpg --armor --export-secret-keys > signing-key.asc
+gpg --armor --export-secret-keys > "$dir/signing-key.asc"
 kubectl -n aur-operator create secret generic aur-operator-signing-key \
-  --from-file=signing-key.asc
-shred -u signing-key.asc && rm -rf "$GNUPGHOME"
+  --from-file=signing-key.asc="$dir/signing-key.asc"
+rm -rf "$dir"
+unset GNUPGHOME
 ```
 
 The file must hold exactly one secret key, or the publisher does not start.
-Keep a backup of the key elsewhere. If you lose it, the hosts must trust a
-new key. The publisher serves the public key at `/repo/key.asc`. `/setup`
-shows its fingerprint and the commands that add it to pacman's keyring.
+Keep a backup of the key elsewhere. The publisher serves the public key at
+`/repo/key.asc`. `/setup` shows its fingerprint and the commands that add it
+to pacman's keyring.
 
-To rotate the key, replace the Secret and restart the publisher. Every
-package that is already published keeps its old signature until it is
-rebuilt, so the hosts must trust both keys until that happens.
+The key cannot be rotated in place. Builders trust only the current key, so
+databases and packages signed with the old key would fail in builds.
 
-### Things to change
+### Your overlay
 
-Use a kustomize overlay to patch these:
+Patch these in your overlay:
 
 - `PUBLISHER_BASE_URL` in `deployment.yaml`: the public URL of the repo,
   shown in `/setup`.
-- `httproute.yaml`: the Gateway in `parentRefs` and the hostname. Only
-  `/repo` and `/setup` are routed. Builders upload through the Service
-  `aur-operator-publisher`. The controller's default `CONTROLLER_PUBLISHER_URL`
-  points at that Service.
-- The size of the PVC in `pvc.yaml`. The volume holds two versions of every
-  package and the largest build that is being uploaded. Some AUR packages
-  are tens of GB. There is no limit on the size of one upload, so free space
-  on this volume is the only limit.
+- `httproute.yaml`: `parentRefs` (with `namespace` if the Gateway is in
+  another namespace) and the hostname. Only `/repo` and `/setup` are routed.
+  Builders upload through the Service `aur-operator-publisher`, which the
+  controller's default `CONTROLLER_PUBLISHER_URL` points at.
+- The size of the PVC in `pvc.yaml`. The volume holds:
+  - two versions of every package;
+  - the uploads of all running builds (`CONTROLLER_MAX_CONCURRENT_BUILDS`,
+    default 2), staged until they are published. Some AUR packages are tens
+    of GB, and there is no limit on the size of one upload;
+  - the last 10 build logs of each package;
+  - uploads of failed builds, until the hourly cleanup removes them.
 
 The PVC is `ReadWriteOnce` and mounted only by the publisher. For that
 reason the publisher runs as one replica with the `Recreate` strategy.
+
+### Build logs
+
+Build logs are not routed publicly. The log URL in a PackageBuild's status
+is a path on the publisher. To read one:
+
+```sh
+kubectl -n aur-operator port-forward svc/aur-operator-publisher 8080 &
+curl http://localhost:8080/api/v1/builds/<build>/log
+```
