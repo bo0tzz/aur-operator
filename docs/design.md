@@ -79,8 +79,14 @@ database like `core` or `extra`, so they are no longer foreign.
 The reporter sends the host's **AUR-sourced packages**. That is the union of:
 
 1. foreign packages: `pacman -Qm`;
-2. installed packages from the aur-operator repo:
-   `pacman -Sl aur-operator`, the lines marked `[installed]`.
+2. installed packages from the aur-operator repo: the names from
+   `pacman -Slq aur-operator` that are also in `pacman -Q`, each with the
+   version from `pacman -Q`. Don't take versions from `pacman -Sl`: when the
+   repo has a newer version than the one installed, that column shows the
+   repo's version (and marks the line `[installed: <local version>]`).
+
+If either command fails, the reporter sends nothing. A partial list would
+replace the full one and drop packages.
 
 Part 2 matters. Once a package is served from our repo, it is no longer
 foreign, so `pacman -Qm` stops listing it. Without part 2, a package would
@@ -209,7 +215,9 @@ spec:
 **Builds run natively, with no cross-building.** makepkg has no cross-compile
 mode. Arch Linux itself is x86_64 only, and ARM is the separate Arch Linux ARM
 project with its own repos and base image. The controller always adds
-`kubernetes.io/arch` for the profile's arch to the node selector. A cluster
+`kubernetes.io/arch` to the node selector, mapped from pacman's arch name to
+Go's (`x86_64` → `amd64`, `aarch64` → `arm64`). pacman, package metadata and
+repo paths keep pacman's name. A cluster
 without nodes of that arch can't build the profile, and its builds stay
 `Pending` with a `NoNodes` condition. ARM support (`aarch64` profiles on an
 Arch Linux ARM builder image) can come later without changing the contract.
@@ -334,7 +342,9 @@ status:
       name: znver4.some-other-pkg
   unwantedSince: null         # set when wantedBy becomes empty
   pkgnames: [paru, paru-debug]   # from .SRCINFO at `upstream.commit`
-  dependsOn: [znver4.foo]     # AUR/source dependencies, for build order
+  dependsOn:                  # AUR/source dependencies, from .SRCINFO at upstream.commit
+    - package: znver4.foo
+      requirement: foo>=2     # as written in depends/makedepends/checkdepends
   upstream:                   # latest seen in the source
     commit: 0123abcd...
     version: 2.0.4-1
@@ -366,10 +376,15 @@ Rules for the controller:
   grace period (default 14 days) it deletes the Package and asks the publisher
   to drop its files from the repo. If it is wanted again before then, the
   controller clears `unwantedSince`.
-- A build is **due** when `upstream` differs from `published` (version,
-  commit, or for VCS packages `vcsRef`), no build for that state is running,
-  every `dependsOn` Package is published, and the review gate allows the
-  commit.
+- The **upstream state** is `(commit, version, vcsRef)`, with `vcsRef`
+  empty for non-VCS packages. A build is **due** when the upstream state
+  differs from the published one, no build for that state is running, every
+  `dependsOn` requirement is met by what the repo publishes now, and the
+  review gate allows the commit. A requirement is met by the published
+  package's version or one of its `provides`, compared the way pacman does
+  (alpm's `vercmp`). So if `bar` starts to need `foo>=2` and the repo still
+  has `foo 1`, `bar` waits for `foo 2` to be published. It doesn't wait for
+  just any `foo` build.
 - At most `maxConcurrentBuilds` builds run at once (operator setting,
   default 2). Builds over the limit are not created yet; due Packages queue
   in dependency order, oldest first. Without a limit, a new host's first
@@ -377,7 +392,9 @@ Rules for the controller:
   then fill every node, or leave most pods `Pending` with no order between
   them.
 - Failed builds retry with backoff (default: 3 tries per upstream state).
-  After that the Package waits for a new upstream commit.
+  After that the Package waits for the upstream state to change: a new
+  commit, or for VCS packages a new `vcsRef`. A change resets the count. The
+  `BuildFailed` message names the state that failed.
 
 **Failures must be visible**, not only retried. A failing Package shows up in
 four places:
@@ -511,11 +528,23 @@ podman run --env-file build.env -v ./config:/config:ro ghcr.io/bo0tzz/aur-operat
    `.SRCINFO` with pacman, using `/config/pacman.conf`.
 3. Drop to an unprivileged `builder` user (`setpriv`, clearing all
    capabilities) and run `makepkg --noconfirm`. There is no `-s`, because
-   the dependencies are already installed. The PKGBUILD's code only ever
+   the dependencies are already installed. The PKGBUILD being built only
    runs in this step.
 4. Upload the result (below).
 
 It never signs anything. Its only credential is its upload token.
+
+**Trust boundary.** In step 2, the install scriptlets and alpm hooks of AUR
+dependencies (packages we built ourselves) run as root in the pod. That's
+deliberate, and suppressing them would add nothing. A build already trusts
+its dependencies completely: it links against their libraries and runs their
+binaries as the build user. So a malicious dependency can taint the dependent
+package's output whether or not its scriptlet runs. Root in the pod can reach
+no more than that: it is confined by the user namespace, and the pod's only
+credential is an upload identity for this one build, whose output the
+publisher checks (see [Publisher](#4-publisher)). Two things keep a bad
+package from spreading further: the review gate (a separate item), and the
+publisher's check that a build can only publish its own pkgnames.
 
 **Why one container and not a root init container.** An init container can't
 install the dependencies for the build container: each container has its own
@@ -558,15 +587,25 @@ The publisher receives builds, checks them, signs them, and serves the repo.
   PKGBUILD could upload a package named `glibc` and have it signed. VCS
   packages (`-git` and the like) set their version in `pkgver()` at build
   time, so for them the version only has to be newer than the published one.
+- **It names the files itself.** The upload's filename is ignored. The
+  publisher names each file
+  `{pkgname}-{epoch:pkgver-pkgrel}-{arch}.pkg.tar.zst` from the checked
+  `.PKGINFO`. If a file with that name already exists with a different
+  digest, it rejects the build instead of overwriting the file. The repo
+  database and the artifact records use only these names. So no upload can
+  replace another package's file at an existing URL.
 - **Signing and repo-add.** It writes a detached signature for each package,
-  then adds all of a build's packages with one `repo-add --sign --remove`, so
-  the repo never shows half a build. The repo database is signed too.
+  then adds all of a build's packages with one `repo-add --sign` (no
+  `--remove`: that would delete the old file, which pruning keeps), so the
+  repo never shows half a build. The repo database is signed too.
 - **Serving.** It serves `/repo/{profile}/{arch}/` as static files: the
   `aur-operator.db`/`.files` databases and their `.sig`, plus the packages and
   their `.sig`. The public key is at `/repo/key.asc`. Clients import it with
   `pacman-key --add` and `pacman-key --lsign-key`.
 - **Pruning.** It keeps the current and the previous file of each package, so
-  a host that has not refreshed its database yet can still download.
+  a host that has not refreshed its database yet can still download. Older
+  files and their `.sig` are deleted after each publish, separately from
+  `repo-add`.
 - **Logs.** It keeps build logs at `/api/v1/builds/{build}/log`: the last 10
   per Package, including those of deleted PackageBuilds.
 - It records the result in the PackageBuild's status (`artifacts`, `phase`)
@@ -594,9 +633,15 @@ what exists.
   like Flux's `Artifact`. They are in `PackageBuild.status.artifacts` and
   `Package.status.published.artifacts`. The URL is relative to the
   publisher's public base URL.
-- **The CRDs are not the source of truth for the repo.** If they and the
-  disk disagree (a restore, a lost PVC), the publisher rebuilds its
-  databases from the files and the controller rebuilds whatever is missing.
+- **The disk is the source of truth for the repo, not the CRDs.** At
+  startup, and every hour, the publisher checks each Package's
+  `status.published.artifacts` against the disk (that the file exists and
+  its digest matches). For a Package with a missing or changed file, it
+  clears `status.published` and sets an `ArtifactMissing` condition. The
+  upstream state then differs from the empty published state, so a build
+  becomes due under the normal rule. After a lost PVC, the publisher first
+  creates empty repo databases, and everything is rebuilt in dependency
+  order.
 - **Object storage** (S3) can be added as a second backend later: the
   publisher would answer package downloads with a redirect, as the pin
   proxy will. Nothing in the contracts changes. A single PVC is enough for
@@ -608,7 +653,7 @@ what exists.
 |---|---|
 | Host reporter → intake | Bearer token per host. Intake stores only token hashes, in a Secret, and binds each token to one host name |
 | Host pacman → repo | None needed for reads: packages and databases are signed. Put it behind your ingress auth if you like; pacman supports `https://user:pass@…` in `Server` |
-| Builder pod → publisher | A projected service account token, audience `aur-operator-publisher`, valid 1 hour, bound to the pod. The publisher sends it in a `TokenReview`. The response names the pod (`authentication.kubernetes.io/pod-name` and `pod-uid` in `user.extra`). The publisher looks up the pod and follows its ownerReference to the Job and the PackageBuild. The pod must be the Job's newest pod and the build must be `Running`. No secret is minted or stored, and the token dies with the pod |
+| Builder pod → publisher | A projected service account token, audience `aur-operator-publisher`, valid 1 hour, bound to the pod. The publisher sends it in a `TokenReview` with `spec.audiences: [aur-operator-publisher]` (without that, the API server checks for its own audience and rejects the token). It accepts only `status.authenticated: true` with `aur-operator-publisher` in `status.audiences`. The response names the pod (`authentication.kubernetes.io/pod-name` and `pod-uid` in `user.extra`). The publisher looks up the pod and follows its ownerReference to the Job and the PackageBuild. The pod must be the Job's newest pod and the build must be `Running`. No secret is minted or stored, and the token dies with the pod |
 | Controller, publisher → Kubernetes API | Their own service account with RBAC: the CRDs, Jobs, Pods (read), Events, and `tokenreviews` create |
 | Builder pod → Kubernetes API | None: `automountServiceAccountToken: false`, and the builder service account has no RBAC |
 | Controller ↔ publisher | The same process in the MVP. If they are split later, the same `TokenReview` scheme with service accounts |
