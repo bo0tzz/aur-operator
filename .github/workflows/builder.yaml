@@ -1,0 +1,37 @@
+name: builder image
+
+on:
+  push:
+    branches: ["**"]
+    paths: ["images/builder/**", ".github/workflows/builder.yaml"]
+  pull_request:
+    paths: ["images/builder/**", ".github/workflows/builder.yaml"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: shellcheck images/builder/build.sh images/builder/test/run.sh
+      # Plain podman, as the builder contract says.
+      - run: images/builder/test/run.sh
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/aur-operator-builder
+    steps:
+      - uses: actions/checkout@v7
+      - run: podman build -t "$IMAGE:latest" -t "$IMAGE:sha-${GITHUB_SHA::12}" images/builder
+      - run: podman login ghcr.io -u "${{ github.actor }}" --password-stdin <<<"${{ secrets.GITHUB_TOKEN }}"
+      - run: |
+          podman push "$IMAGE:latest"
+          podman push "$IMAGE:sha-${GITHUB_SHA::12}"
