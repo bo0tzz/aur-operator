@@ -355,14 +355,8 @@ fn own(dir: &str, log: &Log) -> Result<()> {
 /// there is replaced, not written through, and a failed copy keeps the old file.
 fn write_out(src: &Path, name: &str) -> Result<()> {
     let dest = Path::new(OUT).join(name);
-    let tmp = Path::new(OUT).join(format!(".{name}.{}.tmp", std::process::id()));
-    let _ = fs::remove_file(&tmp);
-    let written = File::options()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut out| std::io::copy(&mut File::open(src)?, &mut out))
-        .and_then(|_| fs::rename(&tmp, &dest));
+    let (tmp, mut out) = create_temp().with_context(|| format!("creating a temporary file in {OUT}"))?;
+    let written = std::io::copy(&mut File::open(src)?, &mut out).and_then(|_| fs::rename(&tmp, &dest));
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -370,10 +364,29 @@ fn write_out(src: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// A new file in /out with a short name no other run uses.
+fn create_temp() -> std::io::Result<(PathBuf, File)> {
+    use std::hash::{BuildHasher, RandomState};
+    loop {
+        let tmp = Path::new(OUT).join(format!(
+            ".tmp-{:016x}",
+            RandomState::new().hash_one(std::time::SystemTime::now())
+        ));
+        match File::options().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// The publisher names files itself, so this only keeps a name to one safe
 /// path segment.
 fn check_filename(name: &str) -> Result<()> {
-    if name.is_empty() || name.starts_with('.') || !name.bytes().all(|c| c.is_ascii_graphic() && c != b'/') {
+    if name.is_empty()
+        || name.starts_with('.')
+        || !name.bytes().all(|c| c.is_ascii_graphic() && c != b'/' && c != b'\\')
+    {
         bail!("unexpected package filename {name:?}");
     }
     Ok(())
@@ -485,7 +498,13 @@ mod tests {
     fn package_filenames() {
         check_filename("qt6-base-1:6.5+2-1-x86_64.pkg.tar.zst").unwrap();
         check_filename("foo-1.0#rc1-1-any.pkg.tar.zst").unwrap();
-        for bad in ["../x.pkg.tar.zst", "a b.pkg.tar.zst", "a\n.pkg.tar.zst", ".pkg.tar.zst"] {
+        for bad in [
+            "../x.pkg.tar.zst",
+            "a\\b.pkg.tar.zst",
+            "a b.pkg.tar.zst",
+            "a\n.pkg.tar.zst",
+            ".pkg.tar.zst",
+        ] {
             assert!(check_filename(bad).is_err(), "{bad:?}");
         }
     }
