@@ -1,4 +1,5 @@
-# Builders reach /api through the Service, so only the host-facing paths are routed.
+# Builders reach the publisher's /api through its Service, so only the host-facing paths are routed.
+# Hosts send reports to the URL /setup prints, so intake shares this hostname.
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -21,3 +22,10 @@ spec:
       backendRefs:
         - name: aur-operator-publisher
           port: 8080
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api/v1/reports
+      backendRefs:
+        - name: aur-operator-intake
+          port: 8081

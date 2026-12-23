@@ -56,7 +56,9 @@ Patch these in your overlay:
 - `PUBLISHER_BASE_URL` in `deployment.yaml`: the public URL of the repo,
   shown in `/setup`.
 - `httproute.yaml`: `parentRefs` (with `namespace` if the Gateway is in
-  another namespace) and the hostname. Only `/repo` and `/setup` are routed.
+  another namespace) and the hostname. It routes `/repo` and `/setup` to the
+  publisher and `/api/v1/reports` to intake, the server URL that `/setup`
+  gives hosts.
   Builders upload through the Service `aur-operator-publisher`, which the
   controller's default `CONTROLLER_PUBLISHER_URL` points at.
 - The size of the PVC in `pvc.yaml`. The volume holds:
