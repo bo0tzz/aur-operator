@@ -219,6 +219,7 @@ spec:
                         the value should be empty, otherwise just a regular string.
                       type: string
                   type: object
+                maxItems: 32
                 type: array
                 x-kubernetes-validations:
                 - message: a toleration with operator Exists must not set a value

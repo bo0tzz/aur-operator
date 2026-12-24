@@ -37,6 +37,7 @@ pub struct BuildProfileSpec {
     pub node_selector: BTreeMap<String, String>,
     /// Tolerations for the build pods.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 32))]
     #[x_kube(validation = Rule::new("self.all(t, !has(t.operator) || t.operator != 'Exists' || !has(t.value) || size(t.value) == 0)").message("a toleration with operator Exists must not set a value"))]
     pub tolerations: Vec<Toleration>,
     /// The PriorityClass of the build pods.
