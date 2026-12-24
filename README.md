@@ -9,8 +9,8 @@ Kubernetes controller builds them in pods and keeps them up to date. The publish
 as a pacman repository.
 
 - Each build profile (target and compiler flags) gets its own repo.
-- Only the publisher holds the signing key. It signs packages after the build
-  pod is done, so a malicious PKGBUILD never sees the key.
+- Only the publisher holds the signing key. It signs the packages a build
+  uploads, so a malicious PKGBUILD never sees the key.
 - Your own or patched PKGBUILDs can come from a git repo and take priority over
   the AUR.
 
@@ -94,7 +94,8 @@ spec:
 
 ## Adding a machine
 
-Open `https://aur.example.com/pacman/setup?profile=x86-64` and follow it. In
+Open `https://aur.example.com/pacman/setup?profile=x86-64`, with the profile
+the machine should use, and follow it. In
 short:
 
 1. Add the `[aur-operator]` section it shows to `/etc/pacman.conf`, and import
