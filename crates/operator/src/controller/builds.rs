@@ -73,7 +73,7 @@ const ERROR_LINE_MAX: usize = 300;
 /// The last error line of a log tail (makepkg's or the builder's), else its
 /// last line, cut to [`ERROR_LINE_MAX`] characters.
 fn error_line(tail: &str) -> Option<String> {
-    let lines = || tail.lines().map(str::trim).filter(|l| !l.is_empty());
+    let lines = || tail.split(['\n', '\r']).map(str::trim).filter(|l| !l.is_empty());
     let line = lines()
         .filter(|l| l.starts_with("==> ERROR:") || l.starts_with("==> aur-operator: ERROR:"))
         .last()
@@ -364,6 +364,15 @@ mod tests {
         assert_eq!(
             pod_failure(&pod(true, Some((1, tail)))).unwrap(),
             "exit code 1: ==> aur-operator: ERROR: failed while building: makepkg exited with exit status: 4"
+        );
+
+        assert_eq!(
+            pod_failure(&pod(
+                true,
+                Some((1, "Downloading 10%\rDownloading 100%\rcurl: (22) 404\n"))
+            ))
+            .unwrap(),
+            "exit code 1: curl: (22) 404"
         );
 
         let long = format!("note: {}\n", "x".repeat(400));
