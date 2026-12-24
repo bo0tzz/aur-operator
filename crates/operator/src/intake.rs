@@ -131,7 +131,14 @@ async fn handle<B: Backend>(
     let (arch, report) = match check(backend, query, body).await? {
         Ok(r) => r,
         Err(Rejection(reason, message)) => {
-            let mut status = host_obj.status.clone().unwrap_or_default();
+            let mut status = HostStatus {
+                conditions: host_obj
+                    .status
+                    .as_ref()
+                    .map(|s| s.conditions.clone())
+                    .unwrap_or_default(),
+                ..Default::default()
+            };
             set_rejected(&mut status, &host_obj, "True", reason, &message);
             write_host_status(backend, host, &status).await;
             return Ok(text(StatusCode::BAD_REQUEST, message));
@@ -301,7 +308,7 @@ pub fn token_owner(secret: &k8s_openapi::api::core::v1::Secret, hosts: &[Arc<Hos
     hosts
         .iter()
         .find(|h| h.name_any() == *name)
-        .filter(|h| owned_by(secret, h.as_ref()))
+        .filter(|h| h.metadata.deletion_timestamp.is_none() && owned_by(secret, h.as_ref()))
         .cloned()
 }
 
@@ -593,6 +600,10 @@ mod tests {
         recreated.metadata.uid = Some("uid-2".into());
         assert!(token_owner(&secret, &[Arc::new(recreated)]).is_none());
         assert!(token_owner(&secret, &[]).is_none());
+
+        let mut terminating = h.clone();
+        terminating.metadata.deletion_timestamp = Some(Time(Timestamp::now()));
+        assert!(token_owner(&secret, &[Arc::new(terminating)]).is_none());
     }
 
     #[test]

@@ -81,7 +81,7 @@ jobs:
           kubectl -n aur-operator get packageset ci
           kubectl -n aur-operator delete host ci --wait
           until_status 401
-          timeout 60 bash -c 'until ! kubectl -n aur-operator get packageset ci; do sleep 2; done'
+          timeout 60 bash -c 'until out=$(kubectl -n aur-operator get packageset ci --ignore-not-found -o name) && [[ -z $out ]]; do sleep 2; done'
       - if: failure()
         run: |
           kubectl -n aur-operator get all,pvc,events
