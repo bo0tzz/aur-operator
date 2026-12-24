@@ -99,6 +99,10 @@ pub struct PackageStatus {
     /// The latest state seen in the source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream: Option<UpstreamState>,
+    /// For an AUR Package: what the controller last read from the AUR, so it
+    /// needn't read it again after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aur: Option<AurRead>,
     /// What the repo serves now. Cleared when its files go missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published: Option<Published>,
@@ -143,6 +147,18 @@ pub struct UpstreamState {
     /// For VCS packages: the upstream ref from `git ls-remote`. Empty otherwise.
     #[serde(default)]
     pub vcs_ref: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AurRead {
+    /// The pkgbase's `LastModified` in the AUR RPC when `commit` was read.
+    pub last_modified: i64,
+    /// The AUR repo's HEAD.
+    pub commit: String,
+    pub checked_at: Time,
+    /// `.SRCINFO` at `commit`.
+    pub srcinfo: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

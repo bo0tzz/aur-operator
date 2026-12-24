@@ -94,6 +94,35 @@ spec:
           status:
             nullable: true
             properties:
+              aur:
+                description: |-
+                  For an AUR Package: what the controller last read from the AUR, so it
+                  needn't read it again after a restart.
+                nullable: true
+                properties:
+                  checkedAt:
+                    description: >-
+                      Time is a wrapper around time.Time which supports correct marshaling to YAML
+                      and JSON.  Wrappers are provided for many of the factory methods that the time
+                      package offers.
+                    format: date-time
+                    type: string
+                  commit:
+                    description: The AUR repo's HEAD.
+                    type: string
+                  lastModified:
+                    description: The pkgbase's `LastModified` in the AUR RPC when `commit` was read.
+                    format: int64
+                    type: integer
+                  srcinfo:
+                    description: "`.SRCINFO` at `commit`."
+                    type: string
+                required:
+                - checkedAt
+                - commit
+                - lastModified
+                - srcinfo
+                type: object
               conditions:
                 description: "`Ready`, `Building`, `BuildFailed`, `Blocked`, `ArtifactMissing`."
                 items:

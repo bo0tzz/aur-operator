@@ -9,13 +9,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Context;
 use aur_operator_api::crd::{
-    BuildProfile, Condition, PUBLISHER_FINALIZER, Package, PackageSet, PackageSetStatus, PackageSource, PackageSpec,
-    ResolvedPackage, Time, UnresolvedPackage, UpstreamState, WantedBy, WantedByKind, condition,
+    AurRead, BuildProfile, Condition, PUBLISHER_FINALIZER, Package, PackageSet, PackageSetStatus, PackageSource,
+    PackageSourceKind, PackageSpec, ResolvedPackage, Time, UnresolvedPackage, UpstreamState, WantedBy, WantedByKind,
+    condition,
 };
 use futures_util::{StreamExt, stream};
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
@@ -40,7 +42,7 @@ const MAX_ROUNDS: usize = 4;
 /// How many git operations run at once.
 const GIT_CONCURRENCY: usize = 8;
 /// How long an AUR base's HEAD is trusted while its `LastModified` stays the same.
-const RECHECK: Duration = Duration::from_secs(24 * 60 * 60);
+const RECHECK: SignedDuration = SignedDuration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, Debug)]
 pub struct PlannerConfig {
@@ -55,8 +57,8 @@ pub struct Planner {
     namespace: String,
     resolver: Resolver,
     config: PlannerConfig,
-    /// `.SRCINFO`s by (url, commit, path); a commit's never changes.
-    srcinfos: Mutex<HashMap<(String, String, String), Srcinfo>>,
+    /// AUR `.SRCINFO`s, as text and parsed, by (url, commit); a commit's never changes.
+    srcinfos: Mutex<HashMap<(String, String), (String, Srcinfo)>>,
     /// The last good scan of each source, used when a clone fails.
     scans: Mutex<HashMap<String, ScannedSource>>,
     aur: AurGate,
@@ -64,16 +66,18 @@ pub struct Planner {
 }
 
 /// An AUR base's HEAD as last read, and its `LastModified` then.
+#[derive(Clone)]
 struct AurHead {
-    last_modified: i64,
+    last_modified: Option<i64>,
     commit: String,
-    checked: Instant,
+    checked: Timestamp,
 }
 
 /// What the planner knows about one pkgbase in one profile.
 struct Planned {
     found: FoundBase,
     facts: Option<BaseFacts>,
+    aur: Option<AurRead>,
     vcs_ref: Option<String>,
     /// Not read because the AUR was unavailable.
     skipped: bool,
@@ -111,6 +115,7 @@ impl Planner {
         let profiles = super::usable_profiles(profiles);
         let sets = sets.state();
         let packages = packages.state();
+        self.seed_aur(&packages);
         let now = Timestamp::now();
 
         let mut desired_names = BTreeSet::new();
@@ -187,6 +192,14 @@ impl Planner {
             }
         }
         Ok(())
+    }
+
+    fn seed_aur(&self, packages: &[Arc<Package>]) {
+        seed_aur(
+            &mut self.aur_heads.lock().unwrap(),
+            &mut self.srcinfos.lock().unwrap(),
+            packages,
+        );
     }
 
     /// Scans every source. None when one fails and has no earlier scan.
@@ -430,16 +443,16 @@ impl Planner {
         let results: Vec<Planned> = stream::iter(todo)
             .map(|found| async move {
                 let mut skipped = false;
-                let facts = match self.base_facts(&found, scanned, arch).await {
-                    Ok(f) => Some(f),
+                let (facts, aur) = match self.base_facts(&found, scanned, arch).await {
+                    Ok((f, aur)) => (Some(f), aur),
                     Err(e) if e.downcast_ref::<BackingOff>().is_some() => {
                         tracing::debug!(pkgbase = found.pkgbase, "not read: {e}");
                         skipped = true;
-                        None
+                        (None, None)
                     }
                     Err(e) => {
                         tracing::warn!(pkgbase = found.pkgbase, "reading the source failed: {e:#}");
-                        None
+                        (None, None)
                     }
                 };
                 let old_ref = existing
@@ -460,6 +473,7 @@ impl Planner {
                 Planned {
                     found,
                     facts,
+                    aur,
                     vcs_ref,
                     skipped,
                 }
@@ -477,21 +491,21 @@ impl Planner {
         found: &FoundBase,
         scanned: &[ScannedSource],
         arch: aur_operator_api::Arch,
-    ) -> anyhow::Result<BaseFacts> {
+    ) -> anyhow::Result<(BaseFacts, Option<AurRead>)> {
         let vcs = is_vcs(&found.pkgbase);
         match &found.origin {
             Origin::Aur => {
                 let source = source_ref(&found.origin, &found.pkgbase, &self.config.aur_url, None);
-                let commit = self.aur_head(found, &source.url).await?;
-                let key = (source.url.clone(), commit.clone(), String::new());
+                let head = self.aur_head(found, &source.url).await?;
+                let key = (source.url.clone(), head.commit.clone());
                 let cached = self.srcinfos.lock().unwrap().get(&key).cloned();
-                let srcinfo = match cached {
+                let (text, srcinfo) = match cached {
                     Some(s) => s,
                     None => {
                         let dir = tempfile::tempdir_in(&self.config.scratch)?;
                         let text = self
                             .aur
-                            .run(git::show_file(&source.url, &commit, ".SRCINFO", dir.path()))
+                            .run(git::show_file(&source.url, &head.commit, ".SRCINFO", dir.path()))
                             .await?
                             .context("the AUR repo has no .SRCINFO")?;
                         let s: Srcinfo = text.parse().context("parsing .SRCINFO")?;
@@ -499,8 +513,8 @@ impl Planner {
                         if cache.len() > 10_000 {
                             cache.clear();
                         }
-                        cache.insert(key, s.clone());
-                        s
+                        cache.insert(key, (text.clone(), s.clone()));
+                        (text, s)
                     }
                 };
                 anyhow::ensure!(
@@ -508,7 +522,13 @@ impl Planner {
                     ".SRCINFO names pkgbase {}",
                     srcinfo.base.pkgbase
                 );
-                Ok(BaseFacts::new(source, commit, &srcinfo, arch, vcs))
+                let read = head.last_modified.map(|last_modified| AurRead {
+                    last_modified,
+                    commit: head.commit.clone(),
+                    checked_at: Time(head.checked),
+                    srcinfo: text,
+                });
+                Ok((BaseFacts::new(source, head.commit, &srcinfo, arch, vcs), read))
             }
             Origin::Source { source, path } => {
                 let scan = scanned
@@ -530,36 +550,29 @@ impl Planner {
                     &self.config.aur_url,
                     Some(&scan.spec.url),
                 );
-                Ok(BaseFacts::new(
-                    source_ref,
-                    scan.commit.clone(),
-                    &found_pkgbuild.srcinfo,
-                    arch,
-                    vcs,
-                ))
+                let facts = BaseFacts::new(source_ref, scan.commit.clone(), &found_pkgbuild.srcinfo, arch, vcs);
+                Ok((facts, None))
             }
         }
     }
 
     /// The commit at an AUR base's HEAD. Asks the AUR only when the RPC's
     /// `LastModified` changed since the last read, or that read is old.
-    async fn aur_head(&self, found: &FoundBase, url: &str) -> anyhow::Result<String> {
-        let now = Instant::now();
-        if let Some(commit) = known_head(&self.aur_heads.lock().unwrap(), found, now) {
-            return Ok(commit);
+    async fn aur_head(&self, found: &FoundBase, url: &str) -> anyhow::Result<AurHead> {
+        if let Some(head) = known_head(&self.aur_heads.lock().unwrap(), found, Timestamp::now()) {
+            return Ok(head);
         }
         let commit = self.aur.run(git::ls_remote(url, "HEAD")).await?;
-        if let Some(last_modified) = found.last_modified {
-            self.aur_heads.lock().unwrap().insert(
-                found.pkgbase.clone(),
-                AurHead {
-                    last_modified,
-                    commit: commit.clone(),
-                    checked: now,
-                },
-            );
-        }
-        Ok(commit)
+        let head = AurHead {
+            last_modified: found.last_modified,
+            commit,
+            checked: Timestamp::now(),
+        };
+        self.aur_heads
+            .lock()
+            .unwrap()
+            .insert(found.pkgbase.clone(), head.clone());
+        Ok(head)
     }
 
     async fn write_package(
@@ -589,6 +602,7 @@ impl Planner {
                 version: f.version.clone(),
                 vcs_ref: planned.vcs_ref.clone().unwrap_or_default(),
             });
+            status.aur = planned.aur.clone();
             status.depends_on = depends_on;
             status.unresolved_depends = unresolved;
             status.observed_generation = applied.metadata.generation;
@@ -664,10 +678,48 @@ async fn vcs_ref(facts: &BaseFacts) -> anyhow::Result<String> {
     Ok(refs.join(","))
 }
 
-fn known_head(heads: &HashMap<String, AurHead>, found: &FoundBase, now: Instant) -> Option<String> {
+/// Fills the AUR caches from the Packages' `status.aur`, keeping the newest
+/// read of each base, so a new process doesn't read the AUR all over again.
+fn seed_aur(
+    heads: &mut HashMap<String, AurHead>,
+    srcinfos: &mut HashMap<(String, String), (String, Srcinfo)>,
+    packages: &[Arc<Package>],
+) {
+    for package in packages {
+        let Some(read) = package.status.as_ref().and_then(|s| s.aur.as_ref()) else {
+            continue;
+        };
+        if package.spec.source.kind != PackageSourceKind::Aur {
+            continue;
+        }
+        let newer = heads
+            .get(&package.spec.pkgbase)
+            .is_none_or(|h| h.checked < read.checked_at.0);
+        if newer {
+            heads.insert(
+                package.spec.pkgbase.clone(),
+                AurHead {
+                    last_modified: Some(read.last_modified),
+                    commit: read.commit.clone(),
+                    checked: read.checked_at.0,
+                },
+            );
+        }
+        let key = (package.spec.source.url.clone(), read.commit.clone());
+        if !srcinfos.contains_key(&key)
+            && let Ok(parsed) = read.srcinfo.parse::<Srcinfo>()
+        {
+            srcinfos.insert(key, (read.srcinfo.clone(), parsed));
+        }
+    }
+}
+
+fn known_head(heads: &HashMap<String, AurHead>, found: &FoundBase, now: Timestamp) -> Option<AurHead> {
     let head = heads.get(&found.pkgbase)?;
-    (found.last_modified == Some(head.last_modified) && now.duration_since(head.checked) < RECHECK)
-        .then(|| head.commit.clone())
+    (found.last_modified.is_some()
+        && found.last_modified == head.last_modified
+        && now.duration_since(head.checked) < RECHECK)
+        .then(|| head.clone())
 }
 
 fn ready(set: &PackageSet, ok: bool, reason: &str, message: String) -> Condition {
@@ -789,25 +841,65 @@ mod tests {
     }
     #[test]
     fn trusts_a_known_head_while_last_modified_holds() {
-        let now = Instant::now();
+        let now = Timestamp::now();
         let found = |last_modified| FoundBase {
             pkgbase: "foo".into(),
             origin: Origin::Aur,
             last_modified,
         };
+        let commit = |h: Option<AurHead>| h.map(|h| h.commit);
         let mut heads = HashMap::new();
-        assert_eq!(known_head(&heads, &found(Some(5)), now), None);
+        assert_eq!(commit(known_head(&heads, &found(Some(5)), now)), None);
         heads.insert(
             "foo".to_owned(),
             AurHead {
-                last_modified: 5,
+                last_modified: Some(5),
                 commit: "a".repeat(40),
                 checked: now,
             },
         );
-        assert_eq!(known_head(&heads, &found(Some(5)), now), Some("a".repeat(40)));
-        assert_eq!(known_head(&heads, &found(Some(6)), now), None);
-        assert_eq!(known_head(&heads, &found(None), now), None);
-        assert_eq!(known_head(&heads, &found(Some(5)), now + RECHECK), None);
+        assert_eq!(commit(known_head(&heads, &found(Some(5)), now)), Some("a".repeat(40)));
+        assert_eq!(commit(known_head(&heads, &found(Some(6)), now)), None);
+        assert_eq!(commit(known_head(&heads, &found(None), now)), None);
+        assert_eq!(commit(known_head(&heads, &found(Some(5)), now + RECHECK)), None);
+    }
+
+    #[test]
+    fn seeds_the_aur_caches_from_the_newest_read() {
+        let srcinfo = "pkgbase = foo\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\npkgname = foo\n";
+        let with_read = |profile: &str, commit: &str, at: &str| {
+            let mut p = package("foo", Some(state(commit, "1-1")), None);
+            p.spec.profile = profile.into();
+            p.status.as_mut().unwrap().aur = Some(AurRead {
+                last_modified: 5,
+                commit: commit.into(),
+                checked_at: Time(at.parse().unwrap()),
+                srcinfo: srcinfo.into(),
+            });
+            Arc::new(p)
+        };
+        let packages = [
+            with_read("a", &"a".repeat(40), "2026-12-24T10:00:00Z"),
+            with_read("b", &"b".repeat(40), "2026-12-24T12:00:00Z"),
+            with_read("c", &"c".repeat(40), "2026-12-24T11:00:00Z"),
+            Arc::new(package("bar", Some(state("d", "1-1")), None)),
+        ];
+        let mut heads = HashMap::new();
+        let mut srcinfos = HashMap::new();
+        seed_aur(&mut heads, &mut srcinfos, &packages);
+
+        let found = FoundBase {
+            pkgbase: "foo".into(),
+            origin: Origin::Aur,
+            last_modified: Some(5),
+        };
+        let now: Timestamp = "2026-12-24T13:00:00Z".parse().unwrap();
+        let head = known_head(&heads, &found, now).unwrap();
+        assert_eq!(head.commit, "b".repeat(40));
+        assert!(!heads.contains_key("bar"));
+        let url = "https://aur.archlinux.org/foo.git".to_owned();
+        let (text, parsed) = &srcinfos[&(url, "b".repeat(40))];
+        assert_eq!(text, srcinfo);
+        assert_eq!(parsed.base.pkgbase, "foo");
     }
 }
