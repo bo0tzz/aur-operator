@@ -365,9 +365,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             is_new.push(new);
         }
 
-        self.set_finalizer(&spec.package, true)
-            .await
-            .context("adding the publisher's finalizer")?;
+        self.hold_package(&spec.package).await?;
         let targets: Vec<PathBuf> = checked.iter().map(|c| dir.join(&c.file)).collect();
         let result: Result<(), PublishError> = async {
             self.install(&checked, &targets, &is_new).await?;
@@ -542,19 +540,43 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         anyhow::bail!("package {name} kept changing")
     }
 
-    async fn set_finalizer(&self, name: &str, present: bool) -> anyhow::Result<()> {
+    /// Adds the publisher's finalizer, unless the Package is gone or being
+    /// deleted: then nothing of it may be published.
+    async fn hold_package(&self, name: &str) -> Result<(), PublishError> {
         for _ in 0..5 {
             let Some(mut package) = self.cluster.package(name).await? else {
-                anyhow::bail!("package {name} is gone");
+                return Err(reject(format!("Package {name} is gone")));
             };
-            if has_finalizer(&package) == present {
+            if package.metadata.deletion_timestamp.is_some() {
+                return Err(reject(format!("Package {name} is being deleted")));
+            }
+            if has_finalizer(&package) {
                 return Ok(());
             }
-            let finalizers = package.metadata.finalizers.get_or_insert_default();
-            if present {
-                finalizers.push(PUBLISHER_FINALIZER.to_owned());
-            } else {
-                finalizers.retain(|f| f != PUBLISHER_FINALIZER);
+            package
+                .metadata
+                .finalizers
+                .get_or_insert_default()
+                .push(PUBLISHER_FINALIZER.to_owned());
+            match self.cluster.replace_package_finalizers(&package).await {
+                Ok(()) => return Ok(()),
+                Err(WriteError::Conflict) => continue,
+                Err(WriteError::Other(e)) => return Err(e.context("adding the publisher's finalizer").into()),
+            }
+        }
+        Err(anyhow::anyhow!("package {name} kept changing").into())
+    }
+
+    async fn release_package(&self, name: &str) -> anyhow::Result<()> {
+        for _ in 0..5 {
+            let Some(mut package) = self.cluster.package(name).await? else {
+                return Ok(());
+            };
+            if !has_finalizer(&package) {
+                return Ok(());
+            }
+            if let Some(f) = package.metadata.finalizers.as_mut() {
+                f.retain(|f| f != PUBLISHER_FINALIZER);
             }
             match self.cluster.replace_package_finalizers(&package).await {
                 Ok(()) => return Ok(()),
@@ -577,10 +599,10 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         for package in packages.iter().filter(|p| needs_finalizer_work(p)) {
             let name = package.metadata.name.as_deref().unwrap_or_default();
             let result = if package.metadata.deletion_timestamp.is_none() {
-                self.set_finalizer(name, true).await
+                self.hold_package(name).await.map_err(anyhow::Error::from)
             } else {
                 match self.drop_files(package, &packages).await {
-                    Ok(()) => self.set_finalizer(name, false).await,
+                    Ok(()) => self.release_package(name).await,
                     Err(e) => Err(e),
                 }
             };
@@ -591,27 +613,25 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         Ok(())
     }
 
-    /// `repo-remove`s the Package's pkgnames from every database of its
-    /// profile, then deletes their files and signatures. Leaves out pkgnames
-    /// another Package of the profile also has.
+    /// In each database of the Package's profile, deletes the files and
+    /// signatures of every pkgname the database lists under the Package's
+    /// pkgbase or the Package published, then `repo-remove`s those the
+    /// database lists. Files deleted first, so an interrupted run finds the
+    /// same pkgnames in the database again. Files another Package publishes stay.
     async fn drop_files(&self, package: &Package, all: &[Package]) -> anyhow::Result<()> {
         let profile = &package.spec.profile;
         if !safe_segment(profile) {
             anyhow::bail!("invalid profile name {profile:?}");
         }
-        let others: HashSet<String> = all
+        let others: HashSet<&str> = all
             .iter()
             .filter(|p| {
                 p.metadata.deletion_timestamp.is_none()
                     && p.metadata.name != package.metadata.name
                     && p.spec.profile == *profile
             })
-            .flat_map(pkgnames)
+            .flat_map(published_files)
             .collect();
-        let names: Vec<String> = pkgnames(package).into_iter().filter(|n| !others.contains(n)).collect();
-        if names.is_empty() {
-            return Ok(());
-        }
         let mut arches = match tokio::fs::read_dir(self.store.repo_root().join(profile)).await {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -621,11 +641,14 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             let Some(arch) = arch.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            self.lock.check()?;
-            self.tools
-                .repo_remove(&self.store.db_path(profile, &arch), &names)
+            let db = self.store.db_path(profile, &arch);
+            let listed = self
+                .tools
+                .db_pkgnames(&db, &package.spec.pkgbase)
                 .await
-                .with_context(|| format!("removing {} from the {profile}/{arch} database", names.join(", ")))?;
+                .with_context(|| format!("reading the {profile}/{arch} database"))?;
+            let mut names: BTreeSet<&str> = listed.iter().map(String::as_str).collect();
+            names.extend(published_files(package).filter_map(|f| split_file_name(f).map(|(n, _)| n)));
             let dir = self.store.repo_dir(profile, &arch);
             let mut files = tokio::fs::read_dir(&dir).await?;
             let mut deleted = Vec::new();
@@ -633,19 +656,30 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                 let Some(file) = e.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
-                if split_file_name(&file).is_some_and(|(n, _)| names.iter().any(|m| m == n)) {
-                    self.lock.check()?;
-                    remove_if_exists(&e.path()).await?;
-                    self.lock.check()?;
-                    remove_if_exists(&sig_path(&e.path())).await?;
-                    deleted.push(file);
+                let package_file = file.strip_suffix(".sig").unwrap_or(&file);
+                if others.contains(package_file)
+                    || !split_file_name(package_file).is_some_and(|(n, _)| names.contains(n))
+                {
+                    continue;
                 }
+                self.lock.check()?;
+                remove_if_exists(&e.path()).await?;
+                deleted.push(file);
             }
+            if !listed.is_empty() {
+                self.lock.check()?;
+                self.tools
+                    .repo_remove(&db, &listed)
+                    .await
+                    .with_context(|| format!("removing {} from the {profile}/{arch} database", listed.join(", ")))?;
+            }
+            deleted.sort();
             tracing::info!(
                 package = package.metadata.name,
                 profile,
                 arch,
                 ?deleted,
+                removed = ?listed,
                 "dropped a deleted Package from the repo"
             );
         }
@@ -823,17 +857,13 @@ fn needs_finalizer_work(package: &Package) -> bool {
     }
 }
 
-/// The Package's pkgnames from `.SRCINFO` and from its published files.
-fn pkgnames(package: &Package) -> BTreeSet<String> {
-    let Some(status) = &package.status else {
-        return BTreeSet::new();
-    };
-    let published = status
-        .published
+fn published_files(package: &Package) -> impl Iterator<Item = &str> {
+    package
+        .status
         .iter()
+        .flat_map(|s| &s.published)
         .flat_map(|p| &p.artifacts)
-        .filter_map(|a| split_file_name(&a.file).map(|(n, _)| n.to_owned()));
-    status.pkgnames.iter().cloned().chain(published).collect()
+        .map(|a| a.file.as_str())
 }
 
 fn build_name(build: &PackageBuild) -> &str {

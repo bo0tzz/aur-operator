@@ -1,7 +1,6 @@
 //! The external tools: `gpg` for detached signatures and `repo-add` for the
 //! signed repo database. The publisher is the only place the signing key lives.
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -17,8 +16,9 @@ pub trait RepoTools: Send + Sync + 'static {
     /// `repo-add --sign` of `packages` to `db`, in one call, without
     /// `--remove`. With no packages it creates an empty database if there is none.
     fn repo_add(&self, db: &Path, packages: &[PathBuf]) -> impl Future<Output = anyhow::Result<()>> + Send;
-    /// `repo-remove --sign` of those of `pkgnames` that `db` lists, in one
-    /// call. Does nothing when it lists none of them or doesn't exist.
+    /// The pkgnames `db` lists with this pkgbase; none if it doesn't exist.
+    fn db_pkgnames(&self, db: &Path, pkgbase: &str) -> impl Future<Output = anyhow::Result<Vec<String>>> + Send;
+    /// `repo-remove --sign` of `pkgnames`, in one call. `db` must list each of them.
     fn repo_remove(&self, db: &Path, pkgnames: &[String]) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
@@ -132,14 +132,37 @@ fn secret_key_fingerprints(listing: &str) -> Vec<String> {
     out
 }
 
-/// The pkgnames in a `bsdtar -tf` listing of a repo database, whose entries
-/// are `{pkgname}-{pkgver}-{pkgrel}/` and files in them.
-fn db_pkgnames(listing: &str) -> HashSet<&str> {
-    listing
-        .lines()
-        .filter_map(|l| l.split('/').next())
-        .filter_map(|dir| dir.rsplitn(3, '-').nth(2))
-        .collect()
+/// `(pkgname, pkgbase)` of each entry in the concatenated `desc` files of a
+/// repo database. Each `desc` starts with `%FILENAME%`.
+fn desc_entries(descs: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut name: Option<String> = None;
+    let mut base: Option<String> = None;
+    let mut field = "";
+    let mut flush = |name: &mut Option<String>, base: &mut Option<String>| {
+        if let Some(n) = name.take() {
+            let b = base.take().unwrap_or_else(|| n.clone());
+            out.push((n, b));
+        }
+        *base = None;
+    };
+    for line in descs.lines() {
+        if line == "%FILENAME%" {
+            flush(&mut name, &mut base);
+        }
+        if line.len() > 1 && line.starts_with('%') && line.ends_with('%') {
+            field = line;
+            continue;
+        }
+        match field {
+            "%NAME%" if !line.is_empty() => name = Some(line.to_owned()),
+            "%BASE%" if !line.is_empty() => base = Some(line.to_owned()),
+            _ => {}
+        }
+        field = "";
+    }
+    flush(&mut name, &mut base);
+    out
 }
 
 impl RepoTools for Gpg {
@@ -181,29 +204,31 @@ impl RepoTools for Gpg {
         Ok(())
     }
 
-    async fn repo_remove(&self, db: &Path, pkgnames: &[String]) -> anyhow::Result<()> {
+    async fn db_pkgnames(&self, db: &Path, pkgbase: &str) -> anyhow::Result<Vec<String>> {
         if !tokio::fs::try_exists(db).await? {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let out = Command::new("bsdtar")
-            .arg("-tf")
+            .arg("-xOf")
             .arg(db)
+            .arg("*/desc")
             .output()
             .await
             .context("running bsdtar")?;
-        let out = check("bsdtar -tf", out)?;
-        let listing = String::from_utf8_lossy(&out.stdout);
-        let listed = db_pkgnames(&listing);
-        let remove: Vec<&String> = pkgnames.iter().filter(|n| listed.contains(n.as_str())).collect();
-        // repo-remove fails when it removes nothing.
-        if remove.is_empty() {
-            return Ok(());
-        }
+        let out = check("bsdtar -xOf", out)?;
+        Ok(desc_entries(&String::from_utf8_lossy(&out.stdout))
+            .into_iter()
+            .filter(|(_, base)| base == pkgbase)
+            .map(|(name, _)| name)
+            .collect())
+    }
+
+    async fn repo_remove(&self, db: &Path, pkgnames: &[String]) -> anyhow::Result<()> {
         let out = Command::new("repo-remove")
             .env("GNUPGHOME", self.home.path())
             .args(["--sign", "--key", &self.fingerprint, "--nocolor"])
             .arg(db)
-            .args(remove)
+            .args(pkgnames)
             .output()
             .await
             .context("running repo-remove")?;
@@ -216,7 +241,10 @@ impl RepoTools for Gpg {
 pub mod fake {
     use std::sync::Mutex;
 
+    use std::collections::BTreeMap;
+
     use super::*;
+    use crate::publisher::pkginfo::PkgInfo;
 
     /// Writes placeholder signatures and databases, and records repo-add and
     /// repo-remove calls.
@@ -226,6 +254,8 @@ pub mod fake {
         pub fail_repo_add: Mutex<bool>,
         pub repo_removes: Mutex<Vec<(PathBuf, Vec<String>)>>,
         pub fail_repo_remove: Mutex<bool>,
+        /// What each database lists: (database, pkgname) → pkgbase.
+        pub entries: Mutex<BTreeMap<(PathBuf, String), String>>,
     }
 
     impl RepoTools for FakeTools {
@@ -239,20 +269,42 @@ pub mod fake {
                 bail!("repo-add failed");
             }
             self.repo_adds.lock().unwrap().push((db.to_owned(), packages.to_vec()));
+            for p in packages {
+                let info = PkgInfo::read(p)?;
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .insert((db.to_owned(), info.pkgname), info.pkgbase);
+            }
             tokio::fs::write(db, b"db").await?;
             Ok(())
+        }
+
+        async fn db_pkgnames(&self, db: &Path, pkgbase: &str) -> anyhow::Result<Vec<String>> {
+            Ok(self
+                .entries
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((d, _), base)| d == db && *base == pkgbase)
+                .map(|((_, name), _)| name.clone())
+                .collect())
         }
 
         async fn repo_remove(&self, db: &Path, pkgnames: &[String]) -> anyhow::Result<()> {
             if *self.fail_repo_remove.lock().unwrap() {
                 bail!("repo-remove failed");
             }
-            if tokio::fs::try_exists(db).await? {
-                self.repo_removes
-                    .lock()
-                    .unwrap()
-                    .push((db.to_owned(), pkgnames.to_vec()));
+            let mut entries = self.entries.lock().unwrap();
+            for name in pkgnames {
+                if entries.remove(&(db.to_owned(), name.clone())).is_none() {
+                    bail!("{name} is not in {}", db.display());
+                }
             }
+            self.repo_removes
+                .lock()
+                .unwrap()
+                .push((db.to_owned(), pkgnames.to_vec()));
             Ok(())
         }
     }
@@ -277,8 +329,17 @@ mod tests {
     }
 
     #[test]
-    fn finds_pkgnames_in_a_db_listing() {
-        let listing = "paru-2.0.4-1/\nparu-2.0.4-1/desc\nparu-debug-1:2.0.4-1/\nparu-debug-1:2.0.4-1/desc\n";
-        assert_eq!(db_pkgnames(listing), HashSet::from(["paru", "paru-debug"]));
+    fn reads_names_and_bases_from_desc_files() {
+        let descs = "%FILENAME%\nparu-2.0.4-1-x86_64.pkg.tar.zst\n\n%NAME%\nparu\n\n%BASE%\nparu\n\n%VERSION%\n2.0.4-1\n\n\
+                     %FILENAME%\nparu-debug-2.0.4-1-x86_64.pkg.tar.zst\n\n%NAME%\nparu-debug\n\n%BASE%\nparu\n\n\
+                     %FILENAME%\nyay-12-1-x86_64.pkg.tar.zst\n\n%NAME%\nyay\n\n";
+        assert_eq!(
+            desc_entries(descs),
+            [
+                ("paru".to_owned(), "paru".to_owned()),
+                ("paru-debug".to_owned(), "paru".to_owned()),
+                ("yay".to_owned(), "yay".to_owned()),
+            ]
+        );
     }
 }

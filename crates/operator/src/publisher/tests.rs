@@ -754,18 +754,39 @@ async fn drops_a_deleted_package_from_the_repo() {
 }
 
 #[tokio::test]
-async fn keeps_pkgnames_another_package_has() {
+async fn drops_a_split_package_a_later_build_left_out() {
     let e = env();
     publish_paru(&e).await;
-    let mut other = package("znver4.paru-bin", "paru-bin");
-    other.status.as_mut().unwrap().pkgnames = vec!["paru-debug".into()];
-    e.p.cluster.packages.lock().unwrap().push(other);
+    let name = e.add_paru_build(8, "2.0.5-1");
+    let up = e.uploader(&name, &format!("{name}-a")).await;
+    e.upload(&up, "a", &pkginfo("paru", "paru", "2.0.5-1", "x86_64")).await;
+    e.p.finish(&up, succeeded(&["a"])).await.unwrap();
 
     e.p.cluster.delete_package("znver4.paru");
     e.p.drop_deleted().await.unwrap();
 
     let removes = e.p.tools.repo_removes.lock().unwrap().clone();
-    assert_eq!(removes[0].1, ["paru"]);
+    assert_eq!(removes[0].1, ["paru", "paru-debug"]);
+    assert!(repo_files(&e).is_empty(), "{:?}", repo_files(&e));
+}
+
+#[tokio::test]
+async fn keeps_files_another_package_publishes() {
+    let e = env();
+    publish_paru(&e).await;
+    let mut other = package("znver4.paru-bin", "paru-bin");
+    let debug = e.package("znver4.paru").status.unwrap().published.unwrap().artifacts[1].clone();
+    other.status.as_mut().unwrap().published = Some(Published {
+        state: UpstreamState::default(),
+        build: "znver4.paru-bin.1".into(),
+        at: Time(Timestamp::now()),
+        artifacts: vec![debug],
+    });
+    e.p.cluster.packages.lock().unwrap().push(other);
+
+    e.p.cluster.delete_package("znver4.paru");
+    e.p.drop_deleted().await.unwrap();
+
     assert_eq!(
         repo_files(&e),
         [
@@ -776,19 +797,34 @@ async fn keeps_pkgnames_another_package_has() {
 }
 
 #[tokio::test]
-async fn a_failed_repo_remove_keeps_the_package_and_its_files() {
+async fn an_interrupted_drop_is_finished_by_the_next_pass() {
     let e = env();
     publish_paru(&e).await;
+    // Left by a pass that stopped between a package and its signature.
+    std::fs::remove_file(e.repo().join("paru-2.0.4-1-x86_64.pkg.tar.zst")).unwrap();
     *e.p.tools.fail_repo_remove.lock().unwrap() = true;
     e.p.cluster.delete_package("znver4.paru");
     e.p.drop_deleted().await.unwrap();
     assert!(e.package("znver4.paru").metadata.deletion_timestamp.is_some());
-    assert_eq!(repo_files(&e).len(), 4);
+    assert!(repo_files(&e).is_empty(), "{:?}", repo_files(&e));
 
     *e.p.tools.fail_repo_remove.lock().unwrap() = false;
     e.p.drop_deleted().await.unwrap();
     assert!(e.p.cluster.package("znver4.paru").await.unwrap().is_none());
-    assert!(repo_files(&e).is_empty());
+    let removes = e.p.tools.repo_removes.lock().unwrap().clone();
+    assert_eq!(removes[0].1, ["paru", "paru-debug"]);
+}
+
+#[tokio::test]
+async fn never_holds_a_package_being_deleted() {
+    let e = env();
+    publish_paru(&e).await;
+    e.p.cluster.delete_package("znver4.paru");
+    let err = e.p.hold_package("znver4.paru").await.unwrap_err();
+    assert!(
+        matches!(err, PublishError::Rejected(ref m) if m.contains("being deleted")),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -903,7 +939,9 @@ mod real_tools {
         assert!(listing.contains("paru-2.0.4-1/desc"), "{listing}");
         assert!(repo.join("aur-operator.files.sig").exists());
 
-        let names = ["paru".to_owned(), "paru-debug".to_owned()];
+        let names = tools.db_pkgnames(&db, "paru").await.unwrap();
+        assert_eq!(names, ["paru"]);
+        assert!(tools.db_pkgnames(&db, "yay").await.unwrap().is_empty());
         tools.repo_remove(&db, &names).await.unwrap();
         let listing = Command::new("bsdtar").arg("-tf").arg(&db).output().unwrap();
         let listing = String::from_utf8_lossy(&listing.stdout);
@@ -913,8 +951,7 @@ mod real_tools {
             .unwrap()
             .verify(&public, &std::fs::read(&db).unwrap())
             .unwrap();
-        // Nothing left to remove: no call, so no error.
-        tools.repo_remove(&db, &names).await.unwrap();
+        assert!(tools.db_pkgnames(&db, "paru").await.unwrap().is_empty());
     }
 
     #[tokio::test]
