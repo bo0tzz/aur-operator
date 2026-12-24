@@ -32,6 +32,9 @@ capabilities:
 {{- end }}
 
 {{- define "aur-operator.scheduling" -}}
+{{- with .priorityClassName }}
+priorityClassName: {{ . }}
+{{- end }}
 {{- with .imagePullSecrets }}
 imagePullSecrets:
   {{- toYaml . | nindent 2 }}

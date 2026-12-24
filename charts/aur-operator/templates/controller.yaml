@@ -24,7 +24,9 @@ spec:
       serviceAccountName: aur-operator-controller
       securityContext:
         {{- include "aur-operator.podSecurityContext" . | nindent 8 }}
-      {{- include "aur-operator.scheduling" (merge (dict "imagePullSecrets" .Values.imagePullSecrets) .Values.controller) | nindent 6 }}
+      {{- with include "aur-operator.scheduling" (merge (dict "imagePullSecrets" .Values.imagePullSecrets) .Values.controller) | trim }}
+      {{- . | nindent 6 }}
+      {{- end }}
       containers:
         - name: controller
           image: {{ include "aur-operator.image" . }}

@@ -35,7 +35,9 @@ spec:
       serviceAccountName: aur-operator-publisher
       securityContext:
         {{- include "aur-operator.podSecurityContext" . | nindent 8 }}
-      {{- include "aur-operator.scheduling" (merge (dict "imagePullSecrets" .Values.imagePullSecrets) .Values.publisher) | nindent 6 }}
+      {{- with include "aur-operator.scheduling" (merge (dict "imagePullSecrets" .Values.imagePullSecrets) .Values.publisher) | trim }}
+      {{- . | nindent 6 }}
+      {{- end }}
       containers:
         - name: publisher
           image: {{ include "aur-operator.image" . }}

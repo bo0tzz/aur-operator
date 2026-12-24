@@ -35,6 +35,7 @@ controller:
     limits:
       memory: 512Mi
   nodeSelector: {}
+  priorityClassName: ""
   tolerations: []
   affinity: {}
   podAnnotations: {}
@@ -56,6 +57,7 @@ publisher:
     limits:
       memory: 1Gi
   nodeSelector: {}
+  priorityClassName: ""
   tolerations: []
   affinity: {}
   podAnnotations: {}
