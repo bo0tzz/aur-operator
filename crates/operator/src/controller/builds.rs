@@ -46,15 +46,19 @@ fn newest_pod<'a>(pods: &[&'a Pod]) -> Option<&'a Pod> {
         .max_by_key(|p| (p.metadata.creation_timestamp.clone().map(|t| t.0), p.name_any()))
 }
 
-/// Why the build pod failed, in one line: its exit code and reason, or with
-/// no reason beyond `Error`, the builder's error line from its termination
-/// message (the end of its log, with `FallbackToLogsOnError`).
+/// Why the build pod failed, in one line: its exit code, its reason, and the
+/// error line of its termination message (the end of its log, with
+/// `FallbackToLogsOnError`). An OOM kill's log tail is whatever was running
+/// at the time, so it gets none.
 fn pod_failure(pod: &Pod) -> Option<String> {
     let statuses = pod.status.as_ref()?.container_statuses.as_ref()?;
     let terminated = statuses.iter().find_map(|s| s.state.as_ref()?.terminated.as_ref())?;
     let mut out = format!("exit code {}", terminated.exit_code);
-    if let Some(reason) = terminated.reason.as_deref().filter(|r| !r.is_empty() && *r != "Error") {
+    let reason = terminated.reason.as_deref().filter(|r| !r.is_empty() && *r != "Error");
+    if let Some(reason) = reason {
         out.push_str(&format!(" ({reason})"));
+    }
+    if reason == Some("OOMKilled") {
         return Some(out);
     }
     if let Some(line) = terminated.message.as_deref().and_then(error_line) {
@@ -331,7 +335,7 @@ mod tests {
                 "   Compiling czkawka_core v8.0.0\nrustc --crate-name czkawka_core --edition=2021",
             )),
         );
-        let oom_killed = |p: &mut Pod| {
+        let with_reason = |p: &mut Pod, reason: &str| {
             p.status.as_mut().unwrap().container_statuses.as_mut().unwrap()[0]
                 .state
                 .as_mut()
@@ -339,10 +343,20 @@ mod tests {
                 .terminated
                 .as_mut()
                 .unwrap()
-                .reason = Some("OOMKilled".into());
+                .reason = Some(reason.into());
         };
-        oom_killed(&mut oom);
+        with_reason(&mut oom, "OOMKilled");
         assert_eq!(pod_failure(&oom).unwrap(), "exit code 137 (OOMKilled)");
+
+        let mut start = pod(
+            true,
+            Some((128, "exec: \"/usr/local/bin/aur-operator-build\": permission denied")),
+        );
+        with_reason(&mut start, "StartError");
+        assert_eq!(
+            pod_failure(&start).unwrap(),
+            "exit code 128 (StartError): exec: \"/usr/local/bin/aur-operator-build\": permission denied"
+        );
 
         let tail = "==> ERROR: A failure occurred in build().\n    Aborting...\n\
                     ==> aur-operator: ERROR: failed while building: makepkg exited with exit status: 4\n\
