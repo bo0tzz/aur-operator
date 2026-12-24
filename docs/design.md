@@ -875,7 +875,8 @@ what exists.
   list and no Package's `published` names, in `artifacts` or in
   `previousFiles` (the files pruning kept). For a publication recorded
   before `previousFiles` existed, it also keeps the files of its pkgnames
-  that are older than its artifacts. Otherwise a file left by an
+  that are older than its artifacts (if that publication was a downgrade,
+  the newer file pruning kept goes). Otherwise a file left by an
   interrupted publish would make every rebuild of that version with other
   bytes fail as an overwrite. A directory without a database is left
   alone; but after a lost database, the creation of empty databases runs

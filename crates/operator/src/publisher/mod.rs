@@ -964,7 +964,7 @@ struct Keep {
     named: HashSet<PathBuf>,
     /// For publications without `previousFiles`: (dir, pkgname, version) of
     /// each artifact. Older files of that pkgname may be the one pruning kept;
-    /// newer ones can only be leftovers of a later publish.
+    /// newer ones are taken as leftovers, which is wrong only after a downgrade.
     older_than: Vec<(PathBuf, String, String)>,
 }
 
