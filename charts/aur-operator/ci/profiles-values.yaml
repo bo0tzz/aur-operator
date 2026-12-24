@@ -1,0 +1,7 @@
+buildProfiles:
+  x86-64:
+    enabled: false
+  znver4:
+    arch: x86_64
+    makepkgConf: |
+      CFLAGS="-march=znver4 -O2 -pipe"
