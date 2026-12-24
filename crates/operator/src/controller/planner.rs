@@ -75,7 +75,7 @@ struct Planned {
     found: FoundBase,
     facts: Option<BaseFacts>,
     vcs_ref: Option<String>,
-    /// Not read because the AUR is paused.
+    /// Not read because the AUR was unavailable.
     skipped: bool,
 }
 
@@ -336,7 +336,7 @@ impl Planner {
         let skipped = planned.values().filter(|p| p.skipped).count();
         anyhow::ensure!(
             skipped == 0,
-            "the AUR is paused before {skipped} bases were read; leaving the profile as it is"
+            "the AUR was unavailable for {skipped} bases; leaving the profile as it is"
         );
 
         let facts: BTreeMap<String, BaseFacts> = planned

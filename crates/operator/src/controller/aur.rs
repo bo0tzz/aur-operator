@@ -14,7 +14,7 @@ const FIRST_BACKOFF: Duration = Duration::from_secs(5 * 60);
 const MAX_BACKOFF: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, thiserror::Error)]
-#[error("not asking the AUR until {resume_in:?} from now, after a failed request")]
+#[error("the AUR is unavailable; not asking it for {resume_in:?}")]
 pub struct BackingOff {
     pub resume_in: Duration,
 }
@@ -42,9 +42,10 @@ impl Default for AurGate {
 }
 
 impl AurGate {
-    /// Runs `request` once it's this one's turn, or fails with [`BackingOff`]
-    /// while a pause lasts. A failure of the AUR itself starts a pause, which
-    /// doubles with each one in a row; a failure of one repo doesn't.
+    /// Runs `request` once it's this one's turn. Fails with [`BackingOff`]
+    /// while a pause lasts, and when the AUR itself fails `request`, which
+    /// starts a pause that doubles with each such failure in a row. A failure
+    /// of one repo doesn't.
     pub async fn run<T>(&self, request: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
         let mut state = self.state.lock().await;
         let now = Instant::now();
@@ -55,19 +56,21 @@ impl AurGate {
         let result = request.await;
         let done = Instant::now();
         state.next = done + SPACING;
-        match &result {
-            Ok(_) => {
+        match result {
+            Ok(v) => {
                 state.paused_until = None;
                 state.backoff = FIRST_BACKOFF;
+                Ok(v)
             }
-            Err(e) if is_outage(e) => {
-                tracing::warn!("the AUR failed a request, pausing for {:?}: {e:#}", state.backoff);
-                state.paused_until = Some(done + state.backoff);
-                state.backoff = (state.backoff * 2).min(MAX_BACKOFF);
+            Err(e) if is_outage(&e) => {
+                let pause = state.backoff;
+                tracing::warn!("the AUR failed a request, pausing for {pause:?}: {e:#}");
+                state.paused_until = Some(done + pause);
+                state.backoff = (pause * 2).min(MAX_BACKOFF);
+                Err(e.context(BackingOff { resume_in: pause }))
             }
-            Err(_) => {}
+            Err(e) => Err(e),
         }
-        result
     }
 }
 
@@ -102,7 +105,10 @@ mod tests {
         let failed = gate
             .run(async { anyhow::Result::<()>::Err(anyhow::anyhow!(RESET)) })
             .await;
-        assert!(failed.unwrap_err().downcast_ref::<BackingOff>().is_none());
+        assert_eq!(
+            failed.unwrap_err().downcast_ref::<BackingOff>().unwrap().resume_in,
+            FIRST_BACKOFF
+        );
 
         let refused = gate.run(async { anyhow::Ok(()) }).await.unwrap_err();
         assert_eq!(refused.downcast_ref::<BackingOff>().unwrap().resume_in, FIRST_BACKOFF);
@@ -130,11 +136,13 @@ mod tests {
     async fn a_broken_repo_doesnt_pause_the_others() {
         let gate = AurGate::default();
         for _ in 0..2 {
-            gate.run(async {
-                anyhow::Result::<()>::Err(anyhow::anyhow!("https://aur.archlinux.org/gone.git has no ref HEAD"))
-            })
-            .await
-            .unwrap_err();
+            let failed = gate
+                .run(async {
+                    anyhow::Result::<()>::Err(anyhow::anyhow!("https://aur.archlinux.org/gone.git has no ref HEAD"))
+                })
+                .await
+                .unwrap_err();
+            assert!(failed.downcast_ref::<BackingOff>().is_none());
             gate.run(async { anyhow::Ok(()) }).await.unwrap();
         }
     }
