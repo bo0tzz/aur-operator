@@ -60,7 +60,13 @@ fn env() -> Env {
         base_url: Some("https://aur.example.com".into()),
         fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
     };
-    let p = Publisher::new(cluster, FakeTools::default(), Store::new(&root), config);
+    let p = Publisher::new(
+        cluster,
+        FakeTools::default(),
+        Store::new(&root),
+        config,
+        RepoLock::local(),
+    );
     Env { _dir: dir, root, p }
 }
 

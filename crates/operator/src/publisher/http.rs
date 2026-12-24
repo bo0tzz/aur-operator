@@ -74,6 +74,10 @@ impl IntoResponse for PublishError {
                 tracing::error!("authorizing finish: {e:#}");
                 text(StatusCode::SERVICE_UNAVAILABLE, "authorization check failed, retry")
             }
+            PublishError::LeaseLost(e) => {
+                tracing::error!("publishing: {e}");
+                text(StatusCode::SERVICE_UNAVAILABLE, "the publisher lost its Lease, retry")
+            }
             PublishError::Internal(e) => {
                 tracing::error!("publishing: {e:#}");
                 text(StatusCode::INTERNAL_SERVER_ERROR, format!("publishing failed: {e:#}"))

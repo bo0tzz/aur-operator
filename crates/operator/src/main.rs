@@ -12,10 +12,12 @@ use tracing_subscriber::EnvFilter;
 
 mod controller;
 mod intake;
+mod lease;
 mod names;
 mod publisher;
 
 use publisher::cluster::KubeCluster;
+use publisher::lock::{PUBLISHER_LEASE, RepoLock};
 use publisher::signing_key;
 use publisher::store::Store;
 use publisher::tools::Gpg;
@@ -43,7 +45,7 @@ struct PublisherArgs {
     /// Address to listen on.
     #[arg(long, env = "PUBLISHER_LISTEN", default_value = "0.0.0.0:8080")]
     listen: SocketAddr,
-    /// The store: a volume mounted read-write only here.
+    /// The store: a volume shared by all publisher replicas.
     #[arg(long, env = "PUBLISHER_DATA_DIR", default_value = "/data")]
     data_dir: PathBuf,
     /// A file with the secret signing key (one key, no passphrase). Unset: the key
@@ -115,7 +117,20 @@ async fn run_publisher(args: PublisherArgs) -> anyhow::Result<()> {
         base_url: args.base_url,
         fingerprint: gpg.fingerprint().to_owned(),
     };
-    let publisher = Arc::new(Publisher::new(KubeCluster::new(client, namespace), gpg, store, config));
+    let identity = lease::identity("aur-operator-publisher");
+    let lock = RepoLock::with_lease(lease::Elector::new(
+        client.clone(),
+        &namespace,
+        PUBLISHER_LEASE,
+        identity,
+    ));
+    let publisher = Arc::new(Publisher::new(
+        KubeCluster::new(client, namespace),
+        gpg,
+        store,
+        config,
+        lock,
+    ));
     publisher.publish_key(&public_key).await?;
 
     let p = publisher.clone();

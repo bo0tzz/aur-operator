@@ -1,5 +1,5 @@
-//! Leader election with a `coordination.k8s.io` Lease. Every replica runs the
-//! watches and intake; only the Lease holder runs the planner and reconciler.
+//! Mutual exclusion between replicas with a `coordination.k8s.io` Lease: the
+//! controller's leader election, and the publisher's writes to the repo.
 
 use std::time::Duration;
 
@@ -12,7 +12,6 @@ use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use kube::api::{Api, ObjectMeta, PostParams};
 use kube::{Client, ResourceExt};
 
-pub const LEASE_NAME: &str = "aur-operator-controller";
 /// How long a holder that stops renewing keeps the Lease.
 const LEASE_DURATION: Duration = Duration::from_secs(15);
 const RENEW_EVERY: Duration = Duration::from_secs(5);
@@ -22,13 +21,15 @@ const MARGIN: Duration = Duration::from_secs(2);
 
 pub struct Elector {
     api: Api<Lease>,
+    name: String,
     identity: String,
 }
 
 impl Elector {
-    pub fn new(client: Client, namespace: &str, identity: String) -> Self {
+    pub fn new(client: Client, namespace: &str, name: &str, identity: String) -> Self {
         Self {
             api: Api::namespaced(client, namespace),
+            name: name.to_owned(),
             identity,
         }
     }
@@ -41,11 +42,15 @@ impl Elector {
             let start = Instant::now();
             match self.try_hold(Timestamp::now()).await {
                 Ok(true) => {
-                    tracing::info!(identity = self.identity, "holding the Lease {LEASE_NAME}");
+                    tracing::info!(identity = self.identity, lease = self.name, "holding the Lease");
                     return start;
                 }
                 Ok(false) if !waiting_logged => {
-                    tracing::info!(identity = self.identity, "another replica holds the Lease; waiting");
+                    tracing::info!(
+                        identity = self.identity,
+                        lease = self.name,
+                        "another replica holds the Lease; waiting"
+                    );
                     waiting_logged = true;
                 }
                 Ok(false) => {}
@@ -59,16 +64,20 @@ impl Elector {
     /// Returns before it could pass to another replica: when another replica
     /// took it, or when no renewal has succeeded by the deadline, even one
     /// still waiting on the API server.
-    pub async fn hold(&self, mut renewed: Instant) -> anyhow::Error {
+    /// Calls `on_renew` with each renewal's start.
+    pub async fn hold(&self, mut renewed: Instant, on_renew: impl Fn(Instant)) -> anyhow::Error {
         loop {
-            let deadline = renewed + LEASE_DURATION - MARGIN;
+            let deadline = held_until(renewed);
             tokio::time::sleep_until((Instant::now() + RENEW_EVERY).min(deadline)).await;
             let start = Instant::now();
             match tokio::time::timeout_at(deadline, self.try_hold(Timestamp::now())).await {
-                Ok(Ok(true)) => renewed = start,
-                Ok(Ok(false)) => return anyhow::anyhow!("another replica took the Lease {LEASE_NAME}"),
+                Ok(Ok(true)) => {
+                    renewed = start;
+                    on_renew(start);
+                }
+                Ok(Ok(false)) => return anyhow::anyhow!("another replica took the Lease {}", self.name),
                 Ok(Err(e)) => tracing::warn!("renewing the Lease: {e:#}"),
-                Err(_) => return anyhow::anyhow!("couldn't renew the Lease {LEASE_NAME} in time"),
+                Err(_) => return anyhow::anyhow!("couldn't renew the Lease {} in time", self.name),
             }
         }
     }
@@ -77,10 +86,10 @@ impl Elector {
     /// `Ok(false)` when another replica holds it.
     async fn try_hold(&self, now: Timestamp) -> anyhow::Result<bool> {
         let duration = i32::try_from(LEASE_DURATION.as_secs()).unwrap();
-        let Some(mut lease) = self.api.get_opt(LEASE_NAME).await.context("reading the Lease")? else {
+        let Some(mut lease) = self.api.get_opt(&self.name).await.context("reading the Lease")? else {
             let lease = Lease {
                 metadata: ObjectMeta {
-                    name: Some(LEASE_NAME.into()),
+                    name: Some(self.name.clone()),
                     ..Default::default()
                 },
                 spec: Some(LeaseSpec {
@@ -120,6 +129,50 @@ impl Elector {
             Err(e) => Err(e).context("updating the Lease"),
         }
     }
+
+    /// Gives the Lease up if this replica holds it, so the next holder
+    /// needn't wait for it to expire.
+    pub async fn release(&self) -> anyhow::Result<()> {
+        tokio::time::timeout(RENEW_EVERY, self.try_release())
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("releasing the Lease {} timed out", self.name)))
+    }
+
+    async fn try_release(&self) -> anyhow::Result<()> {
+        loop {
+            let Some(mut lease) = self.api.get_opt(&self.name).await.context("reading the Lease")? else {
+                return Ok(());
+            };
+            let spec = lease.spec.get_or_insert_default();
+            if spec.holder_identity.as_deref() != Some(self.identity.as_str()) {
+                return Ok(());
+            }
+            spec.holder_identity = None;
+            match self
+                .api
+                .replace(&lease.name_any(), &PostParams::default(), &lease)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(kube::Error::Api(e)) if e.code == 409 => continue,
+                Err(e) => return Err(e).context("releasing the Lease"),
+            }
+        }
+    }
+}
+
+/// Until when a Lease taken or renewed by a request that started at
+/// `renewed` is safely ours.
+pub fn held_until(renewed: Instant) -> Instant {
+    renewed + LEASE_DURATION - MARGIN
+}
+
+/// A holder identity unique to this process, so two processes never take
+/// each other for the holder, even with the same pod name or PID.
+pub fn identity(prefix: &str) -> String {
+    let pod = std::env::var("POD_NAME").ok().filter(|p| !p.is_empty());
+    let suffix: u64 = rand::random();
+    format!("{}-{suffix:016x}", pod.as_deref().unwrap_or(prefix))
 }
 
 fn expired(spec: &LeaseSpec, now: Timestamp) -> bool {
@@ -144,6 +197,11 @@ mod tests {
             lease_duration_seconds: Some(secs),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn identities_with_the_same_prefix_differ() {
+        assert_ne!(identity("publisher"), identity("publisher"));
     }
 
     #[test]

@@ -9,14 +9,13 @@
 //!   their Jobs, sets the Packages' conditions, and starts due builds.
 //!
 //! Every replica runs the watches and intake; only the holder of the Lease
-//! ([`leader`]) runs the loops.
+//! ([`crate::lease`]) runs the loops.
 
 pub mod builds;
 pub mod cli;
 pub mod deps;
 pub mod git;
 pub mod job;
-pub mod leader;
 pub mod metrics;
 pub mod plan;
 pub mod planner;
@@ -44,15 +43,16 @@ use kube::{Client, Resource, ResourceExt};
 use tokio::sync::Notify;
 
 use self::job::{JobConfig, build_job, profile_config};
-use self::leader::Elector;
 use self::metrics::Metrics;
 use self::planner::Planner;
 use self::schedule::{
     Decision, Retries, conditions, decide, is_terminal, new_build, next_build_number, phase, prune, superseded,
 };
+use crate::lease::Elector;
 
 /// The field manager of the controller's server-side applies.
 pub const FIELD_MANAGER: &str = "aur-operator-controller";
+pub const CONTROLLER_LEASE: &str = "aur-operator-controller";
 
 /// Everything the loops read, kept current by watches.
 #[derive(Clone)]
@@ -181,8 +181,8 @@ pub async fn run(
     tracing::info!("watches ready");
     let _ = stores_tx.send(Some(stores.clone()));
 
-    let identity = std::env::var("POD_NAME").unwrap_or_else(|_| format!("aur-operator-{}", std::process::id()));
-    let elector = Elector::new(client.clone(), &namespace, identity);
+    let identity = crate::lease::identity("aur-operator");
+    let elector = Elector::new(client.clone(), &namespace, CONTROLLER_LEASE, identity);
     let renewed = tokio::select! {
         r = &mut watches => {
             r.context("the watches stopped")?;
@@ -236,7 +236,7 @@ pub async fn run(
     let (planning_abort, reconciling_abort) = (planning.abort_handle(), reconciling.abort_handle());
     let err = tokio::select! {
         r = watches => r.err().map_or(anyhow::anyhow!("the watches stopped"), Into::into),
-        e = elector.hold(renewed) => e,
+        e = elector.hold(renewed, |_| {}) => e,
         r = planning => r.err().map_or(anyhow::anyhow!("the planner stopped"), Into::into),
         r = reconciling => r.err().map_or(anyhow::anyhow!("the reconciler stopped"), Into::into),
     };

@@ -123,13 +123,15 @@ impl Store {
     /// `pkgnames` in a repo directory, with their signatures. `current` are the
     /// files just published, `previous` the files of the publication before
     /// (the database hosts may still have). A pkgname with no previous file
-    /// keeps its newest other file. Returns the deleted file names.
+    /// keeps its newest other file. Stops early once `may_write` says no.
+    /// Returns the deleted file names.
     pub async fn prune(
         &self,
         dir: &Path,
         pkgnames: &[&str],
         current: &[String],
         previous: &[String],
+        may_write: impl Fn() -> bool,
     ) -> std::io::Result<Vec<String>> {
         let mut by_name: HashMap<&str, Vec<(String, String)>> = HashMap::new();
         let mut entries = tokio::fs::read_dir(dir).await?;
@@ -158,7 +160,13 @@ impl Store {
                 if file == keep {
                     continue;
                 }
+                if !may_write() {
+                    break;
+                }
                 remove_if_exists(&dir.join(&file)).await?;
+                if !may_write() {
+                    break;
+                }
                 remove_if_exists(&dir.join(format!("{file}.sig"))).await?;
                 deleted.push(file);
             }
@@ -304,7 +312,13 @@ mod tests {
             std::fs::write(dir.path().join(format!("{f}.sig")), f).unwrap();
         }
         let deleted = store
-            .prune(dir.path(), &["foo"], &["foo-1.10-1-x86_64.pkg.tar.zst".into()], &[])
+            .prune(
+                dir.path(),
+                &["foo"],
+                &["foo-1.10-1-x86_64.pkg.tar.zst".into()],
+                &[],
+                || true,
+            )
             .await
             .unwrap();
         // 1.10 is current, 1.9 the previous; foo-bar and other are other pkgnames.
@@ -335,10 +349,30 @@ mod tests {
                 &["foo"],
                 &["foo-1-1-any.pkg.tar.zst".into()],
                 &["foo-2-1-any.pkg.tar.zst".into()],
+                || true,
             )
             .await
             .unwrap();
         assert_eq!(deleted, ["foo-3-1-any.pkg.tar.zst"]);
+    }
+
+    #[tokio::test]
+    async fn deletes_nothing_once_it_may_no_longer_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        for f in [
+            "foo-1-1-any.pkg.tar.zst",
+            "foo-2-1-any.pkg.tar.zst",
+            "foo-3-1-any.pkg.tar.zst",
+        ] {
+            std::fs::write(dir.path().join(f), f).unwrap();
+        }
+        let deleted = store
+            .prune(dir.path(), &["foo"], &["foo-3-1-any.pkg.tar.zst".into()], &[], || false)
+            .await
+            .unwrap();
+        assert!(deleted.is_empty());
+        assert!(dir.path().join("foo-1-1-any.pkg.tar.zst").exists());
     }
 
     #[tokio::test]
