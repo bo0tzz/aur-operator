@@ -4,7 +4,7 @@
 apiVersion: aur-operator.bo0tzz.me/v1alpha1
 kind: BuildProfile
 metadata:
-  name: {{ $name }}
+  name: {{ $name | quote }}
   labels:
     {{- include "aur-operator.labels" $ | nindent 4 }}
   annotations:

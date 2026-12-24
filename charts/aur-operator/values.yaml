@@ -20,7 +20,8 @@ route:
   #   sectionName: https
   annotations: {}
 
-# A ReadWriteMany volume for the builds' source and ccache caches.
+# A ReadWriteMany volume for the builds' source and ccache caches. Build pods run with hostUsers: false, so the
+# storage class must support idmapped mounts (NFS does not).
 buildCache:
   enabled: false
   size: 50Gi
