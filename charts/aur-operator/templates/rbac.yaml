@@ -12,7 +12,11 @@ metadata:
   name: aur-operator-builder
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "aur-operator.labels" . | nindent 4 }}
+    {{- include "aur-operator.labels" . {{- with .Values.imagePullSecrets }}
+imagePullSecrets:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+| nindent 4 }}
 automountServiceAccountToken: false
 ---
 apiVersion: v1
