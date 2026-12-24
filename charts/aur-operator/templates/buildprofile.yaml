@@ -1,5 +1,5 @@
-{{- range $name, $spec := .Values.buildProfiles }}
-{{- if $spec }}
+{{- range $name, $profile := .Values.buildProfiles }}
+{{- if ne (toString $profile.enabled) "false" }}
 ---
 apiVersion: aur-operator.bo0tzz.me/v1alpha1
 kind: BuildProfile
@@ -7,9 +7,7 @@ metadata:
   name: {{ $name | quote }}
   labels:
     {{- include "aur-operator.labels" $ | nindent 4 }}
-  annotations:
-    helm.sh/resource-policy: keep
 spec:
-  {{- toYaml $spec | nindent 2 }}
+  {{- toYaml (omit $profile "enabled") | nindent 2 }}
 {{- end }}
 {{- end }}
