@@ -140,17 +140,17 @@ Content-Type: text/plain; charset=utf-8
 - `arch`: `uname -m`, e.g. `x86_64`.
 - `profile`: the build profile this host wants, e.g. `znver4`. It must name a
   `BuildProfile` (see below). The reporter reads it from its config file.
-- The token is per host. Intake keeps a Secret, `aur-operator-hosts`, that
-  maps token hashes to host names: each key is the hex SHA-256 of a token and
-  its value is the host. It refuses a report for any other host. Hosts never
-  hold Kubernetes credentials. `aur-operator add-host {host}` prints a new
-  token for a host, stores its hash and drops the host's old ones.
+- The token is per host. Each host is a `Host` resource (see below), and the
+  controller keeps its token in the Secret `aur-operator-host-{host}`. A token
+  is accepted only for its own host: intake refuses a report for any other.
+  Hosts never hold Kubernetes credentials.
 - Each report replaces the previous one. The same report twice is a no-op:
   intake doesn't write the PackageSet, so `reportedAt` is when the report
   last changed.
 
 Responses: `200` stored, `400` bad body or unknown profile, `401`/`403` bad
-token or wrong host. The `200` body is plain text, one line per package in
+token or wrong host. After a `200` or a `400`, intake writes the outcome into the
+Host's status. The `200` body is plain text, one line per package in
 this host's set that needs attention, for the hook to print:
 
 ```
@@ -192,7 +192,10 @@ needs nothing from the AUR:
 1. Add the `[aur-operator]` section to `pacman.conf`, then import and
    locally sign the repo key.
 2. `pacman -Sy aur-operator-reporter`.
-3. Set the server URL, the host token and the profile in
+3. Create a `Host` named after the machine (see [Host](#host-written-by-the-admin)),
+   and read its token with
+   `kubectl get secret aur-operator-host-{host} -o jsonpath='{.data.token}' | base64 -d`.
+4. Set the server URL, the host token and the profile in
    `/etc/aur-operator/reporter.conf`, a TOML file:
 
    ```toml
@@ -202,7 +205,7 @@ needs nothing from the AUR:
    # host = "shiva"          # default: the host name up to its first dot
    # repo = "aur-operator"   # the repo's section in pacman.conf
    ```
-4. Send the first report with `sudo aur-operator-report`. The install ran the
+5. Send the first report with `sudo aur-operator-report`. The install ran the
    hook before the config existed, and editing the config doesn't run pacman.
 
 The publisher serves these steps, with the right URL and key filled in, at
@@ -211,7 +214,7 @@ The publisher serves these steps, with the right URL and key filled in, at
 ## 2. Custom resources
 
 API group `aur-operator.bo0tzz.me`, version `v1alpha1`. The controller derives
-every resource except `BuildProfile` and `PackageSource`. Nobody writes a
+every resource except `BuildProfile`, `PackageSource` and `Host`. Nobody writes a
 `Package` by hand.
 
 All resources are namespaced, in the operator's namespace, except where noted.
@@ -300,9 +303,41 @@ There is no new file format. A `.SRCINFO` must be committed next to each
 `PKGBUILD`. The controller doesn't run `makepkg --printsrcinfo` on untrusted
 input.
 
+### Host (written by the admin)
+
+One per machine that may report, named after its host name (a DNS label).
+
+```yaml
+apiVersion: aur-operator.bo0tzz.me/v1alpha1
+kind: Host
+metadata:
+  name: shiva
+spec: {}
+status:                       # written by intake on each report
+  lastReportAt: "2026-12-23T12:00:00Z"
+  profile: znver4
+  arch: x86_64
+  packages: 42                # in the last accepted report
+  conditions: []              # ReportRejected
+```
+
+- The controller creates the Secret `aur-operator-host-{name}`, owned by the
+  Host and labelled `aur-operator.bo0tzz.me/host: {name}`, with a random
+  token under the key `token`. Intake reads these Secrets from its watch
+  cache and accepts a token only while its Secret is owned by the Host of
+  that name.
+- Deleting the Host deletes its Secret, which revokes the token, and its
+  `PackageSet`. To rotate the token, delete the Secret: the controller
+  makes a new one.
+- `ReportRejected` is `True` when intake refused the host's last
+  authenticated report (unknown profile, wrong arch, bad body), with the
+  reason in the message, and `False` after an accepted one.
+- The spec is empty for now. Reports pick their profile; pinning a Host to
+  profiles is left for later.
+
 ### PackageSet (written by intake)
 
-One per host. It holds the report as is.
+One per host. It holds the report as is. Intake makes the Host its owner.
 
 ```yaml
 apiVersion: aur-operator.bo0tzz.me/v1alpha1
@@ -798,7 +833,7 @@ what exists.
 
 | From → to | How |
 |---|---|
-| Host reporter → intake | Bearer token per host. Intake stores only token hashes, in a Secret, and binds each token to one host name |
+| Host reporter → intake | Bearer token per host, in a Secret the controller generates for each `Host` and owns. Each token is bound to one host name; deleting the Host or the Secret revokes it |
 | Host pacman → repo | None needed for reads: packages and databases are signed. Put it behind your ingress auth if you like; pacman supports `https://user:pass@…` in `Server` |
 | Builder pod → publisher | A projected service account token, audience `aur-operator-publisher`, valid 1 hour, bound to the pod. The publisher sends it in a `TokenReview` with `spec.audiences: [aur-operator-publisher]` (without that, the API server checks for its own audience and rejects the token). It accepts only `status.authenticated: true` with `aur-operator-publisher` in `status.audiences`. The response names the pod (`authentication.kubernetes.io/pod-name` and `pod-uid` in `user.extra`). The publisher looks up the pod and follows its ownerReference to the Job and the PackageBuild. The pod must be the Job's newest pod and the build must be `Running`. No secret is minted or stored, and the token dies with the pod |
 | Controller, publisher → Kubernetes API | Their own service account with RBAC: the CRDs, Jobs, Pods (read), Events, and `tokenreviews` create. The publisher also needs `leases` create, and get and update on `aur-operator-publisher`, and `secrets` create, and get on `aur-operator-signing-key`: it keeps its signing key there and generates it on first start, unless `PUBLISHER_SIGNING_KEY` names a key file |

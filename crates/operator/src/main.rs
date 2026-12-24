@@ -36,8 +36,6 @@ enum Command {
     Publisher(PublisherArgs),
     /// Intake and the controller: take reports, derive Packages, run builds.
     Controller(Box<controller::cli::ControllerArgs>),
-    /// Print a new report token for a host and store its hash.
-    AddHost(controller::cli::AddHostArgs),
 }
 
 #[derive(clap::Args)]
@@ -88,7 +86,6 @@ async fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Publisher(args) => run_publisher(args).await,
         Command::Controller(args) => controller::cli::run(*args).await,
-        Command::AddHost(args) => controller::cli::add_host(args).await,
     }
 }
 

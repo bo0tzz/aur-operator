@@ -103,6 +103,15 @@ pub fn profile_config_map(profile: &str) -> String {
     format!("aur-operator-profile-{profile}")
 }
 
+/// The Secret holding a Host's report token, under [`HOST_TOKEN_KEY`].
+pub fn host_token_secret(host: &str) -> String {
+    format!("aur-operator-host-{host}")
+}
+
+pub const HOST_TOKEN_KEY: &str = "token";
+/// On a host token Secret: the Host it belongs to. The controller watches Secrets with this label.
+pub const HOST_LABEL: &str = "aur-operator.bo0tzz.me/host";
+
 #[cfg(test)]
 mod tests {
     use super::*;

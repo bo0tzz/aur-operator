@@ -603,7 +603,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             let now = Time(Timestamp::now());
             self.update_package(name, |s| {
                 s.published = None;
-                set_condition(
+                condition::set(
                     &mut s.conditions,
                     Condition {
                         type_: condition::ARTIFACT_MISSING.to_owned(),
@@ -735,18 +735,6 @@ fn check_package(build: &PackageBuild, published_version: Option<&str>, info: &P
     }
     debug_assert!(info.file_name().ends_with(PKGEXT));
     Ok(())
-}
-
-/// Sets a condition, keeping its transition time when the status is unchanged.
-fn set_condition(conditions: &mut Vec<Condition>, mut new: Condition) {
-    if let Some(old) = conditions.iter_mut().find(|c| c.type_ == new.type_) {
-        if old.status == new.status {
-            new.last_transition_time = old.last_transition_time.clone();
-        }
-        *old = new;
-    } else {
-        conditions.push(new);
-    }
 }
 
 /// Removes the staging directories of every other pod of the build.
