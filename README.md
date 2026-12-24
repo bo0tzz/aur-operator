@@ -50,8 +50,10 @@ changed. The images are `ghcr.io/bo0tzz/aur-operator:vX.Y.Z` and
 ## Releasing
 
 PR titles follow [Conventional Commits](https://www.conventionalcommits.org)
-(`feat:`, `fix:`, `feat!:`), and CI checks them. PRs are squash-merged, so the
-title becomes the commit on `main` that release-please reads. [release-please](https://github.com/googleapis/release-please)
+(`feat:`, `fix:`, `feat!:`), and CI checks them. PRs are squash-merged, and the
+squash commit on `main` is what release-please reads. GitHub titles it after
+the PR, or after the commit for a single-commit PR, so CI checks that commit
+too. [release-please](https://github.com/googleapis/release-please)
 keeps a release PR open that bumps every version and writes `CHANGELOG.md`.
 Merging it tags `vX.Y.Z` and creates a draft GitHub release. The tag pushes
 both images and the chart, then CI publishes the release.
