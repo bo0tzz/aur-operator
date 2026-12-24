@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 pub use build_profile::{BuildProfile, BuildProfileSpec, DEFAULT_TIMEOUT};
 pub use host::{Host, HostSpec, HostStatus, HostToken};
 pub use package::{
-    Dependency, LastBuild, PUBLISHER_FINALIZER, Package, PackageSourceKind, PackageSourceRef, PackageSpec,
+    AurRead, Dependency, LastBuild, PUBLISHER_FINALIZER, Package, PackageSourceKind, PackageSourceRef, PackageSpec,
     PackageStatus, Published, Review, UpstreamState, WantedBy, WantedByKind,
 };
 pub use package_build::{

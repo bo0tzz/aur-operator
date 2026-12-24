@@ -448,6 +448,12 @@ status:
     commit: 0123abcd...
     version: 2.0.4-1
     vcsRef: ""                # for -git packages: upstream ref from git ls-remote
+  aur:                        # AUR packages: the last read of the AUR, kept across restarts
+    lastModified: 1766570000  # the AUR RPC's LastModified when commit was read
+    url: https://aur.archlinux.org/paru.git
+    commit: 0123abcd...
+    checkedAt: "2026-12-23T12:00:00Z"
+    srcinfo: "pkgbase = paru\n..."   # .SRCINFO at commit
   published:                  # what the repo serves now
     commit: 0123abcd...
     version: 2.0.4-1
@@ -507,7 +513,9 @@ Rules for the controller:
   clients that send it bursts. The resolution already asks the AUR RPC
   about every AUR base, in batches. Its `LastModified` changes on every push, so
   the controller reads a base's HEAD again (`git ls-remote`) only when
-  `LastModified` changed or the last read is a day old. Its git requests
+  `LastModified` changed or the last read is a day old. It keeps that read
+  and the `.SRCINFO` in `status.aur`, so a restart or failover doesn't read
+  every base again. Its git requests
   to the AUR go one at a time, a second apart. When the AUR fails to answer
   one (a reset, a refusal, a timeout), the controller doesn't ask again for
   5 minutes, doubling with each failure in a row up to an hour. A profile
@@ -533,7 +541,7 @@ Rules for the controller:
   so the count survives.
 - **Who writes what.** The controller applies `Package.spec` (without
   `review`) with server-side apply. Status is shared: the controller writes
-  `wantedBy`, `unwantedSince`, `pkgnames`, `dependsOn`, `upstream`,
+  `wantedBy`, `unwantedSince`, `pkgnames`, `dependsOn`, `upstream`, `aur`,
   `lastBuild` and the `Ready`, `Building`, `BuildFailed` and `Blocked`
   conditions; the publisher writes `published` and `ArtifactMissing`. Each
   reads the object and replaces its status guarded by `resourceVersion`, so
