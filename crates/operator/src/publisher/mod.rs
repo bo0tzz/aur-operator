@@ -406,22 +406,18 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         let current: Vec<String> = checked.iter().map(|c| c.file.clone()).collect();
         let names: Vec<&str> = checked.iter().map(|c| c.info.pkgname.as_str()).collect();
         let may_write = || self.lock.check().is_ok();
-        let kept = match self
+        match self
             .store
             .prune(&dir, &names, &current, &previous_files, may_write)
             .await
         {
-            Ok(pruned) => {
-                if !pruned.deleted.is_empty() {
-                    tracing::info!(deleted = ?pruned.deleted, "pruned old packages");
-                }
-                pruned.kept
-            }
-            Err(e) => {
-                tracing::warn!("pruning {}: {e}", dir.display());
-                previous_files.into_iter().filter(|f| !current.contains(f)).collect()
-            }
-        };
+            Ok(deleted) if !deleted.is_empty() => tracing::info!(?deleted, "pruned old packages"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("pruning {}: {e}", dir.display()),
+        }
+        // Only a file the last database listed is worth keeping for hosts; a
+        // file pruning kept for want of one may be an interrupted publish's.
+        let kept = previous_files.into_iter().filter(|f| !current.contains(f)).collect();
 
         let artifacts = checked
             .iter()

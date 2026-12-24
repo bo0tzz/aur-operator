@@ -1249,3 +1249,25 @@ async fn audit_keeps_files_only_the_database_lists() {
         ]
     );
 }
+
+#[tokio::test]
+async fn audit_sweeps_a_leftover_pruning_kept_for_want_of_a_previous_file() {
+    let e = env();
+    std::fs::create_dir_all(e.repo()).unwrap();
+    write_package(
+        &e.repo().join("paru-1-1-x86_64.pkg.tar.zst"),
+        &pkginfo("paru", "paru", "1-1", "x86_64"),
+    );
+    let name = e.add_paru_build(2, "2-1");
+    let up = e.uploader(&name, &format!("{name}-a")).await;
+    e.upload(&up, "a", &pkginfo("paru", "paru", "2-1", "x86_64")).await;
+    e.p.finish(&up, succeeded(&["a"])).await.unwrap();
+    let published = e.package("znver4.paru").status.unwrap().published.unwrap();
+    assert_eq!(published.previous_files, Some(vec![]));
+
+    e.p.audit().await.unwrap();
+    assert_eq!(
+        repo_files(&e),
+        ["paru-2-1-x86_64.pkg.tar.zst", "paru-2-1-x86_64.pkg.tar.zst.sig"]
+    );
+}

@@ -781,7 +781,7 @@ The publisher receives builds, checks them, signs them, and serves the repo.
 - **Pruning.** It keeps the current and the previous file of each package, so
   a host that has not refreshed its database yet can still download. The
   previous file is the one the last publication listed, even when it is not
-  the newest by version. The kept files are recorded in
+  the newest by version. The previous publication's files are recorded in
   `published.previousFiles`. Older
   files and their `.sig` are deleted after each publish, separately from
   `repo-add`.
@@ -873,7 +873,7 @@ what exists.
   `finish` interrupted by a restart can be retried. Last, it deletes each
   package file and `.sig` in a repo directory that its database doesn't
   list and no Package's `published` names, in `artifacts` or in
-  `previousFiles` (the files pruning kept). For a publication recorded
+  `previousFiles`. For a publication recorded
   before `previousFiles` existed, it also keeps the files of its pkgnames
   that are older than its artifacts (if that publication was a downgrade,
   the newer file pruning kept goes). Otherwise a file left by an

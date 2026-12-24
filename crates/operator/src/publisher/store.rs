@@ -27,12 +27,6 @@ pub struct Store {
     root: PathBuf,
 }
 
-#[derive(Debug, Default, PartialEq)]
-pub struct Pruned {
-    pub deleted: Vec<String>,
-    pub kept: Vec<String>,
-}
-
 /// A name that is safe as one path component: no separators, not `.` or
 /// `..`, not hidden (staging uses hidden names for partial files).
 pub fn safe_segment(s: &str) -> bool {
@@ -130,7 +124,7 @@ impl Store {
     /// files just published, `previous` the files of the publication before
     /// (the database hosts may still have). A pkgname with no previous file
     /// keeps its newest other file. Stops early once `may_write` says no.
-    /// Returns the deleted and the kept file names.
+    /// Returns the deleted file names.
     pub async fn prune(
         &self,
         dir: &Path,
@@ -138,7 +132,7 @@ impl Store {
         current: &[String],
         previous: &[String],
         may_write: impl Fn() -> bool,
-    ) -> std::io::Result<Pruned> {
+    ) -> std::io::Result<Vec<String>> {
         let mut by_name: HashMap<&str, Vec<(String, String)>> = HashMap::new();
         let mut entries = tokio::fs::read_dir(dir).await?;
         let mut files = Vec::new();
@@ -155,7 +149,6 @@ impl Store {
             }
         }
         let mut deleted = Vec::new();
-        let mut kept = Vec::new();
         for (_, mut versions) in by_name {
             versions.retain(|(f, _)| !current.contains(f));
             versions.sort_by(|a, b| vercmp(&b.1, &a.1));
@@ -163,9 +156,6 @@ impl Store {
                 Some((f, _)) => f.clone(),
                 None => versions.first().map(|(f, _)| f.clone()).unwrap_or_default(),
             };
-            if !keep.is_empty() {
-                kept.push(keep.clone());
-            }
             for (file, _) in versions {
                 if file == keep {
                     continue;
@@ -182,8 +172,7 @@ impl Store {
             }
         }
         deleted.sort();
-        kept.sort();
-        Ok(Pruned { deleted, kept })
+        Ok(deleted)
     }
 
     /// Keeps the newest [`LOGS_PER_PACKAGE`] logs of a package, by build number.
@@ -322,7 +311,7 @@ mod tests {
             std::fs::write(dir.path().join(f), f).unwrap();
             std::fs::write(dir.path().join(format!("{f}.sig")), f).unwrap();
         }
-        let pruned = store
+        let deleted = store
             .prune(
                 dir.path(),
                 &["foo"],
@@ -334,10 +323,9 @@ mod tests {
             .unwrap();
         // 1.10 is current, 1.9 the previous; foo-bar and other are other pkgnames.
         assert_eq!(
-            pruned.deleted,
+            deleted,
             ["foo-1.0-1-x86_64.pkg.tar.zst", "foo-1.1-1-x86_64.pkg.tar.zst"]
         );
-        assert_eq!(pruned.kept, ["foo-1.9-1-x86_64.pkg.tar.zst"]);
         assert!(!dir.path().join("foo-1.0-1-x86_64.pkg.tar.zst.sig").exists());
         assert!(dir.path().join("foo-1.9-1-x86_64.pkg.tar.zst.sig").exists());
         assert!(dir.path().join("foo-bar-0.1-1-x86_64.pkg.tar.zst").exists());
@@ -355,7 +343,7 @@ mod tests {
             std::fs::write(dir.path().join(f), f).unwrap();
         }
         // 2 was published before 1; 3 is older still, though newer by version.
-        let pruned = store
+        let deleted = store
             .prune(
                 dir.path(),
                 &["foo"],
@@ -365,8 +353,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(pruned.deleted, ["foo-3-1-any.pkg.tar.zst"]);
-        assert_eq!(pruned.kept, ["foo-2-1-any.pkg.tar.zst"]);
+        assert_eq!(deleted, ["foo-3-1-any.pkg.tar.zst"]);
     }
 
     #[tokio::test]
@@ -380,11 +367,11 @@ mod tests {
         ] {
             std::fs::write(dir.path().join(f), f).unwrap();
         }
-        let pruned = store
+        let deleted = store
             .prune(dir.path(), &["foo"], &["foo-3-1-any.pkg.tar.zst".into()], &[], || false)
             .await
             .unwrap();
-        assert!(pruned.deleted.is_empty());
+        assert!(deleted.is_empty());
         assert!(dir.path().join("foo-1-1-any.pkg.tar.zst").exists());
     }
 
