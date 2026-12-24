@@ -1,15 +1,17 @@
 //! `/etc/aur-operator/reporter.conf`, a TOML file.
 
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use aur_operator_api::report::is_valid_host;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use ureq::http::Uri;
 
 pub const DEFAULT_PATH: &str = "/etc/aur-operator/reporter.conf";
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// The base URL of the host-facing paths, without their prefix.
@@ -17,14 +19,19 @@ pub struct Config {
     pub token: String,
     pub profile: String,
     /// Defaults to the first label of the system host name.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// The `pacman.conf` section that serves aur-operator's repo.
-    #[serde(default = "default_repo")]
+    #[serde(default = "default_repo", skip_serializing_if = "is_default_repo")]
     pub repo: String,
 }
 
-fn default_repo() -> String {
+pub fn default_repo() -> String {
     "aur-operator".to_owned()
+}
+
+fn is_default_repo(repo: &str) -> bool {
+    repo == default_repo()
 }
 
 impl Config {
@@ -42,19 +49,42 @@ impl Config {
                 None => anyhow!("{}", e.message().trim()),
             }
         })?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<()> {
         for (key, value) in [
-            ("server", &config.server),
-            ("token", &config.token),
-            ("profile", &config.profile),
+            ("server", &self.server),
+            ("token", &self.token),
+            ("profile", &self.profile),
         ] {
             if value.trim().is_empty() {
                 bail!("{key} is empty");
             }
         }
-        if !is_https(&config.server) {
+        if !is_https(&self.server) {
             bail!("server must be an https:// URL");
         }
-        Ok(config)
+        Ok(())
+    }
+
+    /// Replaces the file at `path` in one step, readable only by its owner.
+    pub fn write(&self, path: &Path) -> Result<()> {
+        let text = toml::to_string(self).context("writing the config")?;
+        let mut new = path.as_os_str().to_owned();
+        new.push(".new");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&new)
+            .with_context(|| format!("writing {}", Path::new(&new).display()))?;
+        file.write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .with_context(|| format!("writing {}", Path::new(&new).display()))?;
+        std::fs::rename(&new, path).with_context(|| format!("writing {}", path.display()))
     }
 
     pub fn host(&self) -> Result<String> {
@@ -69,7 +99,7 @@ impl Config {
     }
 }
 
-fn system_host() -> Result<String> {
+pub fn system_host() -> Result<String> {
     let name = nix::unistd::gethostname().context("reading the host name")?;
     let name = name.to_string_lossy();
     Ok(name.split('.').next().unwrap_or_default().to_ascii_lowercase())
@@ -150,6 +180,29 @@ repo = "mine"
         let shown = format!("{err:#}");
         assert!(shown.starts_with("line 2: "), "{shown}");
         assert!(!shown.contains("hunter2secret"), "{shown}");
+    }
+
+    #[test]
+    fn writes_what_it_reads() {
+        let dir = std::env::temp_dir().join(format!("reporter-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("reporter.conf");
+        std::fs::write(&path, "#server = \"\"\n").unwrap();
+        let config = Config {
+            server: "https://aur.example.com".into(),
+            token: "secret".into(),
+            profile: "znver4".into(),
+            host: Some("shiva".into()),
+            repo: default_repo(),
+        };
+        config.write(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("repo"), "{text}");
+        assert_eq!(Config::parse(&text).unwrap(), config);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

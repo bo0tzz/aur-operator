@@ -1,0 +1,5 @@
+post_install() {
+  if ! grep -q '^token *=' /etc/aur-operator/reporter.conf 2>/dev/null; then
+    echo "==> Run 'sudo aur-operator-report setup' to connect this host to aur-operator."
+  fi
+}

@@ -224,7 +224,7 @@ sudo pacman-key --lsign-key {fingerprint}
 
 sudo pacman -Sy aur-operator-reporter
 
-# 4. Create a Host for this machine in the cluster and read its token:
+# 4. Create a Host for this machine in the cluster:
 #
 #    kubectl -n {namespace} apply -f - <<EOF
 #    apiVersion: aur-operator.bo0tzz.me/v1alpha1
@@ -233,18 +233,16 @@ sudo pacman -Sy aur-operator-reporter
 #      name: <host>
 #    spec: {{}}
 #    EOF
-#    kubectl -n {namespace} get secret aur-operator-host-<host> -o jsonpath='{{.data.token}}' | base64 -d
 #
-#    Then set these in /etc/aur-operator/reporter.conf:
+#    and read its token:
+#
+#    kubectl -n {namespace} get secret aur-operator-host-<host> -o jsonpath='{{.data.token}}' | base64 -d
 
-server = "{base}"
-token = "<token>"
-profile = "{profile}"
+# 5. Configure the reporter. It reads the server and profile from pacman.conf,
+#    asks for the host name and the token, and sends the first report. After
+#    this, pacman sends one after every transaction.
 
-# 5. Send the first report. After this, pacman sends one after every
-#    transaction.
-
-sudo aur-operator-report
+sudo aur-operator-report setup
 "#,
         repo = paths::REPO,
         key = paths::KEY,

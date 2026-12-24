@@ -196,18 +196,26 @@ needs nothing from the AUR:
 3. Create a `Host` named after the machine (see [Host](#host-written-by-the-admin)),
    and read its token with
    `kubectl get secret aur-operator-host-{host} -o jsonpath='{.data.token}' | base64 -d`.
-4. Set the server URL, the host token and the profile in
-   `/etc/aur-operator/reporter.conf`, a TOML file:
+4. Run `sudo aur-operator-report setup`. The package's install script says to;
+   it can't prompt itself, since pacman scriptlets must not wait for input.
+   `setup` takes the server URL and the profile from the `Server` of the
+   `[aur-operator]` section in `pacman.conf` (read with `pacman-conf`, so
+   `Include`s count), suggests the host name up to its first dot, and asks for
+   the token, hidden. It writes `/etc/aur-operator/reporter.conf` (mode 0600),
+   a TOML file:
 
    ```toml
    server = "https://aur-operator.example.com"
    token = "..."
    profile = "znver4"
-   # host = "shiva"          # default: the host name up to its first dot
+   host = "shiva"
    # repo = "aur-operator"   # the repo's section in pacman.conf
    ```
-5. Send the first report with `sudo aur-operator-report`. The install ran the
-   hook before the config existed, and editing the config doesn't run pacman.
+
+   and sends the first report, since the install ran the hook before the
+   config existed. Run again, it offers the current host and keeps the current
+   token if none is typed. For scripted setups, `--host` and
+   `--token-file` (`-` for stdin) skip the prompts.
 
 The publisher serves these steps, with the right URL and key filled in, at
 `/pacman/setup`.

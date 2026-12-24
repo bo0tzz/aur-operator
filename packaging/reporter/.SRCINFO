@@ -3,6 +3,7 @@ pkgbase = aur-operator-reporter
 	pkgver = 0.1.0
 	pkgrel = 1
 	url = https://github.com/bo0tzz/aur-operator
+	install = aur-operator-reporter.install
 	arch = x86_64
 	arch = aarch64
 	license = AGPL-3.0-only
