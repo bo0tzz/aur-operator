@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -36,7 +37,22 @@ jobs:
       IMAGE: ghcr.io/${{ github.repository_owner }}/aur-operator
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: podman build -f images/operator/Containerfile -t "$IMAGE:latest" -t "$IMAGE:sha-${GITHUB_SHA::12}" .
+      - if: startsWith(github.ref, 'refs/tags/v')
+        name: The tag matches every version in the repo
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          check() { [[ $2 == "$3" ]] || { echo "$1 says $2, the tag says $3"; exit 1; }; }
+          check Cargo.toml "$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)" "$v"
+          check "the chart version" "$(yq .version charts/aur-operator/Chart.yaml)" "$v"
+          check "the chart appVersion" "$(yq .appVersion charts/aur-operator/Chart.yaml)" "v$v"
+          check "the reporter PKGBUILD" "$(sed -n 's/^pkgver=//p' packaging/reporter/PKGBUILD)" "$v"
+          test -f "docs/releases/$GITHUB_REF_NAME.md" || { echo "no release notes at docs/releases/$GITHUB_REF_NAME.md"; exit 1; }
+      - run: |
+          args=()
+          if [[ $GITHUB_REF == refs/tags/v* ]]; then
+            args=(--build-arg AUR_OPERATOR_RELEASE=1)
+          fi
+          podman build "${args[@]}" -f images/operator/Containerfile -t "$IMAGE:sha-${GITHUB_SHA::12}" .
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v4.3.3
@@ -89,11 +105,20 @@ jobs:
         run: |
           kubectl -n aur-operator get all,pvc,events
           kubectl -n aur-operator logs -l app.kubernetes.io/part-of=aur-operator --all-containers --prefix --tail 200
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - if: github.event_name == 'push'
         run: |
-          podman login ghcr.io -u "${{ github.actor }}" --password-stdin <<<"${{ secrets.GITHUB_TOKEN }}"
-          podman push "$IMAGE:latest"
-          podman push "$IMAGE:sha-${GITHUB_SHA::12}"
+          if [[ $GITHUB_REF == refs/tags/v* ]]; then
+            tags=("$IMAGE:$GITHUB_REF_NAME")
+          else
+            tags=("$IMAGE:latest" "$IMAGE:sha-${GITHUB_SHA::12}")
+          fi
+          podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
+          for t in "${tags[@]}"; do
+            podman tag "$IMAGE:sha-${GITHUB_SHA::12}" "$t"
+            podman push "$t"
+          done
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   chart:
     runs-on: ubuntu-24.04
@@ -159,3 +184,28 @@ jobs:
           host = "ci2"
           CONF
           [[ $(stat -c %a /etc/aur-operator/reporter.conf) == 600 ]]
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [rust, image, chart, reporter-package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.3
+      - name: Push the chart
+        run: |
+          helm package charts/aur-operator
+          helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+          helm push "aur-operator-${GITHUB_REF_NAME#v}.tgz" "oci://ghcr.io/$GITHUB_REPOSITORY_OWNER/charts"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "docs/releases/$GITHUB_REF_NAME.md"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
