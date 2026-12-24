@@ -277,9 +277,7 @@ impl Controller {
         if let Err(e) = self.profile_configs(s).await {
             tracing::warn!("writing profile ConfigMaps: {e:#}");
         }
-        if let Err(e) = self.host_tokens(s).await {
-            tracing::warn!("writing host tokens: {e:#}");
-        }
+        self.host_tokens(s).await;
         match self.sync_builds(s).await {
             Ok(Some(d)) => next = next.min(d),
             Ok(None) => {}

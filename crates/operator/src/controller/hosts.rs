@@ -71,7 +71,8 @@ pub fn token_secret(host: &Host, namespace: &str, token: &str) -> Secret {
 }
 
 impl Controller {
-    pub(super) async fn host_tokens(&self, s: &Stores) -> anyhow::Result<()> {
+    /// Logs each Host's failure and goes on with the rest.
+    pub(super) async fn host_tokens(&self, s: &Stores) {
         let accounts: HashMap<String, _> = s.host_accounts.state().into_iter().map(|a| (a.name_any(), a)).collect();
         for host in s.hosts.state() {
             let name = host.name_any();
@@ -80,7 +81,11 @@ impl Controller {
             }
             let account_name = names::host_service_account(&name);
             match accounts.get(&account_name) {
-                None => self.create_account(&host).await?,
+                None => {
+                    if let Err(e) = self.create_account(&host).await {
+                        tracing::warn!(host = name, "{e:#}");
+                    }
+                }
                 Some(a) if !owned_by(a.as_ref(), host.as_ref()) => {
                     tracing::warn!(
                         host = name,
@@ -90,15 +95,14 @@ impl Controller {
                 Some(a) => {
                     let uid = a.uid().unwrap_or_default();
                     let token = host.status.as_ref().and_then(|s| s.token.as_ref());
-                    if needs_token(token, &uid, Timestamp::now()) {
-                        self.issue_token(&host, &uid)
-                            .await
-                            .with_context(|| format!("issuing a token for Host {name}"))?;
+                    if needs_token(token, &uid, Timestamp::now())
+                        && let Err(e) = self.issue_token(&host, &uid).await
+                    {
+                        tracing::warn!(host = name, "issuing a token: {e:#}");
                     }
                 }
             }
         }
-        Ok(())
     }
 
     async fn create_account(&self, host: &Host) -> anyhow::Result<()> {
