@@ -1,6 +1,36 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "config:recommended"
+    "config:recommended",
+    ":semanticCommits",
+    ":maintainLockFilesWeekly",
+    "docker:pinDigests",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "packageRules": [
+    {
+      "description": "Crates that ship in the binaries get fix(deps), so release-please cuts a release for them.",
+      "matchManagers": ["cargo"],
+      "matchDepTypes": ["dependencies", "workspace.dependencies"],
+      "semanticCommitType": "fix"
+    },
+    {
+      "description": "Containerfile images ship; CI job containers do not.",
+      "matchManagers": ["dockerfile"],
+      "semanticCommitType": "fix"
+    },
+    {
+      "description": "The alpm crates' major follows libalpm's and aur-depends passes alpm types through, so they move with the Arch images.",
+      "groupName": "Arch Linux and alpm",
+      "groupSlug": "arch-alpm",
+      "separateMajorMinor": false,
+      "matchPackageNames": ["/(^|/)archlinux$/", "alpm", "alpm-sys", "alpm-utils", "aur-depends"]
+    },
+    {
+      "description": "Each kind release supports a specific set of node images.",
+      "groupName": "kind",
+      "separateMajorMinor": false,
+      "matchDepNames": ["kubernetes-sigs/kind", "kindest/node"]
+    }
   ]
 }

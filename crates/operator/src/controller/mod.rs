@@ -3,7 +3,7 @@
 //!
 //! Two loops share watch caches of every resource:
 //! - the planner ([`planner`]) runs when a PackageSet, PackageSource or
-//!   BuildProfile changes, and every poll interval for upstream changes;
+//!   BuildProfile's spec changes, and every poll interval for upstream changes;
 //! - the reconciler ([`Reconciler`]) runs on any change and every few
 //!   seconds: it writes the profiles' ConfigMaps, moves builds along with
 //!   their Jobs, sets the Packages' conditions, and starts due builds.
@@ -71,20 +71,63 @@ pub struct Stores {
     pub host_accounts: Store<ServiceAccount>,
 }
 
-/// Starts a watch that fills a store and pokes `notify` on every change.
-fn watch<K>(api: Api<K>, config: watcher::Config, notify: Vec<Arc<Notify>>) -> (Store<K>, impl Stream<Item = ()>)
+/// Starts a watch that fills a store, pokes `on_change` on every change and
+/// `on_spec` only when an object's generation changes, so status writes
+/// (including the planner's own) don't wake the planner.
+fn watch<K>(
+    api: Api<K>,
+    config: watcher::Config,
+    on_change: Vec<Arc<Notify>>,
+    on_spec: Vec<Arc<Notify>>,
+) -> (Store<K>, impl Stream<Item = ()>)
 where
     K: Resource + Clone + std::fmt::Debug + serde::de::DeserializeOwned + Send + Sync + 'static,
     K::DynamicType: Default + Eq + std::hash::Hash + Clone,
 {
     let (store, writer) = reflector::store();
+    let mut generations = (!on_spec.is_empty()).then(Generations::default);
     let stream = reflector::reflector(writer, watcher(api, config))
         .default_backoff()
         .map(move |event| match event {
-            Ok(_) => notify.iter().for_each(|n| n.notify_one()),
+            Ok(event) => {
+                on_change.iter().for_each(|n| n.notify_one());
+                if generations.as_mut().is_some_and(|g| g.spec_changed(&event)) {
+                    on_spec.iter().for_each(|n| n.notify_one());
+                }
+            }
             Err(e) => tracing::warn!("watch error: {e}"),
         });
     (store, stream)
+}
+
+/// The last generation seen of each object, by uid.
+#[derive(Default)]
+struct Generations(HashMap<String, Option<i64>>);
+
+impl Generations {
+    fn spec_changed<K: Resource>(&mut self, event: &watcher::Event<K>) -> bool {
+        let key = |o: &K| o.meta().uid.clone().unwrap_or_else(|| o.name_any());
+        match event {
+            watcher::Event::Apply(o) => {
+                let generation = o.meta().generation;
+                self.0.insert(key(o), generation) != Some(generation)
+            }
+            watcher::Event::InitApply(o) => {
+                self.0.insert(key(o), o.meta().generation);
+                false
+            }
+            watcher::Event::Delete(o) => {
+                self.0.remove(&key(o));
+                true
+            }
+            watcher::Event::Init => {
+                self.0.clear();
+                false
+            }
+            // A relist can hide deletions made while the watch was down.
+            watcher::Event::InitDone => true,
+        }
+    }
 }
 
 /// Settings for the loops.
@@ -116,54 +159,63 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     let plan_now = Arc::new(Notify::new());
     let reconcile_now = Arc::new(Notify::new());
-    let both = vec![plan_now.clone(), reconcile_now.clone()];
-    let only = vec![reconcile_now.clone()];
+    let reconcile = vec![reconcile_now.clone()];
+    let plan = vec![plan_now.clone()];
     let labelled = watcher::Config::default().labels("app.kubernetes.io/name=aur-operator-builder");
 
     let (sets, w1) = watch(
         Api::<PackageSet>::namespaced(client.clone(), &namespace),
         Default::default(),
-        both.clone(),
+        reconcile.clone(),
+        plan.clone(),
     );
     let (sources, w2) = watch(
         Api::<PackageSource>::namespaced(client.clone(), &namespace),
         Default::default(),
-        both.clone(),
+        reconcile.clone(),
+        plan.clone(),
     );
     let (profiles, w3) = watch(
         Api::<BuildProfile>::all(client.clone()),
         Default::default(),
-        both.clone(),
+        reconcile.clone(),
+        plan.clone(),
     );
     let (packages, w4) = watch(
         Api::<Package>::namespaced(client.clone(), &namespace),
         Default::default(),
-        only.clone(),
+        reconcile.clone(),
+        Vec::new(),
     );
     let (builds, w5) = watch(
         Api::<PackageBuild>::namespaced(client.clone(), &namespace),
         Default::default(),
-        only.clone(),
+        reconcile.clone(),
+        Vec::new(),
     );
     let (jobs, w6) = watch(
         Api::<Job>::namespaced(client.clone(), &namespace),
         labelled.clone(),
-        only.clone(),
+        reconcile.clone(),
+        Vec::new(),
     );
     let (pods, w7) = watch(
         Api::<Pod>::namespaced(client.clone(), &namespace),
         labelled,
-        only.clone(),
+        reconcile.clone(),
+        Vec::new(),
     );
     let (hosts, w8) = watch(
         Api::<Host>::namespaced(client.clone(), &namespace),
         Default::default(),
-        only.clone(),
+        reconcile.clone(),
+        Vec::new(),
     );
     let (host_accounts, w9) = watch(
         Api::<ServiceAccount>::namespaced(client.clone(), &namespace),
         watcher::Config::default().labels(crate::names::HOST_LABEL),
-        only.clone(),
+        reconcile.clone(),
+        Vec::new(),
     );
     let watches = futures_util::stream::select_all(vec![
         w1.boxed(),
@@ -657,4 +709,37 @@ pub(crate) fn usable_profiles(store: &Store<BuildProfile>) -> Vec<Arc<BuildProfi
             ok
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use k8s_openapi::api::core::v1::ConfigMap;
+    use kube::runtime::watcher::Event;
+
+    use super::Generations;
+
+    fn object(generation: i64, data: &str) -> ConfigMap {
+        let mut o = ConfigMap::default();
+        o.metadata.uid = Some("uid-1".into());
+        o.metadata.generation = Some(generation);
+        o.data = Some([("status".to_owned(), data.to_owned())].into());
+        o
+    }
+
+    #[test]
+    fn only_generation_changes_wake_the_planner() {
+        let mut g = Generations::default();
+        assert!(!g.spec_changed(&Event::<ConfigMap>::Init));
+        assert!(!g.spec_changed(&Event::InitApply(object(1, "a"))));
+        assert!(g.spec_changed(&Event::<ConfigMap>::InitDone));
+        assert!(!g.spec_changed(&Event::Apply(object(1, "b"))), "a status write");
+        assert!(g.spec_changed(&Event::Apply(object(2, "b"))));
+        assert!(!g.spec_changed(&Event::Apply(object(2, "c"))));
+        assert!(g.spec_changed(&Event::Delete(object(2, "c"))));
+        assert!(g.spec_changed(&Event::Apply(object(2, "c"))), "recreated");
+
+        assert!(!g.spec_changed(&Event::<ConfigMap>::Init));
+        assert!(g.spec_changed(&Event::<ConfigMap>::InitDone));
+        assert!(g.0.is_empty(), "a relist forgets objects it didn't list");
+    }
 }
