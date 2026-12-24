@@ -23,10 +23,10 @@ follow `/pacman/setup` on the repo's URL on each machine.
    and `packaging/reporter/PKGBUILD` (`pkgver`), then regenerate
    `packaging/reporter/.SRCINFO` with `makepkg --printsrcinfo > .SRCINFO`.
 2. Write the notes in `docs/releases/vX.Y.Z.md`.
-3. Push the tag `vX.Y.Z`. CI checks the versions, pushes both images and the
-   chart tagged with it, and creates the GitHub release from the notes. GHCR
-   makes a new package private: the first time, make it public in its package
-   settings and re-run the release job.
+3. Push the tag `vX.Y.Z`. CI checks the versions, pushes both images tagged
+   `vX.Y.Z` and the chart as version `X.Y.Z`, and creates the GitHub release
+   from the notes. GHCR makes a new package private: the first time, make it
+   public in its package settings and re-run the release job.
 
 A release build of the controller defaults to the builder image and the
 reporter PKGBUILD of its own tag. A build from `main` uses `latest` and `main`.
