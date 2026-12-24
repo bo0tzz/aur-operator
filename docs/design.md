@@ -213,8 +213,8 @@ needs nothing from the AUR:
    ```
 
    and sends the first report, since the install ran the hook before the
-   config existed. Run again, it offers the current host and keeps the current
-   token if none is typed. For scripted setups, `--host` and
+   config existed. Run again, it offers the current host, and keeps the
+   current token if none is typed while the server and host are unchanged. For scripted setups, `--host` and
    `--token-file` (`-` for stdin) skip the prompts.
 
 The publisher serves these steps, with the right URL and key filled in, at
