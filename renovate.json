@@ -2,16 +2,59 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended",
+    ":semanticCommits",
+    ":maintainLockFilesWeekly",
     "docker:pinDigests",
     "helpers:pinGitHubActionDigests"
   ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Helm, as installed by azure/setup-helm",
+      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
+      "matchStrings": ["uses: azure/setup-helm@[^\\n]*\\n\\s+with:\\n\\s+version: (?<currentValue>\\S+)"],
+      "depNameTemplate": "helm/helm",
+      "datasourceTemplate": "github-releases",
+      "versioningTemplate": "semver"
+    },
+    {
+      "customType": "regex",
+      "description": "kind, as installed by helm/kind-action",
+      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
+      "matchStrings": ["uses: helm/kind-action@[^\\n]*\\n\\s+with:\\n\\s+version: (?<currentValue>\\S+)"],
+      "depNameTemplate": "kubernetes-sigs/kind",
+      "datasourceTemplate": "github-releases",
+      "versioningTemplate": "semver"
+    },
+    {
+      "customType": "regex",
+      "description": "The kind node image",
+      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
+      "matchStrings": ["node_image: (?<depName>kindest/node):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[0-9a-f]+)"],
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "docker"
+    }
+  ],
   "packageRules": [
     {
-      "description": "The alpm crates' major follows libalpm's, so they must move with pacman in the Arch images.",
+      "description": "Crates that ship in the binaries get fix(deps), so release-please cuts a release for them.",
+      "matchManagers": ["cargo"],
+      "matchDepTypes": ["dependencies", "workspace.dependencies"],
+      "semanticCommitType": "fix"
+    },
+    {
+      "description": "The alpm crates' major follows libalpm's and aur-depends passes alpm types through, so they move with the Arch images.",
       "groupName": "Arch Linux and alpm",
       "groupSlug": "arch-alpm",
       "separateMajorMinor": false,
-      "matchPackageNames": ["/(^|/)archlinux$/", "alpm", "alpm-sys", "alpm-utils"]
+      "semanticCommitType": "fix",
+      "matchPackageNames": ["/(^|/)archlinux$/", "alpm", "alpm-sys", "alpm-utils", "aur-depends"]
+    },
+    {
+      "description": "Each kind release supports a specific set of node images.",
+      "groupName": "kind",
+      "separateMajorMinor": false,
+      "matchDepNames": ["kubernetes-sigs/kind", "kindest/node"]
     }
   ]
 }
