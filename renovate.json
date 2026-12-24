@@ -15,11 +15,15 @@
       "semanticCommitType": "fix"
     },
     {
+      "description": "Containerfile images ship; CI job containers do not.",
+      "matchManagers": ["dockerfile"],
+      "semanticCommitType": "fix"
+    },
+    {
       "description": "The alpm crates' major follows libalpm's and aur-depends passes alpm types through, so they move with the Arch images.",
       "groupName": "Arch Linux and alpm",
       "groupSlug": "arch-alpm",
       "separateMajorMinor": false,
-      "semanticCommitType": "fix",
       "matchPackageNames": ["/(^|/)archlinux$/", "alpm", "alpm-sys", "alpm-utils", "aur-depends"]
     },
     {
