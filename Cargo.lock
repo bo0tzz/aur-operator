@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "aur-operator"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "alpm",
  "anyhow",
@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "aur-operator-api"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "k8s-openapi",
  "kube",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "aur-operator-builder"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "alpm",
  "alpm-utils",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "aur-operator-reporter"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "aur-operator-api",
