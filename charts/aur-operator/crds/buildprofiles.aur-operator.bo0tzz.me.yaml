@@ -182,7 +182,7 @@ spec:
                 - message: must be a positive duration, e.g. 3h or 90m
                   rule: duration(self) > duration('0s')
               tolerations:
-                description: Tolerations for the build pods.
+                description: Tolerations for the build pods, at most 32.
                 items:
                   description: >-
                     The pod this Toleration is attached to tolerates any taint that matches the
