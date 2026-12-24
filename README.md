@@ -11,22 +11,53 @@ Status: early, `v1alpha1`. See [docs/design.md](docs/design.md) for how it works
 
 ## Install
 
-Each [release](https://github.com/bo0tzz/aur-operator/releases) says how to
-install it. In short: install the Helm chart from
-`oci://ghcr.io/bo0tzz/charts/aur-operator`, create a `Host` per machine, and
-follow `/pacman/setup` on the repo's URL on each machine.
+1. Install the chart. The publisher needs a ReadWriteMany volume, and the repo must be reachable from your hosts, here through a Gateway API route on the Gateway's HTTPS listener (`sectionName`):
+
+   ```sh
+   helm install aur-operator oci://ghcr.io/bo0tzz/charts/aur-operator --version X.Y.Z \
+     --namespace aur-operator --create-namespace \
+     --set route.enabled=true --set route.hostname=aur.example.com \
+     --set 'route.parentRefs[0].name=gateway' --set 'route.parentRefs[0].sectionName=https'
+   ```
+
+   See the chart's `values.yaml` for build profiles, the build cache and the rest.
+
+2. For each host, create a `Host` named after it:
+
+   ```sh
+   kubectl -n aur-operator apply -f - <<'YAML'
+   apiVersion: aur-operator.bo0tzz.me/v1alpha1
+   kind: Host
+   metadata:
+     name: myhost
+   spec: {}
+   YAML
+   kubectl -n aur-operator wait --for=create secret/aur-operator-host-myhost --timeout=60s
+   kubectl -n aur-operator get secret aur-operator-host-myhost -o jsonpath='{.data.token}' | base64 -d
+   ```
+
+3. On the host, follow `https://aur.example.com/pacman/setup`: add the `[aur-operator]` repo to `pacman.conf`, import and locally sign its key, then `pacman -Sy aur-operator-reporter` and `sudo aur-operator-report setup` with the token from step 2.
+
+The host's AUR packages then build in the cluster, and `pacman -Syu` installs them from the repo.
+
+Each [release](https://github.com/bo0tzz/aur-operator/releases) lists what
+changed. The images are `ghcr.io/bo0tzz/aur-operator:vX.Y.Z` and
+`ghcr.io/bo0tzz/aur-operator-builder:vX.Y.Z`.
 
 ## Releasing
 
-1. Set the version in `Cargo.toml` (`[workspace.package]`), `Cargo.lock`,
-   `charts/aur-operator/Chart.yaml` (`version`, and `appVersion` with a `v`)
-   and `packaging/reporter/PKGBUILD` (`pkgver`), then regenerate
-   `packaging/reporter/.SRCINFO` with `makepkg --printsrcinfo > .SRCINFO`.
-2. Write the notes in `docs/releases/vX.Y.Z.md`.
-3. Push the tag `vX.Y.Z`. CI checks the versions, pushes both images tagged
-   `vX.Y.Z` and the chart as version `X.Y.Z`, and creates the GitHub release
-   from the notes. GHCR makes a new package private: the first time, make it
-   public in its package settings and re-run the release job.
+PR titles follow [Conventional Commits](https://www.conventionalcommits.org)
+(`feat:`, `fix:`, `feat!:`), and CI checks them. [release-please](https://github.com/googleapis/release-please)
+keeps a release PR open that bumps every version and writes `CHANGELOG.md`.
+Merging it tags `vX.Y.Z` and creates the GitHub release. The tag pushes both
+images and the chart.
+
+The `RELEASE_PLEASE_TOKEN` secret holds a fine-grained PAT for this repository
+with read and write access to contents, issues and pull requests. A release PR
+opened with the workflow's own token would not run CI.
+
+GHCR makes a new package private: after the first release, make the chart's
+package public in its package settings and re-run the `publish-chart` job.
 
 A release build of the controller defaults to the builder image and the
 reporter PKGBUILD of its own tag. A build from `main` uses `latest` and `main`.
