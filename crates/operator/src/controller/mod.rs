@@ -34,7 +34,7 @@ use aur_operator_api::crd::{
 };
 use futures_util::{Stream, StreamExt};
 use k8s_openapi::api::batch::v1::Job;
-use k8s_openapi::api::core::v1::{ConfigMap, Pod, Secret};
+use k8s_openapi::api::core::v1::{ConfigMap, Pod, ServiceAccount};
 use k8s_openapi::jiff::Timestamp;
 use kube::api::{Api, DeleteParams, Patch, PatchParams, PostParams, PropagationPolicy};
 use kube::runtime::events::{Event, EventType, Recorder, Reporter};
@@ -66,8 +66,8 @@ pub struct Stores {
     pub jobs: Store<Job>,
     pub pods: Store<Pod>,
     pub hosts: Store<Host>,
-    /// The Hosts' token Secrets.
-    pub host_tokens: Store<Secret>,
+    /// The Hosts' ServiceAccounts.
+    pub host_accounts: Store<ServiceAccount>,
 }
 
 /// Starts a watch that fills a store and pokes `notify` on every change.
@@ -159,8 +159,8 @@ pub async fn run(
         Default::default(),
         only.clone(),
     );
-    let (host_tokens, w9) = watch(
-        Api::<Secret>::namespaced(client.clone(), &namespace),
+    let (host_accounts, w9) = watch(
+        Api::<ServiceAccount>::namespaced(client.clone(), &namespace),
         watcher::Config::default().labels(crate::names::HOST_LABEL),
         only.clone(),
     );
@@ -186,7 +186,7 @@ pub async fn run(
         jobs,
         pods,
         hosts,
-        host_tokens,
+        host_accounts,
     };
     let ready = "a watch stopped before its first list";
     stores.sets.wait_until_ready().await.context(ready)?;
@@ -197,7 +197,7 @@ pub async fn run(
     stores.jobs.wait_until_ready().await.context(ready)?;
     stores.pods.wait_until_ready().await.context(ready)?;
     stores.hosts.wait_until_ready().await.context(ready)?;
-    stores.host_tokens.wait_until_ready().await.context(ready)?;
+    stores.host_accounts.wait_until_ready().await.context(ready)?;
     tracing::info!("watches ready");
     let _ = stores_tx.send(Some(stores.clone()));
 

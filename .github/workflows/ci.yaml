@@ -67,6 +67,7 @@ jobs:
           EOF
           timeout 60 bash -c 'until kubectl -n aur-operator get secret aur-operator-host-ci; do sleep 2; done'
           token=$(kubectl -n aur-operator get secret aur-operator-host-ci -o jsonpath='{.data.token}' | base64 -d)
+          ! kubectl --token="$token" get --raw /api
           kubectl -n aur-operator port-forward svc/aur-operator-intake 8081 &
           report() {
             curl -sS -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $token" \

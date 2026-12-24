@@ -23,17 +23,22 @@ spec:
     - jsonPath: .status.lastReportAt
       name: Reported
       type: date
+    - jsonPath: .status.token.expiresAt
+      name: Token expires
+      type: date
     name: v1alpha1
     schema:
       openAPIV3Schema:
         description: >-
           A machine that may report. Named after the host, a DNS label. The controller
-          keeps its report token in the Secret `aur-operator-host-{name}`.
+          gives it a ServiceAccount and keeps its report token in the Secret
+          `aur-operator-host-{name}`.
         properties:
           spec:
             description: |-
               A machine that may report. Named after the host, a DNS label. The
-              controller keeps its report token in the Secret `aur-operator-host-{name}`.
+              controller gives it a ServiceAccount and keeps its report token in the
+              Secret `aur-operator-host-{name}`.
             type: object
           status:
             nullable: true
@@ -109,6 +114,29 @@ spec:
                 description: The profile of the last accepted report.
                 nullable: true
                 type: string
+              token:
+                description: The token in the Secret, written by the controller.
+                nullable: true
+                properties:
+                  expiresAt:
+                    description: The API server can cap a token's lifetime below what the controller asks for.
+                    format: date-time
+                    type: string
+                  issuedAt:
+                    description: >-
+                      Time is a wrapper around time.Time which supports correct marshaling to YAML
+                      and JSON.  Wrappers are provided for many of the factory methods that the time
+                      package offers.
+                    format: date-time
+                    type: string
+                  serviceAccountUID:
+                    description: The ServiceAccount it was issued for. Deleting that ServiceAccount revokes it.
+                    type: string
+                required:
+                - expiresAt
+                - issuedAt
+                - serviceAccountUID
+                type: object
             type: object
         required:
         - spec

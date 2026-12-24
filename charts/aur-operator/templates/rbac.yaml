@@ -54,8 +54,14 @@ rules:
     resources: [configmaps]
     verbs: [get, create, update, patch]
   - apiGroups: [""]
+    resources: [serviceaccounts]
+    verbs: [get, list, watch, create]
+  - apiGroups: [""]
+    resources: [serviceaccounts/token]
+    verbs: [create]
+  - apiGroups: [""]
     resources: [secrets]
-    verbs: [get, list, watch, create, update]
+    verbs: [create, patch]
   - apiGroups: [events.k8s.io]
     resources: [events]
     verbs: [create, patch]
@@ -151,6 +157,9 @@ metadata:
   labels:
     {{- include "aur-operator.labels" . | nindent 4 }}
 rules:
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
   - apiGroups: [aur-operator.bo0tzz.me]
     resources: [buildprofiles]
     verbs: [get, list, watch]

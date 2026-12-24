@@ -1,9 +1,9 @@
 //! Intake (`docs/design.md` § 1, Transport): hosts `PUT` their report, and
 //! intake writes it into the host's PackageSet and the Host's status.
 //!
-//! Hosts authenticate with a bearer token per host. The controller keeps each
-//! `Host`'s token in a Secret it owns ([`names::host_token_secret`]); intake
-//! reads those Secrets from the controller's watch cache. The `200` body lists
+//! Hosts authenticate with a token of their Host's ServiceAccount, for the
+//! audience [`names::INTAKE_AUDIENCE`] (see [`crate::controller::hosts`]);
+//! intake checks it with a `TokenReview`. The `200` body lists
 //! this host's packages that are failing or building, for the pacman hook to
 //! print.
 
@@ -23,11 +23,12 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::put;
 use axum::{Router, body::Bytes};
+use k8s_openapi::api::authentication::v1::{TokenReview, TokenReviewSpec, TokenReviewStatus};
+use k8s_openapi::api::core::v1::ServiceAccount;
 use k8s_openapi::jiff::Timestamp;
-use kube::api::{Api, Patch, PatchParams};
+use kube::api::{Api, Patch, PatchParams, PostParams};
 use kube::{Client, Resource, ResourceExt};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 use crate::controller::Stores;
 use crate::controller::owned_by;
@@ -41,23 +42,13 @@ const MAX_BODY: usize = 1 << 20;
 
 /// What intake needs from the cluster.
 pub trait Backend: Send + Sync + 'static {
-    /// The Host whose token hashes to `token_hash` (lowercase hex SHA-256).
-    fn host_for(&self, token_hash: &str) -> impl Future<Output = anyhow::Result<Option<Host>>> + Send;
+    /// The Host a token belongs to.
+    fn authenticate(&self, token: &str) -> impl Future<Output = anyhow::Result<Option<Host>>> + Send;
     fn profile(&self, name: &str) -> impl Future<Output = anyhow::Result<Option<BuildProfile>>> + Send;
     fn package_set(&self, host: &str) -> impl Future<Output = anyhow::Result<Option<PackageSet>>> + Send;
     fn write_package_set(&self, set: &PackageSet) -> impl Future<Output = anyhow::Result<()>> + Send;
     fn write_host_status(&self, host: &str, status: &HostStatus) -> impl Future<Output = anyhow::Result<()>> + Send;
     fn package(&self, name: &str) -> impl Future<Output = anyhow::Result<Option<Package>>> + Send;
-}
-
-/// The hex SHA-256 of a token.
-pub fn token_hash(token: &str) -> String {
-    hex::encode(Sha256::digest(token.trim().as_bytes()))
-}
-
-/// A new random token.
-pub fn new_token() -> String {
-    hex::encode(rand::random::<[u8; 32]>())
 }
 
 pub fn router<B: Backend>(backend: Arc<B>) -> Router {
@@ -115,7 +106,7 @@ async fn handle<B: Backend>(
     else {
         return Ok(text(StatusCode::UNAUTHORIZED, "missing bearer token"));
     };
-    let Some(host_obj) = backend.host_for(&token_hash(token)).await? else {
+    let Some(host_obj) = backend.authenticate(token.trim()).await? else {
         return Ok(text(StatusCode::UNAUTHORIZED, "unknown token"));
     };
     let token_host = host_obj.name_any();
@@ -167,11 +158,18 @@ async fn handle<B: Backend>(
         tracing::info!(host, packages = report.len(), "stored a report");
     }
 
-    let mut status = host_obj.status.clone().unwrap_or_default();
-    status.last_report_at = Some(Time(Timestamp::now()));
-    status.profile = Some(query.profile.clone());
-    status.arch = Some(arch);
-    status.packages = Some(u32::try_from(report.len()).unwrap_or(u32::MAX));
+    let mut status = HostStatus {
+        last_report_at: Some(Time(Timestamp::now())),
+        profile: Some(query.profile.clone()),
+        arch: Some(arch),
+        packages: Some(u32::try_from(report.len()).unwrap_or(u32::MAX)),
+        conditions: host_obj
+            .status
+            .as_ref()
+            .map(|s| s.conditions.clone())
+            .unwrap_or_default(),
+        ..Default::default()
+    };
     set_rejected(&mut status, &host_obj, "False", "Accepted", "");
     write_host_status(backend, host, &status).await;
 
@@ -283,8 +281,8 @@ fn attention_line(name: &str, installed: &Version, package: &Package) -> Option<
     None
 }
 
-/// The cluster backend: Hosts, their token Secrets, profiles and Packages from
-/// the controller's watch caches; PackageSets from the API.
+/// The cluster backend: Hosts, their ServiceAccounts, profiles and Packages
+/// from the controller's watch caches; tokens and PackageSets from the API.
 pub struct KubeBackend {
     pub client: Client,
     pub namespace: String,
@@ -299,39 +297,54 @@ impl KubeBackend {
     }
 }
 
-/// The Host a token Secret authenticates, if it is that Host's current one.
-pub fn token_owner(secret: &k8s_openapi::api::core::v1::Secret, hosts: &[Arc<Host>]) -> Option<Arc<Host>> {
-    let name = secret.labels().get(names::HOST_LABEL)?;
-    if secret.name_any() != names::host_token_secret(name) {
+/// The Host a reviewed token belongs to: an authenticated token for the intake
+/// audience, of the ServiceAccount that the Host of that name currently owns.
+pub fn reviewed_host(
+    review: &TokenReviewStatus,
+    namespace: &str,
+    accounts: &[Arc<ServiceAccount>],
+    hosts: &[Arc<Host>],
+) -> Option<Arc<Host>> {
+    if review.authenticated != Some(true) || !review.audiences.iter().flatten().any(|a| a == names::INTAKE_AUDIENCE) {
         return None;
     }
-    hosts
+    let user = review.user.as_ref()?;
+    let account_name = user
+        .username
+        .as_deref()?
+        .strip_prefix(&format!("system:serviceaccount:{namespace}:"))?;
+    let account = accounts.iter().find(|a| a.name_any() == account_name)?;
+    if account.uid() != user.uid {
+        return None;
+    }
+    let host = hosts
         .iter()
-        .find(|h| h.name_any() == *name)
-        .filter(|h| h.metadata.deletion_timestamp.is_none() && owned_by(secret, h.as_ref()))
-        .cloned()
+        .find(|h| names::host_service_account(&h.name_any()) == account_name)?;
+    (host.metadata.deletion_timestamp.is_none() && owned_by(account.as_ref(), host.as_ref())).then(|| host.clone())
 }
-
-/// The token a Host token Secret holds.
-pub fn secret_token(secret: &k8s_openapi::api::core::v1::Secret) -> Option<&str> {
-    let token = secret.data.as_ref()?.get(names::HOST_TOKEN_KEY)?;
-    std::str::from_utf8(&token.0)
-        .ok()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-}
-
 impl Backend for KubeBackend {
-    async fn host_for(&self, token_hash: &str) -> anyhow::Result<Option<Host>> {
+    async fn authenticate(&self, token: &str) -> anyhow::Result<Option<Host>> {
+        let review = TokenReview {
+            spec: TokenReviewSpec {
+                token: Some(token.to_owned()),
+                audiences: Some(vec![names::INTAKE_AUDIENCE.to_owned()]),
+            },
+            ..Default::default()
+        };
+        let api: Api<TokenReview> = Api::all(self.client.clone());
+        let review = api
+            .create(&PostParams::default(), &review)
+            .await?
+            .status
+            .unwrap_or_default();
         let stores = self.stores().await?;
-        let hosts = stores.hosts.state();
-        Ok(stores
-            .host_tokens
-            .state()
-            .iter()
-            .filter(|s| secret_token(s).is_some_and(|t| self::token_hash(t) == token_hash))
-            .find_map(|s| token_owner(s, &hosts))
-            .map(|h| h.as_ref().clone()))
+        let host = reviewed_host(
+            &review,
+            &self.namespace,
+            &stores.host_accounts.state(),
+            &stores.hosts.state(),
+        );
+        Ok(host.map(|h| h.as_ref().clone()))
     }
 
     async fn profile(&self, name: &str) -> anyhow::Result<Option<BuildProfile>> {
@@ -408,8 +421,8 @@ mod tests {
     }
 
     impl Backend for Fake {
-        async fn host_for(&self, hash: &str) -> anyhow::Result<Option<Host>> {
-            Ok((hash == token_hash("shiva-token")).then(|| {
+        async fn authenticate(&self, token: &str) -> anyhow::Result<Option<Host>> {
+            Ok((token == "shiva-token").then(|| {
                 let mut h = Host::new("shiva", Default::default());
                 h.metadata.uid = Some("uid-shiva".into());
                 h.status = self.host_statuses.lock().unwrap().get("shiva").cloned();
@@ -584,34 +597,47 @@ mod tests {
     }
 
     #[test]
-    fn only_the_hosts_own_secret_authenticates() {
+    fn only_the_hosts_current_account_authenticates() {
+        use k8s_openapi::api::authentication::v1::UserInfo;
+
         let mut h = Host::new("shiva", Default::default());
         h.metadata.uid = Some("uid-1".into());
+        let mut account = crate::controller::hosts::service_account(&h, "aur");
+        account.metadata.uid = Some("sa-1".into());
+        let review = TokenReviewStatus {
+            authenticated: Some(true),
+            audiences: Some(vec![names::INTAKE_AUDIENCE.into()]),
+            user: Some(UserInfo {
+                username: Some("system:serviceaccount:aur:aur-operator-host-shiva".into()),
+                uid: Some("sa-1".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
         let hosts = vec![Arc::new(h.clone())];
-        let secret = crate::controller::hosts::token_secret(&h, "aur");
-        assert!(token_owner(&secret, &hosts).is_some());
-        assert!(secret_token(&secret).is_some());
+        let accounts = vec![Arc::new(account.clone())];
+        assert!(reviewed_host(&review, "aur", &accounts, &hosts).is_some());
+        assert!(reviewed_host(&review, "other", &accounts, &hosts).is_none());
 
-        let mut renamed = secret.clone();
-        renamed.metadata.name = Some("other".into());
-        assert!(token_owner(&renamed, &hosts).is_none());
+        let mut api_server = review.clone();
+        api_server.audiences = Some(vec!["https://kubernetes.default.svc".into()]);
+        assert!(reviewed_host(&api_server, "aur", &accounts, &hosts).is_none());
+
+        let mut refused = review.clone();
+        refused.authenticated = Some(false);
+        assert!(reviewed_host(&refused, "aur", &accounts, &hosts).is_none());
+
+        let mut old_account = review.clone();
+        old_account.user.as_mut().unwrap().uid = Some("sa-0".into());
+        assert!(reviewed_host(&old_account, "aur", &accounts, &hosts).is_none());
 
         let mut recreated = h.clone();
         recreated.metadata.uid = Some("uid-2".into());
-        assert!(token_owner(&secret, &[Arc::new(recreated)]).is_none());
-        assert!(token_owner(&secret, &[]).is_none());
+        assert!(reviewed_host(&review, "aur", &accounts, &[Arc::new(recreated)]).is_none());
+        assert!(reviewed_host(&review, "aur", &accounts, &[]).is_none());
 
         let mut terminating = h.clone();
         terminating.metadata.deletion_timestamp = Some(Time(Timestamp::now()));
-        assert!(token_owner(&secret, &[Arc::new(terminating)]).is_none());
-    }
-
-    #[test]
-    fn hashes_tokens_as_hex_sha256() {
-        assert_eq!(
-            token_hash("abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(token_hash("abc\n"), token_hash("abc"));
+        assert!(reviewed_host(&review, "aur", &accounts, &[Arc::new(terminating)]).is_none());
     }
 }
