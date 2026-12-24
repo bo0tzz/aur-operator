@@ -170,9 +170,15 @@ jobs:
           CONF
           [[ $(stat -c %a /etc/aur-operator/reporter.conf) == 600 ]]
 
+  builder:
+    uses: ./.github/workflows/builder.yaml
+    permissions:
+      contents: read
+      packages: write
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: image
+    needs: [image, builder]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
