@@ -1,7 +1,12 @@
+{{- if .Values.defaultProfile.enabled }}
 apiVersion: aur-operator.bo0tzz.me/v1alpha1
 kind: BuildProfile
 metadata:
   name: x86-64
+  labels:
+    {{- include "aur-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   arch: x86_64
   makepkgConf: |
@@ -9,3 +14,4 @@ spec:
     CXXFLAGS="$CFLAGS -Wp,-D_GLIBCXX_ASSERTIONS"
     RUSTFLAGS="-Cforce-frame-pointers=yes"
   timeout: 3h
+{{- end }}

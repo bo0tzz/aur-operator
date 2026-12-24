@@ -1,0 +1,129 @@
+{{- $rwx := has "ReadWriteMany" .Values.publisher.persistence.accessModes }}
+{{- if and (gt (int .Values.publisher.replicas) 1) (not $rwx) }}
+{{- fail "publisher.replicas > 1 needs ReadWriteMany in publisher.persistence.accessModes" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aur-operator-publisher
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: aur-operator-publisher
+    {{- include "aur-operator.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.publisher.replicas }}
+  strategy:
+    {{- if $rwx }}
+    type: RollingUpdate
+    {{- else }}
+    # A ReadWriteOnce volume can't attach to the new pod while the old one holds it.
+    type: Recreate
+    {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aur-operator-publisher
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aur-operator-publisher
+        {{- include "aur-operator.labels" . | nindent 8 }}
+      {{- with .Values.publisher.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: aur-operator-publisher
+      securityContext:
+        {{- include "aur-operator.podSecurityContext" . | nindent 8 }}
+      {{- include "aur-operator.scheduling" (merge (dict "imagePullSecrets" .Values.imagePullSecrets) .Values.publisher) | nindent 6 }}
+      containers:
+        - name: publisher
+          image: {{ include "aur-operator.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [publisher]
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- with include "aur-operator.publisherBaseUrl" . }}
+            - name: PUBLISHER_BASE_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.publisher.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            {{- include "aur-operator.containerSecurityContext" . | nindent 12 }}
+          {{- with .Values.publisher.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: aur-operator-publisher
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aur-operator-publisher
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: aur-operator-publisher
+    {{- include "aur-operator.labels" . | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: aur-operator-publisher
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: aur-operator-publisher
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: aur-operator-publisher
+    {{- include "aur-operator.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aur-operator-publisher
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: aur-operator-publisher
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: aur-operator-publisher
+    {{- include "aur-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    {{- toYaml .Values.publisher.persistence.accessModes | nindent 4 }}
+  {{- with .Values.publisher.persistence.storageClassName }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.publisher.persistence.size }}

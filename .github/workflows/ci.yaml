@@ -37,11 +37,46 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: podman build -f images/operator/Containerfile -t "$IMAGE:latest" -t "$IMAGE:sha-${GITHUB_SHA::12}" .
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.3
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          version: v0.33.0
+          node_image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+      - name: Install the chart with this image
+        run: |
+          podman save -o operator.tar "$IMAGE:sha-${GITHUB_SHA::12}"
+          kind load image-archive operator.tar --name chart-testing
+          helm install aur-operator charts/aur-operator --namespace aur-operator --create-namespace --wait --timeout 5m \
+            --set image.repository="$IMAGE" --set image.tag="sha-${GITHUB_SHA::12}" --set image.pullPolicy=Never \
+            --set publisher.replicas=1 --set "publisher.persistence.accessModes={ReadWriteOnce}"
+          kubectl -n aur-operator get secret aur-operator-signing-key
+          kubectl get buildprofile x86-64
+      - if: failure()
+        run: |
+          kubectl -n aur-operator get all,pvc,events
+          kubectl -n aur-operator logs -l app.kubernetes.io/part-of=aur-operator --all-containers --prefix --tail 200
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           podman login ghcr.io -u "${{ github.actor }}" --password-stdin <<<"${{ secrets.GITHUB_TOKEN }}"
           podman push "$IMAGE:latest"
           podman push "$IMAGE:sha-${GITHUB_SHA::12}"
+
+  chart:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.3
+      - run: helm lint --strict charts/aur-operator
+      - run: helm template aur-operator charts/aur-operator --namespace aur-operator > /dev/null
+      - run: |
+          helm template aur-operator charts/aur-operator --namespace aur-operator \
+            --set route.enabled=true --set route.hostname=aur.example.com --set "route.parentRefs[0].name=gateway" \
+            --set buildCache.enabled=true --set publisher.replicas=1 --set "publisher.persistence.accessModes={ReadWriteOnce}" \
+            > /dev/null
 
   reporter-package:
     runs-on: ubuntu-24.04

@@ -1,0 +1,69 @@
+image:
+  repository: ghcr.io/bo0tzz/aur-operator
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+builderImage:
+  repository: ghcr.io/bo0tzz/aur-operator-builder
+  # Defaults to the chart's appVersion.
+  tag: ""
+
+imagePullSecrets: []
+
+controller:
+  replicas: 2
+  maxConcurrentBuilds: 2
+  # Extra environment variables, e.g. CONTROLLER_POLL_INTERVAL (see `aur-operator controller --help`).
+  env: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+# A ReadWriteMany volume for the builds' source and ccache caches.
+buildCache:
+  enabled: false
+  size: 50Gi
+  storageClassName: ""
+
+publisher:
+  replicas: 2
+  # The public https:// URL shown in /pacman/setup. Defaults to https://<route.hostname>.
+  baseUrl: ""
+  persistence:
+    size: 100Gi
+    storageClassName: ""
+    # More than one replica needs ReadWriteMany.
+    accessModes: [ReadWriteMany]
+  # Extra environment variables (see `aur-operator publisher --help`).
+  env: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 1Gi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+# An HTTPRoute for the paths hosts use. Hosts send their report token, so attach it to an HTTPS listener only.
+route:
+  enabled: false
+  hostname: ""
+  parentRefs: []
+  # - name: gateway
+  #   namespace: gateway-system
+  #   sectionName: https
+  annotations: {}
+
+defaultProfile:
+  enabled: true
