@@ -21,7 +21,7 @@ nix = { version = "0.32.0", features = ["hostname", "feature", "fs"] }
 pacmanconf = "3.1.0"
 serde.workspace = true
 tempfile = "3.27.0"
-toml = "0.9"
+toml = "1.0"
 ureq = { version = "3.6.0", features = ["platform-verifier"] }
 
 [lints]
