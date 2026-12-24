@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use aur_operator_api::crd::{
@@ -24,6 +24,7 @@ use kube::runtime::reflector::Store;
 use kube::{Client, ResourceExt};
 use srcinfo::Srcinfo;
 
+use super::aur::{AurGate, BackingOff};
 use super::plan::{BaseFacts, edges, source_ref, wanted_by};
 use super::resolve::{FoundBase, Origin, Resolver};
 use super::sources::{self, BUILTIN, FoundPkgbuild, ScannedSource, SourceSpec};
@@ -38,6 +39,8 @@ pub const REPORTER: &str = "aur-operator-reporter";
 const MAX_ROUNDS: usize = 4;
 /// How many git operations run at once.
 const GIT_CONCURRENCY: usize = 8;
+/// How long an AUR base's HEAD is trusted while its `LastModified` stays the same.
+const RECHECK: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, Debug)]
 pub struct PlannerConfig {
@@ -56,6 +59,15 @@ pub struct Planner {
     srcinfos: Mutex<HashMap<(String, String, String), Srcinfo>>,
     /// The last good scan of each source, used when a clone fails.
     scans: Mutex<HashMap<String, ScannedSource>>,
+    aur: AurGate,
+    aur_heads: Mutex<HashMap<String, AurHead>>,
+}
+
+/// An AUR base's HEAD as last read, and its `LastModified` then.
+struct AurHead {
+    last_modified: i64,
+    commit: String,
+    checked: Instant,
 }
 
 /// What the planner knows about one pkgbase in one profile.
@@ -63,6 +75,8 @@ struct Planned {
     found: FoundBase,
     facts: Option<BaseFacts>,
     vcs_ref: Option<String>,
+    /// Not read because the AUR was unavailable.
+    skipped: bool,
 }
 
 impl Planner {
@@ -74,6 +88,8 @@ impl Planner {
             config,
             srcinfos: Mutex::default(),
             scans: Mutex::default(),
+            aur: AurGate::default(),
+            aur_heads: Mutex::default(),
         }
     }
 
@@ -315,6 +331,13 @@ impl Planner {
                 break;
             }
         }
+        // Planning without a skipped provider's facts would drop its consumers'
+        // edges to it, and with them the provider itself.
+        let skipped = planned.values().filter(|p| p.skipped).count();
+        anyhow::ensure!(
+            skipped == 0,
+            "the AUR was unavailable for {skipped} bases; leaving the profile as it is"
+        );
 
         let facts: BTreeMap<String, BaseFacts> = planned
             .iter()
@@ -406,8 +429,14 @@ impl Planner {
             .collect();
         let results: Vec<Planned> = stream::iter(todo)
             .map(|found| async move {
+                let mut skipped = false;
                 let facts = match self.base_facts(&found, scanned, arch).await {
                     Ok(f) => Some(f),
+                    Err(e) if e.downcast_ref::<BackingOff>().is_some() => {
+                        tracing::debug!(pkgbase = found.pkgbase, "not read: {e}");
+                        skipped = true;
+                        None
+                    }
                     Err(e) => {
                         tracing::warn!(pkgbase = found.pkgbase, "reading the source failed: {e:#}");
                         None
@@ -428,7 +457,12 @@ impl Planner {
                     Some(_) => Some(String::new()),
                     None => old_ref,
                 };
-                Planned { found, facts, vcs_ref }
+                Planned {
+                    found,
+                    facts,
+                    vcs_ref,
+                    skipped,
+                }
             })
             .buffer_unordered(GIT_CONCURRENCY)
             .collect()
@@ -448,14 +482,16 @@ impl Planner {
         match &found.origin {
             Origin::Aur => {
                 let source = source_ref(&found.origin, &found.pkgbase, &self.config.aur_url, None);
-                let commit = git::ls_remote(&source.url, "HEAD").await?;
+                let commit = self.aur_head(found, &source.url).await?;
                 let key = (source.url.clone(), commit.clone(), String::new());
                 let cached = self.srcinfos.lock().unwrap().get(&key).cloned();
                 let srcinfo = match cached {
                     Some(s) => s,
                     None => {
                         let dir = tempfile::tempdir_in(&self.config.scratch)?;
-                        let text = git::show_file(&source.url, &commit, ".SRCINFO", dir.path())
+                        let text = self
+                            .aur
+                            .run(git::show_file(&source.url, &commit, ".SRCINFO", dir.path()))
                             .await?
                             .context("the AUR repo has no .SRCINFO")?;
                         let s: Srcinfo = text.parse().context("parsing .SRCINFO")?;
@@ -503,6 +539,27 @@ impl Planner {
                 ))
             }
         }
+    }
+
+    /// The commit at an AUR base's HEAD. Asks the AUR only when the RPC's
+    /// `LastModified` changed since the last read, or that read is old.
+    async fn aur_head(&self, found: &FoundBase, url: &str) -> anyhow::Result<String> {
+        let now = Instant::now();
+        if let Some(commit) = known_head(&self.aur_heads.lock().unwrap(), found, now) {
+            return Ok(commit);
+        }
+        let commit = self.aur.run(git::ls_remote(url, "HEAD")).await?;
+        if let Some(last_modified) = found.last_modified {
+            self.aur_heads.lock().unwrap().insert(
+                found.pkgbase.clone(),
+                AurHead {
+                    last_modified,
+                    commit: commit.clone(),
+                    checked: now,
+                },
+            );
+        }
+        Ok(commit)
     }
 
     async fn write_package(
@@ -602,6 +659,12 @@ async fn vcs_ref(facts: &BaseFacts) -> anyhow::Result<String> {
         refs.push(git::ls_remote_untrusted(&s.url, &s.git_ref).await?);
     }
     Ok(refs.join(","))
+}
+
+fn known_head(heads: &HashMap<String, AurHead>, found: &FoundBase, now: Instant) -> Option<String> {
+    let head = heads.get(&found.pkgbase)?;
+    (found.last_modified == Some(head.last_modified) && now.duration_since(head.checked) < RECHECK)
+        .then(|| head.commit.clone())
 }
 
 fn ready(set: &PackageSet, ok: bool, reason: &str, message: String) -> Condition {
@@ -720,5 +783,28 @@ mod tests {
         assert_eq!(names, ["foo", "foo-extra"]);
         p.status.as_mut().unwrap().upstream = None;
         assert!(srcinfo_from_package(&p).is_none());
+    }
+    #[test]
+    fn trusts_a_known_head_while_last_modified_holds() {
+        let now = Instant::now();
+        let found = |last_modified| FoundBase {
+            pkgbase: "foo".into(),
+            origin: Origin::Aur,
+            last_modified,
+        };
+        let mut heads = HashMap::new();
+        assert_eq!(known_head(&heads, &found(Some(5)), now), None);
+        heads.insert(
+            "foo".to_owned(),
+            AurHead {
+                last_modified: 5,
+                commit: "a".repeat(40),
+                checked: now,
+            },
+        );
+        assert_eq!(known_head(&heads, &found(Some(5)), now), Some("a".repeat(40)));
+        assert_eq!(known_head(&heads, &found(Some(6)), now), None);
+        assert_eq!(known_head(&heads, &found(None), now), None);
+        assert_eq!(known_head(&heads, &found(Some(5)), now + RECHECK), None);
     }
 }

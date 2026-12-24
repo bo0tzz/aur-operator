@@ -40,6 +40,8 @@ pub enum Origin {
 pub struct FoundBase {
     pub pkgbase: String,
     pub origin: Origin,
+    /// For an AUR base: its `LastModified` in the AUR RPC, which every push bumps.
+    pub last_modified: Option<i64>,
 }
 
 /// The result of one resolution.
@@ -253,6 +255,10 @@ impl State {
                 if !seen.insert(pkgbase.clone()) {
                     continue;
                 }
+                let last_modified = match base {
+                    Base::Aur(b) => b.pkgs.first().map(|p| p.pkg.last_modified),
+                    Base::Pkgbuild(_) => None,
+                };
                 let origin = match base {
                     Base::Aur(_) => Origin::Aur,
                     Base::Pkgbuild(b) => Origin::Source {
@@ -263,7 +269,11 @@ impl State {
                             .unwrap_or_default(),
                     },
                 };
-                out.bases.push(FoundBase { pkgbase, origin });
+                out.bases.push(FoundBase {
+                    pkgbase,
+                    origin,
+                    last_modified,
+                });
             }
         };
 
@@ -361,7 +371,7 @@ mod tests {
     fn aur_pkg(name: &str, version: &str, depends: &[&str], make_depends: &[&str]) -> serde_json::Value {
         serde_json::json!({
             "ID": 1, "Name": name, "PackageBaseID": 1, "PackageBase": name, "Version": version,
-            "NumVotes": 0, "Popularity": 0.0, "FirstSubmitted": 0, "LastModified": 0,
+            "NumVotes": 0, "Popularity": 0.0, "FirstSubmitted": 0, "LastModified": 1_700_000_000,
             "Depends": depends, "MakeDepends": make_depends,
         })
     }
@@ -424,6 +434,13 @@ mod tests {
                 path: "libs/libfoo".into()
             }
         );
+        let modified: BTreeMap<&str, Option<i64>> = resolved
+            .bases
+            .iter()
+            .map(|b| (b.pkgbase.as_str(), b.last_modified))
+            .collect();
+        assert_eq!(modified["foo-app"], Some(1_700_000_000));
+        assert_eq!(modified["libfoo"], None);
         // Dependencies come before what needs them.
         let pos = |b: &str| resolved.bases.iter().position(|x| x.pkgbase == b).unwrap();
         assert!(pos("libfoo") < pos("foo-app"));
