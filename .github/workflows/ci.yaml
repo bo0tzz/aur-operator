@@ -76,6 +76,10 @@ jobs:
       - run: helm lint --strict charts/aur-operator
       - run: helm template aur-operator charts/aur-operator --namespace aur-operator > /dev/null
       - run: helm template aur-operator charts/aur-operator --namespace aur-operator --values charts/aur-operator/ci/route-values.yaml > /dev/null
+      - run: |
+          profiles=$(helm template aur-operator charts/aur-operator --values charts/aur-operator/ci/profiles-values.yaml --show-only templates/buildprofile.yaml)
+          grep -q 'name: "znver4"' <<<"$profiles"
+          ! grep -q -e 'name: "x86-64"' -e 'enabled' <<<"$profiles"
 
   reporter-package:
     runs-on: ubuntu-24.04
