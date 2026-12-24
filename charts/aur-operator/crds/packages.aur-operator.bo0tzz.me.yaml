@@ -231,9 +231,11 @@ spec:
                   previousFiles:
                     description: |-
                       Files of earlier publications that pruning kept, next to the artifacts,
-                      for hosts whose database still lists them.
+                      for hosts whose database still lists them. Unset for a publication
+                      recorded before the field existed.
                     items:
                       type: string
+                    nullable: true
                     type: array
                   vcsRef:
                     default: ""
