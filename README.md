@@ -46,7 +46,6 @@ route:
   hostname: aur.example.com
   parentRefs:
     - name: gateway
-      namespace: gateway-system
       sectionName: https # the HTTPS listener
 ```
 
