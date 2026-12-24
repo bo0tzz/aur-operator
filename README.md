@@ -49,15 +49,15 @@ changed. The images are `ghcr.io/bo0tzz/aur-operator:vX.Y.Z` and
 PR titles follow [Conventional Commits](https://www.conventionalcommits.org)
 (`feat:`, `fix:`, `feat!:`), and CI checks them. [release-please](https://github.com/googleapis/release-please)
 keeps a release PR open that bumps every version and writes `CHANGELOG.md`.
-Merging it tags `vX.Y.Z` and creates the GitHub release. The tag pushes both
-images and the chart.
+Merging it tags `vX.Y.Z` and creates a draft GitHub release. The tag pushes
+both images and the chart, then CI publishes the release.
 
 The `RELEASE_PLEASE_TOKEN` secret holds a fine-grained PAT for this repository
 with read and write access to contents, issues and pull requests. A release PR
 opened with the workflow's own token would not run CI.
 
 GHCR makes a new package private: after the first release, make the chart's
-package public in its package settings and re-run the `publish-chart` job.
+package public in its package settings and re-run the `publish` job.
 
 A release build of the controller defaults to the builder image and the
 reporter PKGBUILD of its own tag. A build from `main` uses `latest` and `main`.
