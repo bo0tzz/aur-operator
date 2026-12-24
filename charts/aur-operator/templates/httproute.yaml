@@ -1,0 +1,44 @@
+{{- if .Values.route.enabled }}
+{{- if not .Values.route.hostname }}
+{{- fail "route.enabled needs route.hostname" }}
+{{- end }}
+{{- if not .Values.route.parentRefs }}
+{{- fail "route.enabled needs route.parentRefs" }}
+{{- end }}
+{{- range .Values.route.parentRefs }}
+{{- if not .sectionName }}
+{{- fail "each of route.parentRefs needs the sectionName of an HTTPS listener" }}
+{{- end }}
+{{- end }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: aur-operator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "aur-operator.labels" . | nindent 4 }}
+  {{- with .Values.route.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  parentRefs:
+    {{- toYaml .Values.route.parentRefs | nindent 4 }}
+  hostnames:
+    - {{ .Values.route.hostname | quote }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /pacman/reports
+      backendRefs:
+        - name: aur-operator-intake
+          port: 8081
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /pacman
+      backendRefs:
+        - name: aur-operator-publisher
+          port: 8080
+{{- end }}

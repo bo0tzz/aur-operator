@@ -1,0 +1,128 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aur-operator-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: aur-operator-controller
+    {{- include "aur-operator.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.controller.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aur-operator-controller
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aur-operator-controller
+        {{- include "aur-operator.labels" . | nindent 8 }}
+      {{- with .Values.controller.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: aur-operator-controller
+      securityContext:
+        {{- include "aur-operator.podSecurityContext" . | nindent 8 }}
+      {{- with include "aur-operator.scheduling" (merge (dict "imagePullSecrets" .Values.imagePullSecrets) .Values.controller) | trim }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      containers:
+        - name: controller
+          image: {{ include "aur-operator.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [controller]
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: HOME
+              value: /var/lib/aur-operator
+            - name: CONTROLLER_BUILDER_IMAGE
+              value: {{ include "aur-operator.builderImage" . }}
+            - name: CONTROLLER_MAX_CONCURRENT_BUILDS
+              value: {{ .Values.controller.maxConcurrentBuilds | quote }}
+            {{- if .Values.buildCache.enabled }}
+            - name: CONTROLLER_CACHE_CLAIM
+              value: aur-operator-cache
+            {{- end }}
+            {{- with .Values.controller.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: intake
+              containerPort: 8081
+            - name: metrics
+              containerPort: 9090
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/aur-operator
+          securityContext:
+            {{- include "aur-operator.containerSecurityContext" . | nindent 12 }}
+          {{- with .Values.controller.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: state
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aur-operator-intake
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: aur-operator-controller
+    {{- include "aur-operator.labels" . | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: aur-operator-controller
+  ports:
+    - name: intake
+      port: 8081
+      targetPort: intake
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: aur-operator-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: aur-operator-controller
+    {{- include "aur-operator.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aur-operator-controller
+{{- if .Values.buildCache.enabled }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: aur-operator-cache
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "aur-operator.labels" . | nindent 4 }}
+spec:
+  accessModes: [ReadWriteMany]
+  {{- with .Values.buildCache.storageClassName }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.buildCache.size }}
+{{- end }}

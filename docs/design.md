@@ -259,7 +259,7 @@ with `SIGILL` on a CPU without those instructions. So set `nodeSelector` to
 nodes with a capable CPU. Node Feature Discovery labels such as the one above
 are one way.
 
-**Default profile.** The deploy manifests ship one profile, `x86-64`, with
+**Default profile.** The Helm chart ships one profile, `x86-64`, with
 Arch's own default flags (`-march=x86-64 -mtune=generic`). Its packages match
 what the official repos would build, and it runs on any x86_64 node. Tuned
 profiles such as `znver4` are opt-in.
@@ -848,13 +848,14 @@ images/
   operator/     the aur-operator image (Arch-based: the controller links libalpm)
 packaging/
   reporter/     PKGBUILD for the reporter and the pacman hook
-deploy/         CRDs and manifests
+charts/
+  aur-operator/ the Helm chart: CRDs, controller, publisher, default profile
 docs/
 ```
 
-The CRD YAML in `deploy/` is generated from `crates/api`, so the Rust types
-are the source of truth for the schema. This document is the source of truth
-for what the fields mean.
+The CRD YAML in `charts/aur-operator/crds/` is generated from `crates/api`,
+so the Rust types are the source of truth for the schema. This document is
+the source of truth for what the fields mean.
 
 ## Out of scope for the MVP
 

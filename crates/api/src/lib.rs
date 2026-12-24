@@ -2,7 +2,7 @@
 //! the report format (§ 1), the host-facing HTTP paths and the pacman → Kubernetes
 //! arch mapping.
 //!
-//! The Rust types are the source of truth for the CRD schema; `deploy/crds/` is
+//! The Rust types are the source of truth for the CRD schema; `charts/aur-operator/crds/` is
 //! generated from them (see [`crd::crds`]). The design doc is the source of truth
 //! for what the fields mean.
 

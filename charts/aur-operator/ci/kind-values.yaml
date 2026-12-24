@@ -1,0 +1,9 @@
+image:
+  pullPolicy: Never
+publisher:
+  replicas: 1
+  persistence:
+    accessModes: [ReadWriteOnce]
+  env:
+    - name: PUBLISHER_AUDIT_INTERVAL
+      value: "10"
