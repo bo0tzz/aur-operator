@@ -17,8 +17,11 @@ Status: early, `v1alpha1`. See [docs/design.md](docs/design.md) for how it works
    helm install aur-operator oci://ghcr.io/bo0tzz/charts/aur-operator --version X.Y.Z \
      --namespace aur-operator --create-namespace \
      --set route.enabled=true --set route.hostname=aur.example.com \
-     --set 'route.parentRefs[0].name=gateway' --set 'route.parentRefs[0].sectionName=https'
+     --set 'route.parentRefs[0].name=gateway' --set 'route.parentRefs[0].namespace=gateway-system' \
+     --set 'route.parentRefs[0].sectionName=https'
    ```
+
+   The Gateway's listener must allow routes from the `aur-operator` namespace.
 
    See the chart's `values.yaml` for build profiles, the build cache and the rest.
 
@@ -36,7 +39,7 @@ Status: early, `v1alpha1`. See [docs/design.md](docs/design.md) for how it works
    kubectl -n aur-operator get secret aur-operator-host-myhost -o jsonpath='{.data.token}' | base64 -d
    ```
 
-3. On the host, follow `https://aur.example.com/pacman/setup`: add the `[aur-operator]` repo to `pacman.conf`, import and locally sign its key, then `pacman -Sy aur-operator-reporter` and `sudo aur-operator-report setup` with the token from step 2.
+3. On the host, follow `https://aur.example.com/pacman/setup?profile=x86-64` (with the chart's default profile; use one of your enabled profiles otherwise): add the `[aur-operator]` repo to `pacman.conf`, import and locally sign its key, then `sudo pacman -Syu aur-operator-reporter` and `sudo aur-operator-report setup` with the token from step 2.
 
 The host's AUR packages then build in the cluster, and `pacman -Syu` installs them from the repo.
 
@@ -47,7 +50,8 @@ changed. The images are `ghcr.io/bo0tzz/aur-operator:vX.Y.Z` and
 ## Releasing
 
 PR titles follow [Conventional Commits](https://www.conventionalcommits.org)
-(`feat:`, `fix:`, `feat!:`), and CI checks them. [release-please](https://github.com/googleapis/release-please)
+(`feat:`, `fix:`, `feat!:`), and CI checks them. PRs are squash-merged, so the
+title becomes the commit on `main` that release-please reads. [release-please](https://github.com/googleapis/release-please)
 keeps a release PR open that bumps every version and writes `CHANGELOG.md`.
 Merging it tags `vX.Y.Z` and creates a draft GitHub release. The tag pushes
 both images and the chart, then CI publishes the release.
