@@ -19,12 +19,14 @@ as a pacman repository.
 
 ## Requirements
 
-- Kubernetes 1.33 or newer.
+- Kubernetes 1.33 or newer, with a container runtime that supports user
+  namespaces in pods. Build pods run with `hostUsers: false`.
 - The Gateway API, and a Gateway with an HTTPS listener. Hosts send their token
   to it, so it must have TLS.
 - A StorageClass for the publisher's volume. The chart asks for
   `ReadWriteMany` and runs 2 publisher replicas. With `ReadWriteOnce`, set
-  `publisher.replicas: 1`.
+  `publisher.replicas: 1` and `publisher.persistence.accessModes: [ReadWriteOnce]`.
+  `publisher.persistence.storageClassName` picks a class other than the default.
 - x86_64 nodes for the builds.
 
 ## Install
@@ -75,9 +77,10 @@ buildProfiles:
       CFLAGS="-march=znver4 -O2 -pipe -fno-plt -fexceptions"
       CXXFLAGS="$CFLAGS"
       RUSTFLAGS="-C target-cpu=znver4"
-    # A package's check() runs the build, so build on nodes whose CPU can run it.
+    # A package's check() runs the build, so build only on nodes with a Zen 4 or
+    # newer CPU. Use a label of your own for them.
     nodeSelector:
-      feature.node.kubernetes.io/cpu-cpuid.AVX512F: "true"
+      example.com/cpu: znver4
 ```
 
 Set `buildProfiles.x86-64.enabled: false` to turn off the default. If you
@@ -107,8 +110,11 @@ short:
 
 1. Add the `[aur-operator]` section it shows to `/etc/pacman.conf`, and import
    and locally sign the repo key.
-2. Install the reporter from the new repo: `sudo pacman -Sy aur-operator-reporter`.
-3. Create a Host for the machine and read its token:
+2. Install the reporter from the new repo: `sudo pacman -Syu aur-operator-reporter`.
+   On a new install, wait until `kubectl -n aur-operator get packages` shows
+   `aur-operator-reporter` published.
+3. Create a Host named after the machine, and read its token. The controller
+   writes the token's Secret a few seconds after the Host appears.
 
    ```sh
    kubectl -n aur-operator apply -f - <<EOF
@@ -121,8 +127,8 @@ short:
    kubectl -n aur-operator get secret aur-operator-host-shiva -o jsonpath='{.data.token}' | base64 -d
    ```
 
-4. Run `sudo aur-operator-report setup` and paste the token. It sends the
-   first report. After that, pacman sends a report after every transaction.
+4. Run `sudo aur-operator-report setup`, and give it the Host's name and the
+   token. It sends the first report. After that, pacman sends a report after every transaction.
 
 The first builds take a while. `kubectl -n aur-operator get packages` shows
 how far they are. To revoke a machine, delete its Host.
@@ -131,8 +137,9 @@ how far they are. To revoke a machine, delete its Host.
 
 The publisher generates its signing key on first start and keeps it in the
 Secret `aur-operator-signing-key`. That Secret is the only copy, so include it
-in your backups. If you lose it, every package must be rebuilt with a new key,
-and every machine must import that key again.
+in your backups. Without a backup, every package must be rebuilt with a new
+key, and every machine must import that key again. The publisher section of
+[docs/design.md](docs/design.md) says how.
 
 ## Development
 

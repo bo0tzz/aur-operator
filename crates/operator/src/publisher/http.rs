@@ -222,7 +222,7 @@ sudo pacman-key --lsign-key {fingerprint}
 
 # 3. Install the reporter:
 
-sudo pacman -Sy aur-operator-reporter
+sudo pacman -Syu aur-operator-reporter
 
 # 4. Create a Host for this machine in the cluster:
 #

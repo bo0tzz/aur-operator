@@ -192,7 +192,7 @@ needs nothing from the AUR:
 
 1. Add the `[aur-operator]` section to `pacman.conf`, then import and
    locally sign the repo key.
-2. `pacman -Sy aur-operator-reporter`.
+2. `pacman -Syu aur-operator-reporter`.
 3. Create a `Host` named after the machine (see [Host](#host-written-by-the-admin)),
    and read its token with
    `kubectl get secret aur-operator-host-{host} -o jsonpath='{.data.token}' | base64 -d`.
@@ -787,7 +787,8 @@ The publisher receives builds, checks them, signs them, and serves the repo.
   `signing-key.asc`). A Secret created before that start, with exactly one
   such key, is used instead. The Secret is the only copy. If it is lost while
   the volume holds a signed repo, the publisher refuses to start. Then
-  restore the Secret, or delete `/data/repo` so that the publisher makes a new
+  restore the Secret. Or scale the publisher to zero, delete `/data/repo`, and
+  scale it back up, so that the publisher makes a new
   key and every package is built again. Each host must then import the new
   key. The key can't be rotated in place, because builders trust only the
   current key.
