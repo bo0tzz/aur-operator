@@ -727,8 +727,14 @@ async fn drops_a_deleted_package_from_the_repo() {
     let e = env();
     publish_paru(&e).await;
     // An older file that pruning kept, and another Package's file.
-    std::fs::write(e.repo().join("paru-2.0.3-1-x86_64.pkg.tar.zst"), b"old").unwrap();
-    std::fs::write(e.repo().join("yay-12.0.0-1-x86_64.pkg.tar.zst"), b"yay").unwrap();
+    write_package(
+        &e.repo().join("paru-2.0.3-1-x86_64.pkg.tar.zst"),
+        &pkginfo("paru", "paru", "2.0.3-1", "x86_64"),
+    );
+    write_package(
+        &e.repo().join("yay-12.0.0-1-x86_64.pkg.tar.zst"),
+        &pkginfo("yay", "yay", "12.0.0-1", "x86_64"),
+    );
     std::fs::write(e.repo().join("yay-12.0.0-1-x86_64.pkg.tar.zst.sig"), b"sig").unwrap();
     let mut yay = package("znver4.yay", "yay");
     yay.status.as_mut().unwrap().pkgnames = vec!["yay".into()];
@@ -797,22 +803,35 @@ async fn keeps_files_another_package_publishes() {
 }
 
 #[tokio::test]
-async fn an_interrupted_drop_is_finished_by_the_next_pass() {
+async fn a_failed_repo_remove_keeps_the_files_until_a_later_pass() {
     let e = env();
     publish_paru(&e).await;
-    // Left by a pass that stopped between a package and its signature.
-    std::fs::remove_file(e.repo().join("paru-2.0.4-1-x86_64.pkg.tar.zst")).unwrap();
     *e.p.tools.fail_repo_remove.lock().unwrap() = true;
     e.p.cluster.delete_package("znver4.paru");
     e.p.drop_deleted().await.unwrap();
     assert!(e.package("znver4.paru").metadata.deletion_timestamp.is_some());
-    assert!(repo_files(&e).is_empty(), "{:?}", repo_files(&e));
+    assert_eq!(repo_files(&e).len(), 4);
 
     *e.p.tools.fail_repo_remove.lock().unwrap() = false;
     e.p.drop_deleted().await.unwrap();
     assert!(e.p.cluster.package("znver4.paru").await.unwrap().is_none());
-    let removes = e.p.tools.repo_removes.lock().unwrap().clone();
-    assert_eq!(removes[0].1, ["paru", "paru-debug"]);
+    assert!(repo_files(&e).is_empty(), "{:?}", repo_files(&e));
+}
+
+#[tokio::test]
+async fn a_pass_interrupted_after_repo_remove_is_finished_by_the_next() {
+    let e = env();
+    publish_paru(&e).await;
+    let db = e.repo().join("aur-operator.db.tar.gz");
+    let names = e.p.tools.db_pkgnames(&db, "paru").await.unwrap();
+    e.p.tools.repo_remove(&db, &names).await.unwrap();
+    // And stopped between a signature and its package.
+    std::fs::remove_file(e.repo().join("paru-2.0.4-1-x86_64.pkg.tar.zst.sig")).unwrap();
+
+    e.p.cluster.delete_package("znver4.paru");
+    e.p.drop_deleted().await.unwrap();
+    assert!(e.p.cluster.package("znver4.paru").await.unwrap().is_none());
+    assert!(repo_files(&e).is_empty(), "{:?}", repo_files(&e));
 }
 
 #[tokio::test]

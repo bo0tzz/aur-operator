@@ -132,8 +132,8 @@ fn secret_key_fingerprints(listing: &str) -> Vec<String> {
     out
 }
 
-/// `(pkgname, pkgbase)` of each entry in the concatenated `desc` files of a
-/// repo database. Each `desc` starts with `%FILENAME%`.
+/// `(pkgname, pkgbase)` of each entry in a repo database's extracted contents
+/// (`bsdtar -xO`): a `desc` file per entry, each starting with `%FILENAME%`.
 fn desc_entries(descs: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut name: Option<String> = None;
@@ -211,7 +211,6 @@ impl RepoTools for Gpg {
         let out = Command::new("bsdtar")
             .arg("-xOf")
             .arg(db)
-            .arg("*/desc")
             .output()
             .await
             .context("running bsdtar")?;

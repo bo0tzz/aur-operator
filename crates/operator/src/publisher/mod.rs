@@ -12,7 +12,7 @@ pub mod tools;
 pub mod vercmp;
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -28,7 +28,7 @@ use tokio::io::AsyncWriteExt;
 use self::auth::Uploader;
 use self::cluster::{Cluster, WriteError};
 use self::lock::{LeaseLost, RepoLock};
-use self::pkginfo::{PKGEXT, PkgInfo, split_file_name};
+use self::pkginfo::{PKGEXT, PkgInfo};
 use self::store::{Store, remove_if_exists, safe_segment};
 use self::tools::RepoTools;
 use self::vercmp::vercmp;
@@ -613,13 +613,14 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         Ok(())
     }
 
-    /// In each database of the Package's profile, deletes the files and
-    /// signatures of every pkgname the database lists under the Package's
-    /// pkgbase or the Package published, then `repo-remove`s those the
-    /// database lists. Files deleted first, so an interrupted run finds the
-    /// same pkgnames in the database again. Files another Package publishes stay.
+    /// In each database of the Package's profile, `repo-remove`s the pkgnames
+    /// it lists under the Package's pkgbase, then deletes every package file
+    /// whose `.PKGINFO` names that pkgbase, with its signature. The files are
+    /// matched by their own pkgbase so that a run interrupted after
+    /// `repo-remove` still finds them. Files another Package publishes stay.
     async fn drop_files(&self, package: &Package, all: &[Package]) -> anyhow::Result<()> {
         let profile = &package.spec.profile;
+        let pkgbase = &package.spec.pkgbase;
         if !safe_segment(profile) {
             anyhow::bail!("invalid profile name {profile:?}");
         }
@@ -644,34 +645,44 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             let db = self.store.db_path(profile, &arch);
             let listed = self
                 .tools
-                .db_pkgnames(&db, &package.spec.pkgbase)
+                .db_pkgnames(&db, pkgbase)
                 .await
                 .with_context(|| format!("reading the {profile}/{arch} database"))?;
-            let mut names: BTreeSet<&str> = listed.iter().map(String::as_str).collect();
-            names.extend(published_files(package).filter_map(|f| split_file_name(f).map(|(n, _)| n)));
-            let dir = self.store.repo_dir(profile, &arch);
-            let mut files = tokio::fs::read_dir(&dir).await?;
-            let mut deleted = Vec::new();
-            while let Some(e) = files.next_entry().await? {
-                let Some(file) = e.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                let package_file = file.strip_suffix(".sig").unwrap_or(&file);
-                if others.contains(package_file)
-                    || !split_file_name(package_file).is_some_and(|(n, _)| names.contains(n))
-                {
-                    continue;
-                }
-                self.lock.check()?;
-                remove_if_exists(&e.path()).await?;
-                deleted.push(file);
-            }
             if !listed.is_empty() {
                 self.lock.check()?;
                 self.tools
                     .repo_remove(&db, &listed)
                     .await
                     .with_context(|| format!("removing {} from the {profile}/{arch} database", listed.join(", ")))?;
+            }
+            let mut files = tokio::fs::read_dir(self.store.repo_dir(profile, &arch)).await?;
+            let mut deleted = Vec::new();
+            while let Some(e) = files.next_entry().await? {
+                let Some(file) = e.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if !file.ends_with(PKGEXT) || others.contains(file.as_str()) {
+                    continue;
+                }
+                let path = e.path();
+                let info = tokio::task::spawn_blocking(move || PkgInfo::read(&path))
+                    .await
+                    .context("reading .PKGINFO")?;
+                match info {
+                    Ok(info) if info.pkgbase == *pkgbase => {}
+                    Ok(_) => continue,
+                    Err(err) => {
+                        tracing::warn!(file, "reading .PKGINFO: {err}");
+                        continue;
+                    }
+                }
+                // The signature first: once the package is gone, nothing
+                // would match a leftover signature to this pkgbase.
+                self.lock.check()?;
+                remove_if_exists(&sig_path(&e.path())).await?;
+                self.lock.check()?;
+                remove_if_exists(&e.path()).await?;
+                deleted.push(file);
             }
             deleted.sort();
             tracing::info!(

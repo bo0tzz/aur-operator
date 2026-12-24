@@ -788,14 +788,14 @@ The publisher receives builds, checks them, signs them, and serves the repo.
   the finalizer `aur-operator.bo0tzz.me/publisher` on the Package, and it
   rejects builds of a Package that is being deleted. Every minute it looks
   for deleted Packages with that finalizer. For each database of the
-  Package's profile, it takes the pkgnames the database lists under the
-  Package's pkgbase, so a split package that a later build left out is
-  included, plus those of the Package's published files. It deletes every
-  file of those pkgnames and their `.sig`, except files another Package
-  publishes. It then runs one `repo-remove --sign` with the pkgnames the
-  database lists. Files go first, so a pass that stops halfway finds the
-  same pkgnames in the database next time. Last, it removes the finalizer,
-  so the deletion completes. The same pass adds
+  Package's profile, it runs one `repo-remove --sign` with the pkgnames the
+  database lists under the Package's pkgbase, so a split package that a
+  later build left out goes too. It then deletes every package file whose
+  `.PKGINFO` has that pkgbase, signature first, except files another
+  Package publishes. A file stays served until the database no longer
+  lists it, and a pass that stops halfway still finds the files by their
+  pkgbase. Last, it removes the finalizer, so the deletion completes. The
+  same pass adds
   the finalizer to a published Package that lacks it. Because the
   finalizer holds the deletion, a publisher that was down catches up when
   it starts. This holds the Lease, like `finish`.
