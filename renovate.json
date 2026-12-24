@@ -31,6 +31,19 @@
       "groupName": "kind",
       "separateMajorMinor": false,
       "matchDepNames": ["kubernetes-sigs/kind", "kindest/node"]
+    },
+    {
+      "description": "The chart's own image tags are left empty to default to its appVersion.",
+      "matchManagers": ["helm-values"],
+      "matchPackageNames": ["ghcr.io/bo0tzz/aur-operator", "ghcr.io/bo0tzz/aur-operator-builder"],
+      "enabled": false
+    },
+    {
+      "description": "raur runs on our reqwest::Client, so both move to raur's reqwest major together; a raur major also needs aur-depends on it, as aur-depends takes raur types.",
+      "groupName": "raur and reqwest",
+      "groupSlug": "raur-reqwest",
+      "separateMajorMinor": false,
+      "matchPackageNames": ["raur", "reqwest"]
     }
   ]
 }
