@@ -66,19 +66,19 @@ fn pod_failure(pod: &Pod) -> Option<String> {
 
 const ERROR_LINE_MAX: usize = 300;
 
-/// The last `==> … ERROR` line of a log tail (makepkg's and the builder's),
-/// else its last line, cut to [`ERROR_LINE_MAX`] characters.
+/// The last error line of a log tail (makepkg's or the builder's), else its
+/// last line, cut to [`ERROR_LINE_MAX`] characters.
 fn error_line(tail: &str) -> Option<String> {
     let lines = || tail.lines().map(str::trim).filter(|l| !l.is_empty());
     let line = lines()
-        .filter(|l| l.starts_with("==> ") && l.contains("ERROR"))
+        .filter(|l| l.starts_with("==> ERROR:") || l.starts_with("==> aur-operator: ERROR:"))
         .last()
         .or_else(|| lines().last())?;
-    let mut chars = line.chars();
-    let mut out: String = chars.by_ref().take(ERROR_LINE_MAX).collect();
-    if chars.next().is_some() {
-        out.push('…');
+    if line.chars().count() <= ERROR_LINE_MAX {
+        return Some(line.to_owned());
     }
+    let mut out: String = line.chars().take(ERROR_LINE_MAX - 1).collect();
+    out.push('…');
     Some(out)
 }
 
@@ -345,7 +345,8 @@ mod tests {
         assert_eq!(pod_failure(&oom).unwrap(), "exit code 137 (OOMKilled)");
 
         let tail = "==> ERROR: A failure occurred in build().\n    Aborting...\n\
-                    ==> aur-operator: ERROR: failed while building: makepkg exited with exit status: 4\n";
+                    ==> aur-operator: ERROR: failed while building: makepkg exited with exit status: 4\n\
+                    ==> Removing ERROR.log\n";
         assert_eq!(
             pod_failure(&pod(true, Some((1, tail)))).unwrap(),
             "exit code 1: ==> aur-operator: ERROR: failed while building: makepkg exited with exit status: 4"
@@ -355,8 +356,9 @@ mod tests {
         let line = pod_failure(&pod(true, Some((1, long.as_str())))).unwrap();
         assert!(!line.contains('\n'));
         assert!(line.ends_with('…'));
-        assert_eq!(line.chars().count(), "exit code 1: ".len() + ERROR_LINE_MAX + 1);
+        assert_eq!(line.chars().count(), "exit code 1: ".len() + ERROR_LINE_MAX);
     }
+
     #[test]
     fn a_completed_job_without_finish_fails_after_a_grace_period() {
         let build = b(Phase::Running, Some("p.paru.7"));
