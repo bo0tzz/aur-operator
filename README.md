@@ -4,14 +4,13 @@ A self-hosted Arch Linux repository of the AUR packages your machines use.
 It builds them ahead of time, so `pacman -Syu` installs them like any repo
 package and never waits on a local compile.
 
-There is no `add` command. A pacman hook on each machine reports the AUR
-packages it has installed, and a Kubernetes controller builds them in pods and
-keeps them up to date. The publisher signs the built packages and serves them
+A pacman hook on each machine reports the AUR packages it has installed, and a
+Kubernetes controller builds them in pods and keeps them up to date. The publisher signs the built packages and serves them
 as a pacman repository.
 
 - Each build profile (target and compiler flags) gets its own repo.
-- Only the publisher holds the signing key. Builds are unsigned, so a malicious
-  PKGBUILD never sees it.
+- Only the publisher holds the signing key. It signs packages after the build
+  pod is done, so a malicious PKGBUILD never sees the key.
 - Your own or patched PKGBUILDs can come from a git repo and take priority over
   the AUR.
 
@@ -31,7 +30,15 @@ as a pacman repository.
 
 ## Install
 
-Write a `values.yaml` with the route to your Gateway:
+Install the Helm chart:
+
+```sh
+helm install aur-operator oci://ghcr.io/bo0tzz/charts/aur-operator \
+  --namespace aur-operator --create-namespace --values values.yaml
+```
+
+In `values.yaml`, set at least the route to your Gateway. The chart's
+[values.yaml](charts/aur-operator/values.yaml) has the other settings.
 
 ```yaml
 route:
@@ -42,26 +49,6 @@ route:
       namespace: gateway-system
       sectionName: https # the HTTPS listener
 ```
-
-If the Gateway is in another namespace, its listener must allow routes from
-`aur-operator`. Then install the chart:
-
-```sh
-helm install aur-operator oci://ghcr.io/bo0tzz/charts/aur-operator \
-  --namespace aur-operator --create-namespace --values values.yaml
-```
-
-Install it only once per cluster, since the resource names are fixed. See
-[values.yaml](charts/aur-operator/values.yaml) for everything else you can
-set. Some values to check:
-
-- `publisher.persistence.size` (default 100Gi). The volume holds the current
-  and previous file of every package, plus the uploads of running builds. Some
-  AUR packages are tens of GB.
-- `controller.maxConcurrentBuilds` (default 2).
-- `buildCache` keeps sources and ccache between builds. It needs a
-  `ReadWriteMany` storage class that supports idmapped mounts, which NFS
-  doesn't.
 
 ### Build profiles
 
@@ -88,8 +75,10 @@ remove a profile, the controller deletes its packages after 14 days.
 
 ### Your own PKGBUILDs
 
-A PackageSource is a git repo of PKGBUILDs in paru's `[pkgbuilds]` layout.
-Each package directory needs a committed `.SRCINFO`. A package found there
+A PackageSource is a git repo of PKGBUILDs in the layout of paru's
+[PKGBUILD repositories](https://github.com/Morganamilo/paru/blob/master/man/paru.conf.5).
+Each package directory needs a committed
+[`.SRCINFO`](https://wiki.archlinux.org/title/.SRCINFO). A package found there
 replaces the AUR package of the same name.
 
 ```yaml
