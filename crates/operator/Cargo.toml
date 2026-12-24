@@ -20,7 +20,7 @@ hex = "0.4.3"
 k8s-openapi.workspace = true
 kube = { workspace = true, features = ["client", "runtime", "rustls-tls", "ring"] }
 pgp = "0.23.1"
-prometheus-client = "0.24"
+prometheus-client = "0.26"
 rand = "0.10"
 raur = { version = "7", default-features = false, features = ["async", "rustls-tls"] }
 # raur's HTTP client: also trust the system's CA certificates.
