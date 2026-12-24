@@ -70,12 +70,12 @@ publisher:
 image:
   repository: ghcr.io/bo0tzz/aur-operator
   # Defaults to the chart's appVersion.
-  tag: ""
+  tag: "@sha256:6a7cc5d9b0742552774ac2ce7222a2126c97a9cb7087806ca46dca233f950d82"
   pullPolicy: IfNotPresent
 
 builderImage:
   repository: ghcr.io/bo0tzz/aur-operator-builder
   # Defaults to the chart's appVersion.
-  tag: ""
+  tag: "@sha256:437e3d841f8a0fb4ac957a3dd5e8a2924500f8be4f57974100b9a89766b5b425"
 
 imagePullSecrets: []
