@@ -1,7 +1,7 @@
 # The aur-operator binary: intake, controller and publisher. Arch Linux,
 # because the controller links libalpm and the publisher runs repo-add.
 # Build from the repository root: podman build -f images/operator/Containerfile .
-FROM docker.io/archlinux/archlinux:base-devel@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e AS build
+FROM docker.io/archlinux/archlinux:base-devel@sha256:1df16287618214a4c886e3a8c37b495e0fabd0f1d2403f8f284be962af0eb058 AS build
 RUN pacman -Syu --noconfirm --needed rustup \
  && pacman -Scc --noconfirm
 WORKDIR /src
