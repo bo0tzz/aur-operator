@@ -75,9 +75,8 @@ const ERROR_LINE_MAX: usize = 300;
 fn error_line(tail: &str) -> Option<String> {
     let lines = || tail.split(['\n', '\r']).map(str::trim).filter(|l| !l.is_empty());
     let line = lines()
-        .filter(|l| l.starts_with("==> ERROR:") || l.starts_with("==> aur-operator: ERROR:"))
-        .last()
-        .or_else(|| lines().last())?;
+        .rfind(|l| l.starts_with("==> ERROR:") || l.starts_with("==> aur-operator: ERROR:"))
+        .or_else(|| lines().next_back())?;
     if line.chars().count() <= ERROR_LINE_MAX {
         return Some(line.to_owned());
     }
