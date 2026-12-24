@@ -694,6 +694,189 @@ async fn http_flow() {
     assert!(body.contains("sudo aur-operator-report setup"), "{body}");
 }
 
+async fn publish_paru(e: &Env) {
+    let up = e.uploader("znver4.paru.7", "znver4.paru.7-a").await;
+    e.upload(&up, "a", &pkginfo("paru", "paru", "2.0.4-1", "x86_64")).await;
+    e.upload(&up, "b", &pkginfo("paru-debug", "paru", "2.0.4-1", "x86_64"))
+        .await;
+    e.p.finish(&up, succeeded(&["a", "b"])).await.unwrap();
+}
+
+fn repo_files(e: &Env) -> Vec<String> {
+    let mut files: Vec<_> = std::fs::read_dir(e.repo())
+        .unwrap()
+        .map(|d| d.unwrap().file_name().into_string().unwrap())
+        .filter(|f| !f.starts_with("aur-operator."))
+        .collect();
+    files.sort();
+    files
+}
+
+#[tokio::test]
+async fn publishing_adds_the_finalizer() {
+    let e = env();
+    publish_paru(&e).await;
+    assert_eq!(
+        e.package("znver4.paru").metadata.finalizers,
+        Some(vec![PUBLISHER_FINALIZER.to_owned()])
+    );
+}
+
+#[tokio::test]
+async fn drops_a_deleted_package_from_the_repo() {
+    let e = env();
+    publish_paru(&e).await;
+    // An older file that pruning kept, and another Package's file.
+    write_package(
+        &e.repo().join("paru-2.0.3-1-x86_64.pkg.tar.zst"),
+        &pkginfo("paru", "paru", "2.0.3-1", "x86_64"),
+    );
+    write_package(
+        &e.repo().join("yay-12.0.0-1-x86_64.pkg.tar.zst"),
+        &pkginfo("yay", "yay", "12.0.0-1", "x86_64"),
+    );
+    std::fs::write(e.repo().join("yay-12.0.0-1-x86_64.pkg.tar.zst.sig"), b"sig").unwrap();
+    let mut yay = package("znver4.yay", "yay");
+    yay.status.as_mut().unwrap().pkgnames = vec!["yay".into()];
+    e.p.cluster.packages.lock().unwrap().push(yay);
+
+    e.p.cluster.delete_package("znver4.paru");
+    assert!(e.package("znver4.paru").metadata.deletion_timestamp.is_some());
+    e.p.drop_deleted().await.unwrap();
+
+    let removes = e.p.tools.repo_removes.lock().unwrap().clone();
+    assert_eq!(
+        removes,
+        [(
+            e.repo().join("aur-operator.db.tar.gz"),
+            vec!["paru".to_owned(), "paru-debug".to_owned()]
+        )]
+    );
+    assert_eq!(
+        repo_files(&e),
+        ["yay-12.0.0-1-x86_64.pkg.tar.zst", "yay-12.0.0-1-x86_64.pkg.tar.zst.sig"]
+    );
+    assert!(e.p.cluster.package("znver4.paru").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn drops_a_split_package_a_later_build_left_out() {
+    let e = env();
+    publish_paru(&e).await;
+    let name = e.add_paru_build(8, "2.0.5-1");
+    let up = e.uploader(&name, &format!("{name}-a")).await;
+    e.upload(&up, "a", &pkginfo("paru", "paru", "2.0.5-1", "x86_64")).await;
+    e.p.finish(&up, succeeded(&["a"])).await.unwrap();
+
+    e.p.cluster.delete_package("znver4.paru");
+    e.p.drop_deleted().await.unwrap();
+
+    let removes = e.p.tools.repo_removes.lock().unwrap().clone();
+    assert_eq!(removes[0].1, ["paru", "paru-debug"]);
+    assert!(repo_files(&e).is_empty(), "{:?}", repo_files(&e));
+}
+
+#[tokio::test]
+async fn keeps_files_another_package_publishes() {
+    let e = env();
+    publish_paru(&e).await;
+    let mut other = package("znver4.paru-bin", "paru-bin");
+    let debug = e.package("znver4.paru").status.unwrap().published.unwrap().artifacts[1].clone();
+    other.status.as_mut().unwrap().published = Some(Published {
+        state: UpstreamState::default(),
+        build: "znver4.paru-bin.1".into(),
+        at: Time(Timestamp::now()),
+        artifacts: vec![debug],
+    });
+    e.p.cluster.packages.lock().unwrap().push(other);
+
+    e.p.cluster.delete_package("znver4.paru");
+    e.p.drop_deleted().await.unwrap();
+
+    assert_eq!(
+        repo_files(&e),
+        [
+            "paru-debug-2.0.4-1-x86_64.pkg.tar.zst",
+            "paru-debug-2.0.4-1-x86_64.pkg.tar.zst.sig"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_repo_remove_keeps_the_files_until_a_later_pass() {
+    let e = env();
+    publish_paru(&e).await;
+    *e.p.tools.fail_repo_remove.lock().unwrap() = true;
+    e.p.cluster.delete_package("znver4.paru");
+    e.p.drop_deleted().await.unwrap();
+    assert!(e.package("znver4.paru").metadata.deletion_timestamp.is_some());
+    assert_eq!(repo_files(&e).len(), 4);
+
+    *e.p.tools.fail_repo_remove.lock().unwrap() = false;
+    e.p.drop_deleted().await.unwrap();
+    assert!(e.p.cluster.package("znver4.paru").await.unwrap().is_none());
+    assert!(repo_files(&e).is_empty(), "{:?}", repo_files(&e));
+}
+
+#[tokio::test]
+async fn a_pass_interrupted_after_repo_remove_is_finished_by_the_next() {
+    let e = env();
+    publish_paru(&e).await;
+    let db = e.repo().join("aur-operator.db.tar.gz");
+    let names = e.p.tools.db_pkgnames(&db, "paru").await.unwrap();
+    e.p.tools.repo_remove(&db, &names).await.unwrap();
+    // And stopped between a signature and its package.
+    std::fs::remove_file(e.repo().join("paru-2.0.4-1-x86_64.pkg.tar.zst.sig")).unwrap();
+
+    e.p.cluster.delete_package("znver4.paru");
+    e.p.drop_deleted().await.unwrap();
+    assert!(e.p.cluster.package("znver4.paru").await.unwrap().is_none());
+    assert!(repo_files(&e).is_empty(), "{:?}", repo_files(&e));
+}
+
+#[tokio::test]
+async fn drops_a_published_file_that_is_no_longer_readable() {
+    let e = env();
+    publish_paru(&e).await;
+    std::fs::write(e.repo().join("paru-2.0.4-1-x86_64.pkg.tar.zst"), b"truncated").unwrap();
+    e.p.cluster.delete_package("znver4.paru");
+    e.p.drop_deleted().await.unwrap();
+    assert!(repo_files(&e).is_empty(), "{:?}", repo_files(&e));
+}
+
+#[tokio::test]
+async fn never_holds_a_package_being_deleted() {
+    let e = env();
+    publish_paru(&e).await;
+    e.p.cluster.delete_package("znver4.paru");
+    let err = e.p.hold_package("znver4.paru").await.unwrap_err();
+    assert!(
+        matches!(err, PublishError::Rejected(ref m) if m.contains("being deleted")),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn adds_the_finalizer_to_published_packages_without_it() {
+    let e = env();
+    publish_paru(&e).await;
+    e.p.cluster.packages.lock().unwrap()[0].metadata.finalizers = None;
+    e.p.drop_deleted().await.unwrap();
+    assert_eq!(
+        e.package("znver4.paru").metadata.finalizers,
+        Some(vec![PUBLISHER_FINALIZER.to_owned()])
+    );
+}
+
+#[tokio::test]
+async fn rejects_a_build_of_a_package_being_deleted() {
+    let e = env();
+    e.p.cluster.packages.lock().unwrap()[0].metadata.finalizers = Some(vec!["other".into()]);
+    e.p.cluster.delete_package("znver4.paru");
+    let msg = finish_rejected(&e, &pkginfo("paru", "paru", "2.0.4-1", "x86_64")).await;
+    assert!(msg.contains("being deleted"), "{msg}");
+}
+
 /// The real tools: gpg signs and repo-add writes a signed database that
 /// lists the package. Skipped where gpg or repo-add is missing (CI runs it in
 /// an Arch Linux container).
@@ -784,6 +967,20 @@ mod real_tools {
         let listing = String::from_utf8_lossy(&listing.stdout);
         assert!(listing.contains("paru-2.0.4-1/desc"), "{listing}");
         assert!(repo.join("aur-operator.files.sig").exists());
+
+        let names = tools.db_pkgnames(&db, "paru").await.unwrap();
+        assert_eq!(names, ["paru"]);
+        assert!(tools.db_pkgnames(&db, "yay").await.unwrap().is_empty());
+        tools.repo_remove(&db, &names).await.unwrap();
+        let listing = Command::new("bsdtar").arg("-tf").arg(&db).output().unwrap();
+        let listing = String::from_utf8_lossy(&listing.stdout);
+        assert!(!listing.contains("paru-2.0.4-1"), "{listing}");
+        let sig = std::fs::read(repo.join("aur-operator.db.sig")).unwrap();
+        DetachedSignature::from_bytes(&sig[..])
+            .unwrap()
+            .verify(&public, &std::fs::read(&db).unwrap())
+            .unwrap();
+        assert!(tools.db_pkgnames(&db, "paru").await.unwrap().is_empty());
     }
 
     #[tokio::test]

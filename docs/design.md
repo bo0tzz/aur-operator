@@ -468,11 +468,11 @@ Rules for the controller:
   paru's crates (`aur-depends`, `raur`, `alpm`, `srcinfo`). Official repo
   packages are not Packages.
 - When `wantedBy` becomes empty, the controller sets `unwantedSince`. After a
-  grace period (default 14 days) it deletes the Package, if nothing of it is
-  published. Until the publisher can drop a deleted Package's files from the
-  repo, a published Package stays, unwanted. If it is wanted
+  grace period (default 14 days) it deletes the Package. A published Package
+  is deleted only once it has the publisher's finalizer, which drops its
+  files from the repo first (see "Publisher"). If it is wanted
   again before then, the controller clears `unwantedSince`. An unwanted
-  Package is not rebuilt.
+  Package, or one being deleted, is not rebuilt.
 - The **upstream state** is `(commit, version, vcsRef)`, with `vcsRef`
   empty for non-VCS packages. A build is **due** when its version or
   `vcsRef` differs from the published one, no build for that state is running, every
@@ -784,6 +784,21 @@ The publisher receives builds, checks them, signs them, and serves the repo.
   the newest by version. Older
   files and their `.sig` are deleted after each publish, separately from
   `repo-add`.
+- **Deleted Packages.** Before it adds a build's files to the repo, it puts
+  the finalizer `aur-operator.bo0tzz.me/publisher` on the Package, and it
+  rejects builds of a Package that is being deleted. Every minute it looks
+  for deleted Packages with that finalizer. For each database of the
+  Package's profile, it runs one `repo-remove --sign` with the pkgnames the
+  database lists under the Package's pkgbase, so a split package that a
+  later build left out goes too. It then deletes every package file whose
+  `.PKGINFO` has that pkgbase, signature first, except files another
+  Package publishes. A file stays served until the database no longer
+  lists it, and a pass that stops halfway still finds the files by their
+  pkgbase. Last, it removes the finalizer, so the deletion completes. The
+  same pass adds
+  the finalizer to a published Package that lacks it. Because the
+  finalizer holds the deletion, a publisher that was down catches up when
+  it starts. This holds the Lease, like `finish`.
 - **Logs.** It keeps build logs at `/api/v1/builds/{build}/log`: the last 10
   per Package, including those of deleted PackageBuilds.
 - It records the result in the PackageBuild's status (`artifacts`, `phase`)
@@ -810,7 +825,7 @@ what exists.
 - **The store is a PersistentVolume owned by the publisher**, mounted
   read-write only in its pods. With more than one replica it must be
   `ReadWriteMany`: every replica serves the repo and logs, and takes
-  uploads. `finish`, the audit and the creation of empty databases hold the
+  uploads. `finish`, the audit, dropping deleted Packages and the creation of empty databases hold the
   Lease `aur-operator-publisher` while they run, so only one replica writes
   the repo at a time. Before each file it links, signs or deletes, and
   before `repo-add`, a replica checks that its last renewal is still within

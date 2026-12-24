@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use aur_operator_api::crd::{
-    BuildProfile, Condition, Package, PackageSet, PackageSetStatus, PackageSource, PackageSpec, ResolvedPackage, Time,
-    UnresolvedPackage, UpstreamState, WantedBy, WantedByKind, condition,
+    BuildProfile, Condition, PUBLISHER_FINALIZER, Package, PackageSet, PackageSetStatus, PackageSource, PackageSpec,
+    ResolvedPackage, Time, UnresolvedPackage, UpstreamState, WantedBy, WantedByKind, condition,
 };
 use futures_util::{StreamExt, stream};
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
@@ -609,11 +609,14 @@ impl Planner {
         if let Some(since) = &since {
             let grace = SignedDuration::try_from(self.config.unwanted_grace).unwrap_or(SignedDuration::MAX);
             let published = package.status.as_ref().is_some_and(|s| s.published.is_some());
-            // Until the publisher drops a deleted Package's files, deleting a
-            // published one would orphan them and block its rebuild under the
-            // same file names.
-            if published {
-                tracing::debug!(package = name, "unwanted but published: kept");
+            let finalized = package.finalizers().iter().any(|f| f == PUBLISHER_FINALIZER);
+            // Without the publisher's finalizer, deleting a published Package
+            // would orphan its files and block a rebuild under the same names.
+            if published && !finalized {
+                tracing::debug!(
+                    package = name,
+                    "unwanted but published without the publisher's finalizer: kept"
+                );
             } else if since.0.checked_add(grace).is_ok_and(|end| end <= now) {
                 tracing::info!(package = name, "deleting: unwanted since {}", since.0);
                 api.delete(&name, &DeleteParams::default()).await?;

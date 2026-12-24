@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use aur_operator_api::crd::{
-    Artifact, Condition, Package, PackageBuild, PackageBuildStatus, PackageStatus, Phase, Published, Time,
-    UpstreamState, condition,
+    Artifact, Condition, PUBLISHER_FINALIZER, Package, PackageBuild, PackageBuildStatus, PackageStatus, Phase,
+    Published, Time, UpstreamState, condition,
 };
 use futures_util::{Stream, StreamExt};
 use k8s_openapi::jiff::Timestamp;
@@ -272,12 +272,13 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         if files.is_empty() {
             return Err(reject("the build reported no files"));
         }
-        let previous = self
-            .cluster
-            .package(&spec.package)
-            .await?
-            .and_then(|p| p.status)
-            .and_then(|s| s.published);
+        let Some(package) = self.cluster.package(&spec.package).await? else {
+            return Err(reject(format!("Package {} is gone", spec.package)));
+        };
+        if package.metadata.deletion_timestamp.is_some() {
+            return Err(reject(format!("Package {} is being deleted", spec.package)));
+        }
+        let previous = package.status.and_then(|s| s.published);
         let published_version = previous
             .as_ref()
             .filter(|_| is_vcs(&spec.pkgbase))
@@ -364,6 +365,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             is_new.push(new);
         }
 
+        self.hold_package(&spec.package).await?;
         let targets: Vec<PathBuf> = checked.iter().map(|c| dir.join(&c.file)).collect();
         let result: Result<(), PublishError> = async {
             self.install(&checked, &targets, &is_new).await?;
@@ -538,6 +540,164 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         anyhow::bail!("package {name} kept changing")
     }
 
+    /// Adds the publisher's finalizer, unless the Package is gone or being
+    /// deleted: then nothing of it may be published.
+    async fn hold_package(&self, name: &str) -> Result<(), PublishError> {
+        for _ in 0..5 {
+            let Some(mut package) = self.cluster.package(name).await? else {
+                return Err(reject(format!("Package {name} is gone")));
+            };
+            if package.metadata.deletion_timestamp.is_some() {
+                return Err(reject(format!("Package {name} is being deleted")));
+            }
+            if has_finalizer(&package) {
+                return Ok(());
+            }
+            package
+                .metadata
+                .finalizers
+                .get_or_insert_default()
+                .push(PUBLISHER_FINALIZER.to_owned());
+            match self.cluster.replace_package_finalizers(&package).await {
+                Ok(()) => return Ok(()),
+                Err(WriteError::Conflict) => continue,
+                Err(WriteError::Other(e)) => return Err(e.context("adding the publisher's finalizer").into()),
+            }
+        }
+        Err(anyhow::anyhow!("package {name} kept changing").into())
+    }
+
+    async fn release_package(&self, name: &str) -> anyhow::Result<()> {
+        for _ in 0..5 {
+            let Some(mut package) = self.cluster.package(name).await? else {
+                return Ok(());
+            };
+            if !has_finalizer(&package) {
+                return Ok(());
+            }
+            if let Some(f) = package.metadata.finalizers.as_mut() {
+                f.retain(|f| f != PUBLISHER_FINALIZER);
+            }
+            match self.cluster.replace_package_finalizers(&package).await {
+                Ok(()) => return Ok(()),
+                Err(WriteError::Conflict) => continue,
+                Err(WriteError::Other(e)) => return Err(e),
+            }
+        }
+        anyhow::bail!("package {name} kept changing")
+    }
+
+    /// Drops the files of each deleted Package from the repo, then removes the
+    /// publisher's finalizer so the deletion completes. Also adds the finalizer
+    /// to published Packages that lack it.
+    pub async fn drop_deleted(&self) -> anyhow::Result<()> {
+        if !self.cluster.packages().await?.iter().any(needs_finalizer_work) {
+            return Ok(());
+        }
+        let _guard = self.lock.lock().await;
+        let packages = self.cluster.packages().await?;
+        for package in packages.iter().filter(|p| needs_finalizer_work(p)) {
+            let name = package.metadata.name.as_deref().unwrap_or_default();
+            let result = if package.metadata.deletion_timestamp.is_none() {
+                self.hold_package(name).await.map_err(anyhow::Error::from)
+            } else {
+                match self.drop_files(package, &packages).await {
+                    Ok(()) => self.release_package(name).await,
+                    Err(e) => Err(e),
+                }
+            };
+            if let Err(e) = result {
+                tracing::warn!(package = name, "{e:#}");
+            }
+        }
+        Ok(())
+    }
+
+    /// In each database of the Package's profile, `repo-remove`s the pkgnames
+    /// it lists under the Package's pkgbase, then deletes every package file
+    /// whose `.PKGINFO` names that pkgbase, with its signature. The files are
+    /// matched by their own pkgbase so that a run interrupted after
+    /// `repo-remove` still finds them. Files another Package publishes stay.
+    async fn drop_files(&self, package: &Package, all: &[Package]) -> anyhow::Result<()> {
+        let profile = &package.spec.profile;
+        let pkgbase = &package.spec.pkgbase;
+        if !safe_segment(profile) {
+            anyhow::bail!("invalid profile name {profile:?}");
+        }
+        let others: HashSet<&str> = all
+            .iter()
+            .filter(|p| {
+                p.metadata.deletion_timestamp.is_none()
+                    && p.metadata.name != package.metadata.name
+                    && p.spec.profile == *profile
+            })
+            .flat_map(published_files)
+            .collect();
+        let mut arches = match tokio::fs::read_dir(self.store.repo_root().join(profile)).await {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        while let Some(arch) = arches.next_entry().await? {
+            let Some(arch) = arch.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let db = self.store.db_path(profile, &arch);
+            let listed = self
+                .tools
+                .db_pkgnames(&db, pkgbase)
+                .await
+                .with_context(|| format!("reading the {profile}/{arch} database"))?;
+            if !listed.is_empty() {
+                self.lock.check()?;
+                self.tools
+                    .repo_remove(&db, &listed)
+                    .await
+                    .with_context(|| format!("removing {} from the {profile}/{arch} database", listed.join(", ")))?;
+            }
+            let mut files = tokio::fs::read_dir(self.store.repo_dir(profile, &arch)).await?;
+            let mut deleted = Vec::new();
+            while let Some(e) = files.next_entry().await? {
+                let Some(file) = e.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if !file.ends_with(PKGEXT) || others.contains(file.as_str()) {
+                    continue;
+                }
+                let path = e.path();
+                let info = tokio::task::spawn_blocking(move || PkgInfo::read(&path))
+                    .await
+                    .context("reading .PKGINFO")?;
+                match info {
+                    Ok(info) if info.pkgbase == *pkgbase => {}
+                    Ok(_) => continue,
+                    Err(_) if published_files(package).any(|f| f == file) => {}
+                    Err(err) => {
+                        tracing::warn!(file, "reading .PKGINFO: {err}");
+                        continue;
+                    }
+                }
+                // The signature first: once the package is gone, nothing
+                // would match a leftover signature to this pkgbase.
+                self.lock.check()?;
+                remove_if_exists(&sig_path(&e.path())).await?;
+                self.lock.check()?;
+                remove_if_exists(&e.path()).await?;
+                deleted.push(file);
+            }
+            deleted.sort();
+            tracing::info!(
+                package = package.metadata.name,
+                profile,
+                arch,
+                ?deleted,
+                removed = ?listed,
+                "dropped a deleted Package from the repo"
+            );
+        }
+        Ok(())
+    }
+
     /// Publishes the public key: at `/pacman/repo/key.asc` for hosts, and in
     /// ConfigMap [`REPO_KEY_CONFIG_MAP`] for the builder pods' `/config/keys/`.
     pub async fn publish_key(&self, armored: &str) -> anyhow::Result<()> {
@@ -689,6 +849,33 @@ async fn remove_dir_if_exists(path: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
+}
+
+fn has_finalizer(package: &Package) -> bool {
+    package
+        .metadata
+        .finalizers
+        .iter()
+        .flatten()
+        .any(|f| f == PUBLISHER_FINALIZER)
+}
+
+/// A deleted Package with the finalizer, or a published one without it.
+fn needs_finalizer_work(package: &Package) -> bool {
+    if package.metadata.deletion_timestamp.is_some() {
+        has_finalizer(package)
+    } else {
+        !has_finalizer(package) && package.status.as_ref().is_some_and(|s| s.published.is_some())
+    }
+}
+
+fn published_files(package: &Package) -> impl Iterator<Item = &str> {
+    package
+        .status
+        .iter()
+        .flat_map(|s| &s.published)
+        .flat_map(|p| &p.artifacts)
+        .map(|a| a.file.as_str())
 }
 
 fn build_name(build: &PackageBuild) -> &str {

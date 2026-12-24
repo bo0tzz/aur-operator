@@ -16,6 +16,10 @@ pub trait RepoTools: Send + Sync + 'static {
     /// `repo-add --sign` of `packages` to `db`, in one call, without
     /// `--remove`. With no packages it creates an empty database if there is none.
     fn repo_add(&self, db: &Path, packages: &[PathBuf]) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// The pkgnames `db` lists with this pkgbase; none if it doesn't exist.
+    fn db_pkgnames(&self, db: &Path, pkgbase: &str) -> impl Future<Output = anyhow::Result<Vec<String>>> + Send;
+    /// `repo-remove --sign` of `pkgnames`, in one call. `db` must list each of them.
+    fn repo_remove(&self, db: &Path, pkgnames: &[String]) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
 /// gpg and repo-add with a key in a private `GNUPGHOME`.
@@ -128,6 +132,39 @@ fn secret_key_fingerprints(listing: &str) -> Vec<String> {
     out
 }
 
+/// `(pkgname, pkgbase)` of each entry in a repo database's extracted contents
+/// (`bsdtar -xO`): a `desc` file per entry, each starting with `%FILENAME%`.
+fn desc_entries(descs: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut name: Option<String> = None;
+    let mut base: Option<String> = None;
+    let mut field = "";
+    let mut flush = |name: &mut Option<String>, base: &mut Option<String>| {
+        if let Some(n) = name.take() {
+            let b = base.take().unwrap_or_else(|| n.clone());
+            out.push((n, b));
+        }
+        *base = None;
+    };
+    for line in descs.lines() {
+        if line == "%FILENAME%" {
+            flush(&mut name, &mut base);
+        }
+        if line.len() > 1 && line.starts_with('%') && line.ends_with('%') {
+            field = line;
+            continue;
+        }
+        match field {
+            "%NAME%" if !line.is_empty() => name = Some(line.to_owned()),
+            "%BASE%" if !line.is_empty() => base = Some(line.to_owned()),
+            _ => {}
+        }
+        field = "";
+    }
+    flush(&mut name, &mut base);
+    out
+}
+
 impl RepoTools for Gpg {
     async fn sign(&self, file: &Path) -> anyhow::Result<()> {
         let sig = PathBuf::from(format!("{}.sig", file.display()));
@@ -166,19 +203,58 @@ impl RepoTools for Gpg {
         check("repo-add", out)?;
         Ok(())
     }
+
+    async fn db_pkgnames(&self, db: &Path, pkgbase: &str) -> anyhow::Result<Vec<String>> {
+        if !tokio::fs::try_exists(db).await? {
+            return Ok(Vec::new());
+        }
+        let out = Command::new("bsdtar")
+            .arg("-xOf")
+            .arg(db)
+            .output()
+            .await
+            .context("running bsdtar")?;
+        let out = check("bsdtar -xOf", out)?;
+        Ok(desc_entries(&String::from_utf8_lossy(&out.stdout))
+            .into_iter()
+            .filter(|(_, base)| base == pkgbase)
+            .map(|(name, _)| name)
+            .collect())
+    }
+
+    async fn repo_remove(&self, db: &Path, pkgnames: &[String]) -> anyhow::Result<()> {
+        let out = Command::new("repo-remove")
+            .env("GNUPGHOME", self.home.path())
+            .args(["--sign", "--key", &self.fingerprint, "--nocolor"])
+            .arg(db)
+            .args(pkgnames)
+            .output()
+            .await
+            .context("running repo-remove")?;
+        check("repo-remove", out)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 pub mod fake {
     use std::sync::Mutex;
 
-    use super::*;
+    use std::collections::BTreeMap;
 
-    /// Writes placeholder signatures and databases, and records repo-add calls.
+    use super::*;
+    use crate::publisher::pkginfo::PkgInfo;
+
+    /// Writes placeholder signatures and databases, and records repo-add and
+    /// repo-remove calls.
     #[derive(Default)]
     pub struct FakeTools {
         pub repo_adds: Mutex<Vec<(PathBuf, Vec<PathBuf>)>>,
         pub fail_repo_add: Mutex<bool>,
+        pub repo_removes: Mutex<Vec<(PathBuf, Vec<String>)>>,
+        pub fail_repo_remove: Mutex<bool>,
+        /// What each database lists: (database, pkgname) → pkgbase.
+        pub entries: Mutex<BTreeMap<(PathBuf, String), String>>,
     }
 
     impl RepoTools for FakeTools {
@@ -192,7 +268,42 @@ pub mod fake {
                 bail!("repo-add failed");
             }
             self.repo_adds.lock().unwrap().push((db.to_owned(), packages.to_vec()));
+            for p in packages {
+                let info = PkgInfo::read(p)?;
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .insert((db.to_owned(), info.pkgname), info.pkgbase);
+            }
             tokio::fs::write(db, b"db").await?;
+            Ok(())
+        }
+
+        async fn db_pkgnames(&self, db: &Path, pkgbase: &str) -> anyhow::Result<Vec<String>> {
+            Ok(self
+                .entries
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((d, _), base)| d == db && *base == pkgbase)
+                .map(|((_, name), _)| name.clone())
+                .collect())
+        }
+
+        async fn repo_remove(&self, db: &Path, pkgnames: &[String]) -> anyhow::Result<()> {
+            if *self.fail_repo_remove.lock().unwrap() {
+                bail!("repo-remove failed");
+            }
+            let mut entries = self.entries.lock().unwrap();
+            for name in pkgnames {
+                if entries.remove(&(db.to_owned(), name.clone())).is_none() {
+                    bail!("{name} is not in {}", db.display());
+                }
+            }
+            self.repo_removes
+                .lock()
+                .unwrap()
+                .push((db.to_owned(), pkgnames.to_vec()));
             Ok(())
         }
     }
@@ -213,6 +324,21 @@ mod tests {
         assert_eq!(
             secret_key_fingerprints(listing),
             ["0123456789ABCDEF0123456789ABCDEF01234567"]
+        );
+    }
+
+    #[test]
+    fn reads_names_and_bases_from_desc_files() {
+        let descs = "%FILENAME%\nparu-2.0.4-1-x86_64.pkg.tar.zst\n\n%NAME%\nparu\n\n%BASE%\nparu\n\n%VERSION%\n2.0.4-1\n\n\
+                     %FILENAME%\nparu-debug-2.0.4-1-x86_64.pkg.tar.zst\n\n%NAME%\nparu-debug\n\n%BASE%\nparu\n\n\
+                     %FILENAME%\nyay-12-1-x86_64.pkg.tar.zst\n\n%NAME%\nyay\n\n";
+        assert_eq!(
+            desc_entries(descs),
+            [
+                ("paru".to_owned(), "paru".to_owned()),
+                ("paru-debug".to_owned(), "paru".to_owned()),
+                ("yay".to_owned(), "yay".to_owned()),
+            ]
         );
     }
 }

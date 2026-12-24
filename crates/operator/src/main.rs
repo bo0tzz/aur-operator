@@ -69,6 +69,9 @@ struct PublisherArgs {
     audit_interval: Duration,
 }
 
+/// How often the publisher looks for deleted Packages to drop from the repo.
+const DROP_DELETED_INTERVAL: Duration = Duration::from_secs(60);
+
 fn parse_secs(s: &str) -> Result<Duration, String> {
     match s.parse::<u64>() {
         Ok(0) => Err("must be at least 1 second".into()),
@@ -140,6 +143,17 @@ async fn run_publisher(args: PublisherArgs) -> anyhow::Result<()> {
             }
             if let Err(e) = p.audit().await {
                 tracing::error!("checking published artifacts: {e:#}");
+            }
+        }
+    });
+
+    let p = publisher.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(DROP_DELETED_INTERVAL);
+        loop {
+            tick.tick().await;
+            if let Err(e) = p.drop_deleted().await {
+                tracing::error!("dropping deleted Packages from the repo: {e:#}");
             }
         }
     });
