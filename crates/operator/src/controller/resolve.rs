@@ -457,7 +457,9 @@ mod tests {
         let official = r
             .official(
                 Arch::X86_64,
-                ["glibc", "python3>=3", "cmake<3", "libfoo", "lib32-glibc"].map(String::from).to_vec(),
+                ["glibc", "python3>=3", "cmake<3", "libfoo", "lib32-glibc"]
+                    .map(String::from)
+                    .to_vec(),
             )
             .await
             .unwrap();
