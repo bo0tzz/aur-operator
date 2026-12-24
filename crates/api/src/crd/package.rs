@@ -155,6 +155,10 @@ pub struct Published {
     pub at: Time,
     #[serde(default)]
     pub artifacts: Vec<Artifact>,
+    /// Files of earlier publications that pruning kept, next to the artifacts,
+    /// for hosts whose database still lists them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_files: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

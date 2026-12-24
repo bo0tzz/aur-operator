@@ -18,6 +18,8 @@ pub trait RepoTools: Send + Sync + 'static {
     fn repo_add(&self, db: &Path, packages: &[PathBuf]) -> impl Future<Output = anyhow::Result<()>> + Send;
     /// The pkgnames `db` lists with this pkgbase; none if it doesn't exist.
     fn db_pkgnames(&self, db: &Path, pkgbase: &str) -> impl Future<Output = anyhow::Result<Vec<String>>> + Send;
+    /// The package file names `db` lists, or `None` if it doesn't exist.
+    fn db_files(&self, db: &Path) -> impl Future<Output = anyhow::Result<Option<Vec<String>>>> + Send;
     /// `repo-remove --sign` of `pkgnames`, in one call. `db` must list each of them.
     fn repo_remove(&self, db: &Path, pkgnames: &[String]) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
@@ -132,37 +134,64 @@ fn secret_key_fingerprints(listing: &str) -> Vec<String> {
     out
 }
 
-/// `(pkgname, pkgbase)` of each entry in a repo database's extracted contents
-/// (`bsdtar -xO`): a `desc` file per entry, each starting with `%FILENAME%`.
-fn desc_entries(descs: &str) -> Vec<(String, String)> {
+#[derive(Debug, PartialEq)]
+struct DbEntry {
+    file: String,
+    name: String,
+    base: String,
+}
+
+/// The entries of a repo database's extracted contents (`bsdtar -xO`): a
+/// `desc` file per entry, each starting with `%FILENAME%`.
+fn desc_entries(descs: &str) -> Vec<DbEntry> {
     let mut out = Vec::new();
+    let mut file: Option<String> = None;
     let mut name: Option<String> = None;
     let mut base: Option<String> = None;
     let mut field = "";
-    let mut flush = |name: &mut Option<String>, base: &mut Option<String>| {
+    let mut flush = |file: &mut Option<String>, name: &mut Option<String>, base: &mut Option<String>| {
         if let Some(n) = name.take() {
-            let b = base.take().unwrap_or_else(|| n.clone());
-            out.push((n, b));
+            out.push(DbEntry {
+                file: file.take().unwrap_or_default(),
+                base: base.take().unwrap_or_else(|| n.clone()),
+                name: n,
+            });
         }
+        *file = None;
         *base = None;
     };
     for line in descs.lines() {
         if line == "%FILENAME%" {
-            flush(&mut name, &mut base);
+            flush(&mut file, &mut name, &mut base);
         }
         if line.len() > 1 && line.starts_with('%') && line.ends_with('%') {
             field = line;
             continue;
         }
         match field {
+            "%FILENAME%" if !line.is_empty() => file = Some(line.to_owned()),
             "%NAME%" if !line.is_empty() => name = Some(line.to_owned()),
             "%BASE%" if !line.is_empty() => base = Some(line.to_owned()),
             _ => {}
         }
         field = "";
     }
-    flush(&mut name, &mut base);
+    flush(&mut file, &mut name, &mut base);
     out
+}
+
+async fn db_entries(db: &Path) -> anyhow::Result<Option<Vec<DbEntry>>> {
+    if !tokio::fs::try_exists(db).await? {
+        return Ok(None);
+    }
+    let out = Command::new("bsdtar")
+        .arg("-xOf")
+        .arg(db)
+        .output()
+        .await
+        .context("running bsdtar")?;
+    let out = check("bsdtar -xOf", out)?;
+    Ok(Some(desc_entries(&String::from_utf8_lossy(&out.stdout))))
 }
 
 impl RepoTools for Gpg {
@@ -205,21 +234,19 @@ impl RepoTools for Gpg {
     }
 
     async fn db_pkgnames(&self, db: &Path, pkgbase: &str) -> anyhow::Result<Vec<String>> {
-        if !tokio::fs::try_exists(db).await? {
-            return Ok(Vec::new());
-        }
-        let out = Command::new("bsdtar")
-            .arg("-xOf")
-            .arg(db)
-            .output()
-            .await
-            .context("running bsdtar")?;
-        let out = check("bsdtar -xOf", out)?;
-        Ok(desc_entries(&String::from_utf8_lossy(&out.stdout))
+        Ok(db_entries(db)
+            .await?
             .into_iter()
-            .filter(|(_, base)| base == pkgbase)
-            .map(|(name, _)| name)
+            .flatten()
+            .filter(|e| e.base == pkgbase)
+            .map(|e| e.name)
             .collect())
+    }
+
+    async fn db_files(&self, db: &Path) -> anyhow::Result<Option<Vec<String>>> {
+        Ok(db_entries(db)
+            .await?
+            .map(|entries| entries.into_iter().map(|e| e.file).collect()))
     }
 
     async fn repo_remove(&self, db: &Path, pkgnames: &[String]) -> anyhow::Result<()> {
@@ -253,8 +280,8 @@ pub mod fake {
         pub fail_repo_add: Mutex<bool>,
         pub repo_removes: Mutex<Vec<(PathBuf, Vec<String>)>>,
         pub fail_repo_remove: Mutex<bool>,
-        /// What each database lists: (database, pkgname) → pkgbase.
-        pub entries: Mutex<BTreeMap<(PathBuf, String), String>>,
+        /// What each database lists: (database, pkgname) → (pkgbase, file).
+        pub entries: Mutex<BTreeMap<(PathBuf, String), (String, String)>>,
     }
 
     impl RepoTools for FakeTools {
@@ -270,10 +297,11 @@ pub mod fake {
             self.repo_adds.lock().unwrap().push((db.to_owned(), packages.to_vec()));
             for p in packages {
                 let info = PkgInfo::read(p)?;
+                let file = p.file_name().unwrap().to_string_lossy().into_owned();
                 self.entries
                     .lock()
                     .unwrap()
-                    .insert((db.to_owned(), info.pkgname), info.pkgbase);
+                    .insert((db.to_owned(), info.pkgname), (info.pkgbase, file));
             }
             tokio::fs::write(db, b"db").await?;
             Ok(())
@@ -285,9 +313,24 @@ pub mod fake {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|((d, _), base)| d == db && *base == pkgbase)
+                .filter(|((d, _), (base, _))| d == db && *base == pkgbase)
                 .map(|((_, name), _)| name.clone())
                 .collect())
+        }
+
+        async fn db_files(&self, db: &Path) -> anyhow::Result<Option<Vec<String>>> {
+            if !tokio::fs::try_exists(db).await? {
+                return Ok(None);
+            }
+            Ok(Some(
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|((d, _), _)| d == db)
+                    .map(|(_, (_, file))| file.clone())
+                    .collect(),
+            ))
         }
 
         async fn repo_remove(&self, db: &Path, pkgnames: &[String]) -> anyhow::Result<()> {
@@ -335,9 +378,21 @@ mod tests {
         assert_eq!(
             desc_entries(descs),
             [
-                ("paru".to_owned(), "paru".to_owned()),
-                ("paru-debug".to_owned(), "paru".to_owned()),
-                ("yay".to_owned(), "yay".to_owned()),
+                DbEntry {
+                    file: "paru-2.0.4-1-x86_64.pkg.tar.zst".into(),
+                    name: "paru".into(),
+                    base: "paru".into(),
+                },
+                DbEntry {
+                    file: "paru-debug-2.0.4-1-x86_64.pkg.tar.zst".into(),
+                    name: "paru-debug".into(),
+                    base: "paru".into(),
+                },
+                DbEntry {
+                    file: "yay-12-1-x86_64.pkg.tar.zst".into(),
+                    name: "yay".into(),
+                    base: "yay".into(),
+                },
             ]
         );
     }

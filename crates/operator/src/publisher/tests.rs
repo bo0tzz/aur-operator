@@ -787,6 +787,7 @@ async fn keeps_files_another_package_publishes() {
         build: "znver4.paru-bin.1".into(),
         at: Time(Timestamp::now()),
         artifacts: vec![debug],
+        previous_files: vec![],
     });
     e.p.cluster.packages.lock().unwrap().push(other);
 
@@ -1122,4 +1123,72 @@ async fn a_late_authorization_failure_keeps_the_build_and_its_uploads() {
     *e.p.cluster.review_budget.lock().unwrap() = None;
     e.p.finish(&up, succeeded(&["a"])).await.unwrap();
     assert_eq!(e.build("znver4.paru.7").status.unwrap().phase, Phase::Succeeded);
+}
+
+#[tokio::test]
+async fn audit_sweeps_files_an_interrupted_publish_left() {
+    let e = env();
+    publish_paru(&e).await;
+    let leftover = e.repo().join("paru-2.0.5-1-x86_64.pkg.tar.zst");
+    write_package(&leftover, &pkginfo("paru", "paru", "2.0.5-1", "x86_64"));
+    std::fs::write(sig_path(&leftover), "sig").unwrap();
+    std::fs::write(e.repo().join("paru-debug-2.0.5-1-x86_64.pkg.tar.zst.sig"), "sig").unwrap();
+
+    e.p.audit().await.unwrap();
+    assert_eq!(
+        repo_files(&e),
+        [
+            "paru-2.0.4-1-x86_64.pkg.tar.zst",
+            "paru-2.0.4-1-x86_64.pkg.tar.zst.sig",
+            "paru-debug-2.0.4-1-x86_64.pkg.tar.zst",
+            "paru-debug-2.0.4-1-x86_64.pkg.tar.zst.sig",
+        ]
+    );
+    assert!(e.p.store.db_path("znver4", "x86_64").exists());
+
+    let name = e.add_paru_build(8, "2.0.5-1");
+    let up = e.uploader(&name, &format!("{name}-a")).await;
+    e.upload(
+        &up,
+        "a",
+        &format!("{}# different\n", pkginfo("paru", "paru", "2.0.5-1", "x86_64")),
+    )
+    .await;
+    e.p.finish(&up, succeeded(&["a"])).await.unwrap();
+    assert_eq!(e.build(&name).status.unwrap().phase, Phase::Succeeded);
+}
+
+#[tokio::test]
+async fn audit_keeps_the_file_pruning_kept() {
+    let e = env();
+    for (n, version) in [(1, "1-1"), (2, "2-1"), (3, "3-1")] {
+        let name = e.add_paru_build(n, version);
+        let up = e.uploader(&name, &format!("{name}-a")).await;
+        e.upload(&up, "a", &pkginfo("paru", "paru", version, "x86_64")).await;
+        e.p.finish(&up, succeeded(&["a"])).await.unwrap();
+    }
+    let published = e.package("znver4.paru").status.unwrap().published.unwrap();
+    assert_eq!(published.previous_files, ["paru-2-1-x86_64.pkg.tar.zst"]);
+
+    e.p.audit().await.unwrap();
+    assert_eq!(
+        repo_files(&e),
+        [
+            "paru-2-1-x86_64.pkg.tar.zst",
+            "paru-2-1-x86_64.pkg.tar.zst.sig",
+            "paru-3-1-x86_64.pkg.tar.zst",
+            "paru-3-1-x86_64.pkg.tar.zst.sig",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn audit_sweeps_nothing_without_a_database() {
+    let e = env();
+    std::fs::create_dir_all(e.repo()).unwrap();
+    let file = e.repo().join("paru-2.0.4-1-x86_64.pkg.tar.zst");
+    write_package(&file, &pkginfo("paru", "paru", "2.0.4-1", "x86_64"));
+
+    e.p.audit().await.unwrap();
+    assert!(file.exists());
 }

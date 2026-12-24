@@ -781,7 +781,8 @@ The publisher receives builds, checks them, signs them, and serves the repo.
 - **Pruning.** It keeps the current and the previous file of each package, so
   a host that has not refreshed its database yet can still download. The
   previous file is the one the last publication listed, even when it is not
-  the newest by version. Older
+  the newest by version. The kept files are recorded in
+  `published.previousFiles`. Older
   files and their `.sig` are deleted after each publish, separately from
   `repo-add`.
 - **Deleted Packages.** Before it adds a build's files to the repo, it puts
@@ -839,7 +840,8 @@ what exists.
   check can still finish that one step, such as a `repo-add` already
   running, after another replica took over. Files linked into the repo by
   a publish that stopped before `repo-add` (a crash, or a lost Lease) stay
-  there, unlisted, until a retry of the same build reuses them.
+  there, unlisted, until a retry of the same build reuses them or the
+  audit deletes them.
   The store:
 
   ```
@@ -868,7 +870,14 @@ what exists.
   every package of the pkgbase again under the same names. The same pass removes the uploads, staged or
   taken by `finish`, of builds that are gone or no longer `Running`, which
   will never call `finish`. A `Running` build's taken uploads stay, so a
-  `finish` interrupted by a restart can be retried. After a lost PVC, the publisher first
+  `finish` interrupted by a restart can be retried. Last, it deletes each
+  package file and `.sig` in a repo directory that its database doesn't
+  list and no Package's `published` names, in `artifacts` or in
+  `previousFiles` (the files pruning kept). Otherwise a file left by an
+  interrupted publish would make every rebuild of that version with other
+  bytes fail as an overwrite. A directory without a database is left
+  alone. A retried `finish` links its files again from its taken uploads.
+  After a lost PVC, the publisher first
   creates empty repo databases, and everything is rebuilt in dependency
   order.
 - **Object storage** (S3) can be added as a second backend later: the
