@@ -1,7 +1,7 @@
 pkgbase = aur-operator-reporter
 	pkgdesc = Reports this host's AUR packages to aur-operator after each pacman transaction
 	# x-release-please-start-version
-	pkgver = 0.1.0
+	pkgver = 0.1.1
 	# x-release-please-end
 	pkgrel = 2
 	url = https://github.com/bo0tzz/aur-operator
