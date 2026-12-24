@@ -249,6 +249,8 @@ spec:
   # Optional: scheduling for the build pods, merged over the defaults below.
   nodeSelector:
     feature.node.kubernetes.io/cpu-cpuid.AVX512F: "true"
+  tolerations: []
+  priorityClassName: ""
   resources: {}
   timeout: 3h                 # the Job's activeDeadlineSeconds
 ```

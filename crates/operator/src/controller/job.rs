@@ -199,6 +199,8 @@ pub fn build_job(build: &PackageBuild, profile: &BuildProfile, config: &JobConfi
                     automount_service_account_token: Some(false),
                     enable_service_links: Some(false),
                     node_selector: Some(node_selector),
+                    tolerations: (!profile.spec.tolerations.is_empty()).then(|| profile.spec.tolerations.clone()),
+                    priority_class_name: profile.spec.priority_class_name.clone(),
                     containers: vec![Container {
                         name: "build".into(),
                         image: Some(config.builder_image.clone()),
@@ -277,6 +279,23 @@ mod tests {
         BuildProfile::new("znver4", spec)
     }
 
+    #[test]
+    fn pods_take_the_profiles_priority_class_and_tolerations() {
+        let mut p = profile();
+        p.spec.priority_class_name = Some("batch-low".into());
+        p.spec.tolerations = serde_json::from_value(serde_json::json!([
+            {"key": "dedicated", "operator": "Equal", "value": "builds", "effect": "NoSchedule"},
+        ]))
+        .unwrap();
+        let pkg = package("paru", Some(state("a", "2.0.4-1")), None);
+        let b = build(&pkg, 7, Phase::Pending, 1, None);
+        let j = serde_json::to_value(build_job(&b, &p, &config(false)).unwrap()).unwrap();
+        let pod = &j["spec"]["template"]["spec"];
+        assert_eq!(pod["priorityClassName"], "batch-low");
+        assert_eq!(pod["tolerations"][0]["key"], "dedicated");
+        assert_eq!(pod["tolerations"][0]["effect"], "NoSchedule");
+    }
+
     fn config(cache: bool) -> JobConfig {
         JobConfig {
             builder_image: "ghcr.io/bo0tzz/aur-operator-builder:latest".into(),
@@ -336,6 +355,8 @@ mod tests {
         assert_eq!(env["BUILD_UPLOAD_TOKEN_FILE"], "/var/run/secrets/aur-operator/token");
         assert!(!env.contains_key("BUILD_SOURCE_PATH"));
         assert_eq!(pod["volumes"].as_array().unwrap().len(), 2);
+        assert!(pod["tolerations"].is_null());
+        assert!(pod["priorityClassName"].is_null());
     }
 
     #[test]
