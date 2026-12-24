@@ -192,7 +192,7 @@ needs nothing from the AUR:
 
 1. Add the `[aur-operator]` section to `pacman.conf`, then import and
    locally sign the repo key.
-2. `pacman -Syu aur-operator-reporter`.
+2. `pacman -Sy aur-operator-reporter`.
 3. Create a `Host` named after the machine (see [Host](#host-written-by-the-admin)),
    and read its token with
    `kubectl get secret aur-operator-host-{host} -o jsonpath='{.data.token}' | base64 -d`.

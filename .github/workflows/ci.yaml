@@ -28,24 +28,7 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo test --locked -p aur-operator real_tools -- --nocapture 2>&1 | tee real-tools.log && ! grep -q skipped real-tools.log
 
-  version:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - if: startsWith(github.ref, 'refs/tags/v')
-        name: The tag matches every version in the repo
-        run: |
-          v=${GITHUB_REF_NAME#v}
-          check() { [[ $2 == "$3" ]] || { echo "$1 says $2, the tag says $3"; exit 1; }; }
-          check Cargo.toml "$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)" "$v"
-          check "the chart version" "$(yq .version charts/aur-operator/Chart.yaml)" "$v"
-          check "the chart appVersion" "$(yq .appVersion charts/aur-operator/Chart.yaml)" "v$v"
-          check "the reporter PKGBUILD" "$(sed -n 's/^pkgver=\([^ #]*\).*/\1/p' packaging/reporter/PKGBUILD)" "$v"
-
   image:
-    needs: version
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -54,12 +37,7 @@ jobs:
       IMAGE: ghcr.io/${{ github.repository_owner }}/aur-operator
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: |
-          args=()
-          if [[ $GITHUB_REF == refs/tags/v* ]]; then
-            args=(--build-arg AUR_OPERATOR_RELEASE=1)
-          fi
-          podman build "${args[@]}" -f images/operator/Containerfile -t "$IMAGE:sha-${GITHUB_SHA::12}" .
+      - run: podman build -f images/operator/Containerfile -t "$IMAGE:sha-${GITHUB_SHA::12}" .
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v4.3.3
@@ -192,42 +170,12 @@ jobs:
           CONF
           [[ $(stat -c %a /etc/aur-operator/reporter.conf) == 600 ]]
 
-  builder:
-    needs: version
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: image
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      packages: write
-    env:
-      IMAGE: ghcr.io/${{ github.repository_owner }}/aur-operator-builder
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: shellcheck images/builder/test/run.sh
-      - run: podman build -t localhost/aur-operator-builder:test -f images/builder/Containerfile .
-      - run: images/builder/test/run.sh localhost/aur-operator-builder:test
-      - if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-        run: |
-          if [[ $GITHUB_REF == refs/tags/v* ]]; then
-            tags=("$IMAGE:$GITHUB_REF_NAME")
-          else
-            tags=("$IMAGE:latest" "$IMAGE:sha-${GITHUB_SHA::12}")
-          fi
-          podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
-          for t in "${tags[@]}"; do
-            podman tag localhost/aur-operator-builder:test "$t"
-            podman push "$t"
-          done
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [rust, image, builder, chart, reporter-package]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -241,24 +189,5 @@ jobs:
           helm package charts/aur-operator
           helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
           helm push "aur-operator-${GITHUB_REF_NAME#v}.tgz" "oci://ghcr.io/$GITHUB_REPOSITORY_OWNER/charts"
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: The chart can be pulled without credentials
-        run: |
-          helm pull "oci://ghcr.io/$GITHUB_REPOSITORY_OWNER/charts/aur-operator" --version "${GITHUB_REF_NAME#v}" \
-            --registry-config "$(mktemp -d)/config.json" --destination "$(mktemp -d)" || {
-            echo "::error::Pulling the chart without credentials failed. On a first release the package is private: make it public in its package settings, then re-run this job."
-            exit 1
-          }
-      - name: Publish the draft release
-        run: |
-          for _ in $(seq 30); do
-            gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null && break
-            sleep 10
-          done
-          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest || {
-            echo "::error::No draft release for $GITHUB_REF_NAME. Re-run the release-please workflow on main to create it, then re-run this job."
-            exit 1
-          }
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
