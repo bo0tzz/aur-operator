@@ -1,6 +1,17 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "config:recommended"
+    "config:recommended",
+    "docker:pinDigests",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "packageRules": [
+    {
+      "description": "The alpm crates' major follows libalpm's, so they must move with pacman in the Arch images.",
+      "groupName": "Arch Linux and alpm",
+      "groupSlug": "arch-alpm",
+      "separateMajorMinor": false,
+      "matchPackageNames": ["/(^|/)archlinux$/", "alpm", "alpm-sys", "alpm-utils"]
+    }
   ]
 }
