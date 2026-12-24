@@ -46,26 +46,38 @@ fn newest_pod<'a>(pods: &[&'a Pod]) -> Option<&'a Pod> {
         .max_by_key(|p| (p.metadata.creation_timestamp.clone().map(|t| t.0), p.name_any()))
 }
 
-/// Why the build pod failed: its exit code and termination message (the
-/// end of its log, with `FallbackToLogsOnError`).
+/// Why the build pod failed, in one line: its exit code and reason, or with
+/// no reason beyond `Error`, the builder's error line from its termination
+/// message (the end of its log, with `FallbackToLogsOnError`).
 fn pod_failure(pod: &Pod) -> Option<String> {
     let statuses = pod.status.as_ref()?.container_statuses.as_ref()?;
     let terminated = statuses.iter().find_map(|s| s.state.as_ref()?.terminated.as_ref())?;
     let mut out = format!("exit code {}", terminated.exit_code);
     if let Some(reason) = terminated.reason.as_deref().filter(|r| !r.is_empty() && *r != "Error") {
         out.push_str(&format!(" ({reason})"));
+        return Some(out);
     }
-    if let Some(message) = terminated.message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-        let tail: String = message
-            .chars()
-            .rev()
-            .take(1024)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+    if let Some(line) = terminated.message.as_deref().and_then(error_line) {
         out.push_str(": ");
-        out.push_str(&tail);
+        out.push_str(&line);
+    }
+    Some(out)
+}
+
+const ERROR_LINE_MAX: usize = 300;
+
+/// The last `==> … ERROR` line of a log tail (makepkg's and the builder's),
+/// else its last line, cut to [`ERROR_LINE_MAX`] characters.
+fn error_line(tail: &str) -> Option<String> {
+    let lines = || tail.lines().map(str::trim).filter(|l| !l.is_empty());
+    let line = lines()
+        .filter(|l| l.starts_with("==> ") && l.contains("ERROR"))
+        .last()
+        .or_else(|| lines().last())?;
+    let mut chars = line.chars();
+    let mut out: String = chars.by_ref().take(ERROR_LINE_MAX).collect();
+    if chars.next().is_some() {
+        out.push('…');
     }
     Some(out)
 }
@@ -310,6 +322,41 @@ mod tests {
         assert_eq!(s.message, "timed out after 5400s");
     }
 
+    #[test]
+    fn a_failed_pods_message_is_one_line() {
+        let mut oom = pod(
+            true,
+            Some((
+                137,
+                "   Compiling czkawka_core v8.0.0\nrustc --crate-name czkawka_core --edition=2021",
+            )),
+        );
+        let oom_killed = |p: &mut Pod| {
+            p.status.as_mut().unwrap().container_statuses.as_mut().unwrap()[0]
+                .state
+                .as_mut()
+                .unwrap()
+                .terminated
+                .as_mut()
+                .unwrap()
+                .reason = Some("OOMKilled".into());
+        };
+        oom_killed(&mut oom);
+        assert_eq!(pod_failure(&oom).unwrap(), "exit code 137 (OOMKilled)");
+
+        let tail = "==> ERROR: A failure occurred in build().\n    Aborting...\n\
+                    ==> aur-operator: ERROR: failed while building: makepkg exited with exit status: 4\n";
+        assert_eq!(
+            pod_failure(&pod(true, Some((1, tail)))).unwrap(),
+            "exit code 1: ==> aur-operator: ERROR: failed while building: makepkg exited with exit status: 4"
+        );
+
+        let long = format!("note: {}\n", "x".repeat(400));
+        let line = pod_failure(&pod(true, Some((1, long.as_str())))).unwrap();
+        assert!(!line.contains('\n'));
+        assert!(line.ends_with('…'));
+        assert_eq!(line.chars().count(), "exit code 1: ".len() + ERROR_LINE_MAX + 1);
+    }
     #[test]
     fn a_completed_job_without_finish_fails_after_a_grace_period() {
         let build = b(Phase::Running, Some("p.paru.7"));
