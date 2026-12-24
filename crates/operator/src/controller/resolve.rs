@@ -555,6 +555,9 @@ mod tests {
             .resolve(Arch::X86_64, vec![], vec!["libfoo".into()], vec![])
             .await
             .unwrap_err();
-        assert!(format!("{deps:#}").contains("resolving dependencies"), "{deps:#}");
+        assert!(
+            format!("{deps:#}").contains("searching the AUR by provides for libfoo"),
+            "{deps:#}"
+        );
     }
 }
