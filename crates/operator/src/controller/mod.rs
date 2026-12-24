@@ -85,13 +85,13 @@ where
     K::DynamicType: Default + Eq + std::hash::Hash + Clone,
 {
     let (store, writer) = reflector::store();
-    let mut generations = Generations::default();
+    let mut generations = (!on_spec.is_empty()).then(Generations::default);
     let stream = reflector::reflector(writer, watcher(api, config))
         .default_backoff()
         .map(move |event| match event {
             Ok(event) => {
                 on_change.iter().for_each(|n| n.notify_one());
-                if generations.spec_changed(&event) {
+                if generations.as_mut().is_some_and(|g| g.spec_changed(&event)) {
                     on_spec.iter().for_each(|n| n.notify_one());
                 }
             }
@@ -108,17 +108,24 @@ impl Generations {
     fn spec_changed<K: Resource>(&mut self, event: &watcher::Event<K>) -> bool {
         let key = |o: &K| o.meta().uid.clone().unwrap_or_else(|| o.name_any());
         match event {
-            watcher::Event::Apply(o) | watcher::Event::InitApply(o) => {
+            watcher::Event::Apply(o) => {
                 let generation = o.meta().generation;
                 self.0.insert(key(o), generation) != Some(generation)
+            }
+            watcher::Event::InitApply(o) => {
+                self.0.insert(key(o), o.meta().generation);
+                false
             }
             watcher::Event::Delete(o) => {
                 self.0.remove(&key(o));
                 true
             }
+            watcher::Event::Init => {
+                self.0.clear();
+                false
+            }
             // A relist can hide deletions made while the watch was down.
             watcher::Event::InitDone => true,
-            watcher::Event::Init => false,
         }
     }
 }
@@ -722,12 +729,17 @@ mod tests {
     #[test]
     fn only_generation_changes_wake_the_planner() {
         let mut g = Generations::default();
-        assert!(g.spec_changed(&Event::InitApply(object(1, "a"))));
+        assert!(!g.spec_changed(&Event::<ConfigMap>::Init));
+        assert!(!g.spec_changed(&Event::InitApply(object(1, "a"))));
         assert!(g.spec_changed(&Event::<ConfigMap>::InitDone));
         assert!(!g.spec_changed(&Event::Apply(object(1, "b"))), "a status write");
         assert!(g.spec_changed(&Event::Apply(object(2, "b"))));
         assert!(!g.spec_changed(&Event::Apply(object(2, "c"))));
         assert!(g.spec_changed(&Event::Delete(object(2, "c"))));
         assert!(g.spec_changed(&Event::Apply(object(2, "c"))), "recreated");
+
+        assert!(!g.spec_changed(&Event::<ConfigMap>::Init));
+        assert!(g.spec_changed(&Event::<ConfigMap>::InitDone));
+        assert!(g.0.is_empty(), "a relist forgets objects it didn't list");
     }
 }
