@@ -1,25 +1,15 @@
-{{- if .Values.defaultProfile.enabled }}
+{{- range $name, $spec := .Values.buildProfiles }}
+{{- if $spec }}
+---
 apiVersion: aur-operator.bo0tzz.me/v1alpha1
 kind: BuildProfile
 metadata:
-  name: x86-64
+  name: {{ $name }}
   labels:
-    {{- include "aur-operator.labels" . | nindent 4 }}
+    {{- include "aur-operator.labels" $ | nindent 4 }}
   annotations:
     helm.sh/resource-policy: keep
 spec:
-  arch: x86_64
-  makepkgConf: |
-    CFLAGS="-march=x86-64 -mtune=generic -O2 -pipe -fno-plt -fexceptions -Wp,-D_FORTIFY_SOURCE=3 -Wformat -Werror=format-security -fstack-clash-protection -fcf-protection -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer"
-    CXXFLAGS="$CFLAGS -Wp,-D_GLIBCXX_ASSERTIONS"
-    RUSTFLAGS="-Cforce-frame-pointers=yes"
-  {{- with .Values.defaultProfile.nodeSelector }}
-  nodeSelector:
-    {{- toYaml . | nindent 4 }}
-  {{- end }}
-  {{- with .Values.defaultProfile.resources }}
-  resources:
-    {{- toYaml . | nindent 4 }}
-  {{- end }}
-  timeout: {{ .Values.defaultProfile.timeout }}
+  {{- toYaml $spec | nindent 2 }}
+{{- end }}
 {{- end }}

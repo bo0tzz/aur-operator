@@ -1,12 +1,15 @@
-defaultProfile:
-  enabled: true
-  # The build pods' resources and node selector.
-  resources:
-    requests:
-      cpu: "1"
-      memory: 2Gi
-  nodeSelector: {}
-  timeout: 3h
+buildProfiles:
+  x86-64:
+    arch: x86_64
+    makepkgConf: |
+      CFLAGS="-march=x86-64 -mtune=generic -O2 -pipe -fno-plt -fexceptions -Wp,-D_FORTIFY_SOURCE=3 -Wformat -Werror=format-security -fstack-clash-protection -fcf-protection -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer"
+      CXXFLAGS="$CFLAGS -Wp,-D_GLIBCXX_ASSERTIONS"
+      RUSTFLAGS="-Cforce-frame-pointers=yes"
+    resources:
+      requests:
+        cpu: "1"
+        memory: 2Gi
+    timeout: 3h
 
 route:
   enabled: false
