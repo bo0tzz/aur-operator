@@ -787,7 +787,7 @@ async fn keeps_files_another_package_publishes() {
         build: "znver4.paru-bin.1".into(),
         at: Time(Timestamp::now()),
         artifacts: vec![debug],
-        previous_files: vec![],
+        previous_files: None,
     });
     e.p.cluster.packages.lock().unwrap().push(other);
 
@@ -1168,7 +1168,7 @@ async fn audit_keeps_the_file_pruning_kept() {
         e.p.finish(&up, succeeded(&["a"])).await.unwrap();
     }
     let published = e.package("znver4.paru").status.unwrap().published.unwrap();
-    assert_eq!(published.previous_files, ["paru-2-1-x86_64.pkg.tar.zst"]);
+    assert_eq!(published.previous_files.unwrap(), ["paru-2-1-x86_64.pkg.tar.zst"]);
 
     e.p.audit().await.unwrap();
     assert_eq!(
@@ -1191,4 +1191,61 @@ async fn audit_sweeps_nothing_without_a_database() {
 
     e.p.audit().await.unwrap();
     assert!(file.exists());
+}
+
+#[tokio::test]
+async fn audit_keeps_older_files_of_a_publication_recorded_before_previous_files() {
+    let e = env();
+    for (n, version) in [(1, "1-1"), (2, "2-1")] {
+        let name = e.add_paru_build(n, version);
+        let up = e.uploader(&name, &format!("{name}-a")).await;
+        e.upload(&up, "a", &pkginfo("paru", "paru", version, "x86_64")).await;
+        e.p.finish(&up, succeeded(&["a"])).await.unwrap();
+    }
+    e.p.cluster.packages.lock().unwrap()[0]
+        .status
+        .as_mut()
+        .unwrap()
+        .published
+        .as_mut()
+        .unwrap()
+        .previous_files = None;
+    write_package(
+        &e.repo().join("paru-3-1-x86_64.pkg.tar.zst"),
+        &pkginfo("paru", "paru", "3-1", "x86_64"),
+    );
+
+    e.p.audit().await.unwrap();
+    assert_eq!(
+        repo_files(&e),
+        [
+            "paru-1-1-x86_64.pkg.tar.zst",
+            "paru-1-1-x86_64.pkg.tar.zst.sig",
+            "paru-2-1-x86_64.pkg.tar.zst",
+            "paru-2-1-x86_64.pkg.tar.zst.sig",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn audit_keeps_files_only_the_database_lists() {
+    let e = env();
+    publish_paru(&e).await;
+    // As if repo-add ran but recording the Package's status failed.
+    e.p.cluster.packages.lock().unwrap()[0]
+        .status
+        .as_mut()
+        .unwrap()
+        .published = None;
+
+    e.p.audit().await.unwrap();
+    assert_eq!(
+        repo_files(&e),
+        [
+            "paru-2.0.4-1-x86_64.pkg.tar.zst",
+            "paru-2.0.4-1-x86_64.pkg.tar.zst.sig",
+            "paru-debug-2.0.4-1-x86_64.pkg.tar.zst",
+            "paru-debug-2.0.4-1-x86_64.pkg.tar.zst.sig",
+        ]
+    );
 }

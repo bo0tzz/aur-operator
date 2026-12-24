@@ -156,9 +156,10 @@ pub struct Published {
     #[serde(default)]
     pub artifacts: Vec<Artifact>,
     /// Files of earlier publications that pruning kept, next to the artifacts,
-    /// for hosts whose database still lists them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub previous_files: Vec<String>,
+    /// for hosts whose database still lists them. Unset for a publication
+    /// recorded before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_files: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

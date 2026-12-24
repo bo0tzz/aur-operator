@@ -873,10 +873,14 @@ what exists.
   `finish` interrupted by a restart can be retried. Last, it deletes each
   package file and `.sig` in a repo directory that its database doesn't
   list and no Package's `published` names, in `artifacts` or in
-  `previousFiles` (the files pruning kept). Otherwise a file left by an
+  `previousFiles` (the files pruning kept). For a publication recorded
+  before `previousFiles` existed, it also keeps the files of its pkgnames
+  that are older than its artifacts. Otherwise a file left by an
   interrupted publish would make every rebuild of that version with other
   bytes fail as an overwrite. A directory without a database is left
-  alone. A retried `finish` links its files again from its taken uploads.
+  alone; but after a lost database, the creation of empty databases runs
+  first, so the sweep then keeps only what Packages name. A retried
+  `finish` links its files again from its taken uploads.
   After a lost PVC, the publisher first
   creates empty repo databases, and everything is rebuilt in dependency
   order.

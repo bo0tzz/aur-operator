@@ -556,7 +556,7 @@ pub(crate) mod tests {
                 build: format!("p.{pkgbase}.1"),
                 at: Time(ts("2026-12-23T00:00:00Z")),
                 artifacts: vec![],
-                previous_files: vec![],
+                previous_files: None,
             }),
             ..Default::default()
         });

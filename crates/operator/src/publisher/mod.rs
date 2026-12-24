@@ -28,7 +28,7 @@ use tokio::io::AsyncWriteExt;
 use self::auth::Uploader;
 use self::cluster::{Cluster, WriteError};
 use self::lock::{LeaseLost, RepoLock};
-use self::pkginfo::{PKGEXT, PkgInfo};
+use self::pkginfo::{PKGEXT, PkgInfo, split_file_name};
 use self::store::{Store, remove_if_exists, safe_segment};
 use self::tools::RepoTools;
 use self::vercmp::vercmp;
@@ -488,7 +488,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             build: name.to_owned(),
             at: now.clone(),
             artifacts: artifacts.to_vec(),
-            previous_files,
+            previous_files: Some(previous_files),
         };
         // The Package first: a build that shows Succeeded must be published.
         self.update_package(&build.spec.package, |s| {
@@ -811,7 +811,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
     /// rebuild of that version with other bytes fail as an overwrite. The
     /// caller holds the lock, so no publish is between linking and `repo-add`.
     async fn sweep(&self) -> anyhow::Result<()> {
-        let mut named = HashSet::new();
+        let mut keep = Keep::default();
         for package in self.cluster.packages().await? {
             let Some(published) = package.status.and_then(|s| s.published) else {
                 continue;
@@ -820,10 +820,20 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                 let Some(path) = self.store.artifact_path(&a.url) else {
                     continue;
                 };
-                for f in published.previous_files.iter().filter(|f| safe_segment(f)) {
-                    named.insert(path.with_file_name(f));
+                match &published.previous_files {
+                    Some(previous) => {
+                        for f in previous.iter().filter(|f| safe_segment(f)) {
+                            keep.named.insert(path.with_file_name(f));
+                        }
+                    }
+                    None => {
+                        if let (Some(dir), Some((name, version))) = (path.parent(), split_file_name(&a.file)) {
+                            keep.older_than
+                                .push((dir.to_owned(), name.to_owned(), version.to_owned()));
+                        }
+                    }
                 }
-                named.insert(path);
+                keep.named.insert(path);
             }
         }
         let mut profiles = match tokio::fs::read_dir(self.store.repo_root()).await {
@@ -843,7 +853,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                 let Some(arch) = arch.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
-                if let Err(e) = self.sweep_dir(&profile, &arch, &named).await {
+                if let Err(e) = self.sweep_dir(&profile, &arch, &keep).await {
                     tracing::warn!(profile, arch, "sweeping unlisted files: {e:#}");
                 }
             }
@@ -851,7 +861,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         Ok(())
     }
 
-    async fn sweep_dir(&self, profile: &str, arch: &str, named: &HashSet<PathBuf>) -> anyhow::Result<()> {
+    async fn sweep_dir(&self, profile: &str, arch: &str, keep: &Keep) -> anyhow::Result<()> {
         let dir = self.store.repo_dir(profile, arch);
         // Without a database, nothing says which files are served.
         let Some(listed) = self
@@ -870,7 +880,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                 continue;
             };
             let package = file.strip_suffix(".sig").unwrap_or(&file);
-            if !package.ends_with(PKGEXT) || listed.contains(package) || named.contains(&dir.join(package)) {
+            if !package.ends_with(PKGEXT) || listed.contains(package) || keep.keeps(&dir, package) {
                 continue;
             }
             self.lock.check()?;
@@ -945,6 +955,30 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             }
         }
         Ok(problems)
+    }
+}
+
+/// What the sweep keeps besides the files a database lists.
+#[derive(Default)]
+struct Keep {
+    named: HashSet<PathBuf>,
+    /// For publications without `previousFiles`: (dir, pkgname, version) of
+    /// each artifact. Older files of that pkgname may be the one pruning kept;
+    /// newer ones can only be leftovers of a later publish.
+    older_than: Vec<(PathBuf, String, String)>,
+}
+
+impl Keep {
+    fn keeps(&self, dir: &Path, file: &str) -> bool {
+        if self.named.contains(&dir.join(file)) {
+            return true;
+        }
+        let Some((name, version)) = split_file_name(file) else {
+            return false;
+        };
+        self.older_than
+            .iter()
+            .any(|(d, n, v)| d == dir && n == name && vercmp(version, v) == Ordering::Less)
     }
 }
 
