@@ -283,17 +283,16 @@ mod tests {
     fn pods_take_the_profiles_priority_class_and_tolerations() {
         let mut p = profile();
         p.spec.priority_class_name = Some("batch-low".into());
-        p.spec.tolerations = serde_json::from_value(serde_json::json!([
+        let tolerations = serde_json::json!([
             {"key": "dedicated", "operator": "Equal", "value": "builds", "effect": "NoSchedule"},
-        ]))
-        .unwrap();
+        ]);
+        p.spec.tolerations = serde_json::from_value(tolerations.clone()).unwrap();
         let pkg = package("paru", Some(state("a", "2.0.4-1")), None);
         let b = build(&pkg, 7, Phase::Pending, 1, None);
         let j = serde_json::to_value(build_job(&b, &p, &config(false)).unwrap()).unwrap();
         let pod = &j["spec"]["template"]["spec"];
         assert_eq!(pod["priorityClassName"], "batch-low");
-        assert_eq!(pod["tolerations"][0]["key"], "dedicated");
-        assert_eq!(pod["tolerations"][0]["effect"], "NoSchedule");
+        assert_eq!(pod["tolerations"], tolerations);
     }
 
     fn config(cache: bool) -> JobConfig {
