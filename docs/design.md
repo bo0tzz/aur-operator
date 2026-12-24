@@ -265,7 +265,9 @@ without nodes of that arch can't build the profile, and its builds stay
 `Pending`. The controller mirrors the build pod's `PodScheduled` condition
 into the PackageBuild, so the scheduler's `Unschedulable` reason and message
 (e.g. `didn't match Pod's node affinity/selector`) show there. That covers
-every reason a build can't be placed, not only the arch. ARM support (`aarch64` profiles on an
+every reason the scheduler can't place a build, not only the arch. A pod
+Kubernetes refuses to create, e.g. one naming a PriorityClass that doesn't
+exist, shows as a `FailedCreate` event on the Job instead. ARM support (`aarch64` profiles on an
 Arch Linux ARM builder image) can come later without changing the contract.
 
 A profile's `-march` can be newer than some x86_64 nodes. Compiling for it

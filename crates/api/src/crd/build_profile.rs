@@ -37,6 +37,7 @@ pub struct BuildProfileSpec {
     pub node_selector: BTreeMap<String, String>,
     /// Tolerations for the build pods.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[x_kube(validation = Rule::new("self.all(t, !has(t.operator) || t.operator != 'Exists' || !has(t.value) || size(t.value) == 0)").message("a toleration with operator Exists must not set a value"))]
     pub tolerations: Vec<Toleration>,
     /// The PriorityClass of the build pods.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,6 +127,17 @@ mod tests {
         assert_eq!(
             timeout["x-kubernetes-validations"][0]["rule"],
             "duration(self) > duration('0s')"
+        );
+    }
+
+    #[test]
+    fn schema_rejects_exists_tolerations_with_a_value() {
+        let crd = serde_json::to_value(BuildProfile::crd()).unwrap();
+        let tolerations =
+            &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["tolerations"];
+        assert_eq!(
+            tolerations["x-kubernetes-validations"][0]["message"],
+            "a toleration with operator Exists must not set a value"
         );
     }
 }

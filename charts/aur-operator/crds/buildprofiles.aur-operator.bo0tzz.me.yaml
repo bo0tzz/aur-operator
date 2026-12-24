@@ -220,6 +220,11 @@ spec:
                       type: string
                   type: object
                 type: array
+                x-kubernetes-validations:
+                - message: a toleration with operator Exists must not set a value
+                  rule: >-
+                    self.all(t, !has(t.operator) || t.operator != 'Exists' || !has(t.value) ||
+                    size(t.value) == 0)
             required:
             - arch
             type: object
