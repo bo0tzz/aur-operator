@@ -1,4 +1,4 @@
-//! The `controller` and `add-host` subcommands.
+//! The `controller` subcommand.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -95,26 +95,6 @@ pub struct ControllerArgs {
     /// Don't build the reporter into every profile's repo.
     #[arg(long, env = "CONTROLLER_NO_BUILTIN_SOURCE")]
     no_builtin_source: bool,
-    /// The Secret mapping host token hashes to host names.
-    #[arg(long, env = "CONTROLLER_TOKENS_SECRET", default_value = "aur-operator-hosts")]
-    tokens_secret: String,
-}
-
-#[derive(clap::Args)]
-pub struct AddHostArgs {
-    /// The host name, a DNS label.
-    host: String,
-    #[arg(long, env = "CONTROLLER_TOKENS_SECRET", default_value = "aur-operator-hosts")]
-    tokens_secret: String,
-}
-
-/// Prints a new token for a host and stores its hash; the host's old tokens stop working.
-pub async fn add_host(args: AddHostArgs) -> anyhow::Result<()> {
-    let client = kube::Client::try_default().await.context("connecting to Kubernetes")?;
-    let namespace = client.default_namespace().to_owned();
-    let token = intake::add_host(client, &namespace, &args.tokens_secret, &args.host).await?;
-    println!("{token}");
-    Ok(())
 }
 
 pub async fn run(args: ControllerArgs) -> anyhow::Result<()> {
@@ -165,7 +145,6 @@ pub async fn run(args: ControllerArgs) -> anyhow::Result<()> {
     let backend = Arc::new(KubeBackend {
         client: client.clone(),
         namespace: namespace.clone(),
-        tokens_secret: args.tokens_secret,
         stores: stores_rx.clone(),
     });
     let intake_app = intake::router(backend).layer(tower_http::trace::TraceLayer::new_for_http());

@@ -103,6 +103,17 @@ pub fn profile_config_map(profile: &str) -> String {
     format!("aur-operator-profile-{profile}")
 }
 
+/// A Host's ServiceAccount, and the Secret holding its report token under [`HOST_TOKEN_KEY`].
+pub fn host_service_account(host: &str) -> String {
+    format!("aur-operator-host-{host}")
+}
+
+pub const HOST_TOKEN_KEY: &str = "token";
+/// On a Host's ServiceAccount and token Secret: the Host. The controller watches ServiceAccounts with this label.
+pub const HOST_LABEL: &str = "aur-operator.bo0tzz.me/host";
+/// The audience of host tokens. The API server refuses tokens for other audiences.
+pub const INTAKE_AUDIENCE: &str = "aur-operator-intake";
+
 #[cfg(test)]
 mod tests {
     use super::*;

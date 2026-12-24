@@ -15,6 +15,7 @@ pub mod builds;
 pub mod cli;
 pub mod deps;
 pub mod git;
+pub mod hosts;
 pub mod job;
 pub mod metrics;
 pub mod plan;
@@ -29,11 +30,11 @@ use std::time::Duration;
 
 use anyhow::Context;
 use aur_operator_api::crd::{
-    BuildProfile, LastBuild, Package, PackageBuild, PackageSet, PackageSource, Phase, Time, condition,
+    BuildProfile, Host, LastBuild, Package, PackageBuild, PackageSet, PackageSource, Phase, Time, condition,
 };
 use futures_util::{Stream, StreamExt};
 use k8s_openapi::api::batch::v1::Job;
-use k8s_openapi::api::core::v1::{ConfigMap, Pod};
+use k8s_openapi::api::core::v1::{ConfigMap, Pod, ServiceAccount};
 use k8s_openapi::jiff::Timestamp;
 use kube::api::{Api, DeleteParams, Patch, PatchParams, PostParams, PropagationPolicy};
 use kube::runtime::events::{Event, EventType, Recorder, Reporter};
@@ -64,6 +65,9 @@ pub struct Stores {
     pub builds: Store<PackageBuild>,
     pub jobs: Store<Job>,
     pub pods: Store<Pod>,
+    pub hosts: Store<Host>,
+    /// The Hosts' ServiceAccounts.
+    pub host_accounts: Store<ServiceAccount>,
 }
 
 /// Starts a watch that fills a store and pokes `notify` on every change.
@@ -150,6 +154,16 @@ pub async fn run(
         labelled,
         only.clone(),
     );
+    let (hosts, w8) = watch(
+        Api::<Host>::namespaced(client.clone(), &namespace),
+        Default::default(),
+        only.clone(),
+    );
+    let (host_accounts, w9) = watch(
+        Api::<ServiceAccount>::namespaced(client.clone(), &namespace),
+        watcher::Config::default().labels(crate::names::HOST_LABEL),
+        only.clone(),
+    );
     let watches = futures_util::stream::select_all(vec![
         w1.boxed(),
         w2.boxed(),
@@ -158,6 +172,8 @@ pub async fn run(
         w5.boxed(),
         w6.boxed(),
         w7.boxed(),
+        w8.boxed(),
+        w9.boxed(),
     ]);
     let mut watches = tokio::spawn(watches.for_each(|_| async {}));
 
@@ -169,6 +185,8 @@ pub async fn run(
         builds,
         jobs,
         pods,
+        hosts,
+        host_accounts,
     };
     let ready = "a watch stopped before its first list";
     stores.sets.wait_until_ready().await.context(ready)?;
@@ -178,6 +196,8 @@ pub async fn run(
     stores.builds.wait_until_ready().await.context(ready)?;
     stores.jobs.wait_until_ready().await.context(ready)?;
     stores.pods.wait_until_ready().await.context(ready)?;
+    stores.hosts.wait_until_ready().await.context(ready)?;
+    stores.host_accounts.wait_until_ready().await.context(ready)?;
     tracing::info!("watches ready");
     let _ = stores_tx.send(Some(stores.clone()));
 
@@ -257,6 +277,7 @@ impl Controller {
         if let Err(e) = self.profile_configs(s).await {
             tracing::warn!("writing profile ConfigMaps: {e:#}");
         }
+        self.host_tokens(s).await;
         match self.sync_builds(s).await {
             Ok(Some(d)) => next = next.min(d),
             Ok(None) => {}
@@ -611,7 +632,7 @@ impl Controller {
 }
 
 /// Is `owner` the controller owner of `obj`?
-fn owned_by<A: Resource, B: Resource>(obj: &A, owner: &B) -> bool {
+pub(crate) fn owned_by<A: Resource, B: Resource>(obj: &A, owner: &B) -> bool {
     let uid = owner.meta().uid.as_deref();
     obj.owner_references()
         .iter()

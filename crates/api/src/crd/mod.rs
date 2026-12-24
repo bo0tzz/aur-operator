@@ -2,6 +2,7 @@
 //! version `v1alpha1`.
 
 mod build_profile;
+mod host;
 mod package;
 mod package_build;
 mod package_set;
@@ -13,6 +14,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use build_profile::{BuildProfile, BuildProfileSpec, DEFAULT_TIMEOUT};
+pub use host::{Host, HostSpec, HostStatus, HostToken};
 pub use package::{
     Dependency, LastBuild, Package, PackageSourceKind, PackageSourceRef, PackageSpec, PackageStatus, Published, Review,
     UpstreamState, WantedBy, WantedByKind,
@@ -51,12 +53,29 @@ pub mod condition {
     /// On a `PackageBuild`: the build pod's own condition, copied as is. `False`
     /// with reason `Unschedulable` while no node fits (arch, node selector, resources).
     pub const POD_SCHEDULED: &str = "PodScheduled";
+    /// On a `Host`: intake refused its last authenticated report, e.g. for an unknown profile.
+    pub const REPORT_REJECTED: &str = "ReportRejected";
+
+    use super::Condition;
+
+    /// Sets a condition, keeping its transition time when the status is unchanged.
+    pub fn set(conditions: &mut Vec<Condition>, mut new: Condition) {
+        if let Some(old) = conditions.iter_mut().find(|c| c.type_ == new.type_) {
+            if old.status == new.status {
+                new.last_transition_time = old.last_transition_time.clone();
+            }
+            *old = new;
+        } else {
+            conditions.push(new);
+        }
+    }
 }
 
 /// Every CRD, in a stable order.
 pub fn crds() -> Vec<CustomResourceDefinition> {
     vec![
         BuildProfile::crd(),
+        Host::crd(),
         PackageSource::crd(),
         PackageSet::crd(),
         Package::crd(),
@@ -100,6 +119,7 @@ mod tests {
             .collect();
         let want = [
             ("buildprofiles.aur-operator.bo0tzz.me", "Cluster"),
+            ("hosts.aur-operator.bo0tzz.me", "Namespaced"),
             ("packagesources.aur-operator.bo0tzz.me", "Namespaced"),
             ("packagesets.aur-operator.bo0tzz.me", "Namespaced"),
             ("packages.aur-operator.bo0tzz.me", "Namespaced"),

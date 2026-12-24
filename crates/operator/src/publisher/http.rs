@@ -200,10 +200,13 @@ async fn setup<C: Cluster, T: RepoTools>(
         .profile
         .filter(|p| super::store::safe_segment(p))
         .unwrap_or_else(|| "<profile>".to_owned());
-    text(StatusCode::OK, setup_text(&base, &profile, &p.config.fingerprint))
+    text(
+        StatusCode::OK,
+        setup_text(&base, &profile, &p.config.fingerprint, &p.config.namespace),
+    )
 }
 
-pub fn setup_text(base: &str, profile: &str, fingerprint: &str) -> String {
+pub fn setup_text(base: &str, profile: &str, fingerprint: &str, namespace: &str) -> String {
     format!(
         r#"# Setting up a host for aur-operator
 #
@@ -221,8 +224,18 @@ sudo pacman-key --lsign-key {fingerprint}
 
 sudo pacman -Sy aur-operator-reporter
 
-# 4. Set these in /etc/aur-operator/reporter.conf. The token comes from
-#    `aur-operator add-host <host>` in the cluster.
+# 4. Create a Host for this machine in the cluster and read its token:
+#
+#    kubectl -n {namespace} apply -f - <<EOF
+#    apiVersion: aur-operator.bo0tzz.me/v1alpha1
+#    kind: Host
+#    metadata:
+#      name: <host>
+#    spec: {{}}
+#    EOF
+#    kubectl -n {namespace} get secret aur-operator-host-<host> -o jsonpath='{{.data.token}}' | base64 -d
+#
+#    Then set these in /etc/aur-operator/reporter.conf:
 
 server = "{base}"
 token = "<token>"
