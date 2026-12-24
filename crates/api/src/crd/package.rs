@@ -154,7 +154,9 @@ pub struct UpstreamState {
 pub struct AurRead {
     /// The pkgbase's `LastModified` in the AUR RPC when `commit` was read.
     pub last_modified: i64,
-    /// The AUR repo's HEAD.
+    /// The repo `commit` was read from.
+    pub url: String,
+    /// The repo's HEAD.
     pub commit: String,
     pub checked_at: Time,
     /// `.SRCINFO` at `commit`.

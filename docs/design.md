@@ -450,6 +450,7 @@ status:
     vcsRef: ""                # for -git packages: upstream ref from git ls-remote
   aur:                        # AUR packages: the last read of the AUR, kept across restarts
     lastModified: 1766570000  # the AUR RPC's LastModified when commit was read
+    url: https://aur.archlinux.org/paru.git
     commit: 0123abcd...
     checkedAt: "2026-12-23T12:00:00Z"
     srcinfo: "pkgbase = paru\n..."   # .SRCINFO at commit

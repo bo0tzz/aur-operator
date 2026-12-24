@@ -108,7 +108,7 @@ spec:
                     format: date-time
                     type: string
                   commit:
-                    description: The AUR repo's HEAD.
+                    description: The repo's HEAD.
                     type: string
                   lastModified:
                     description: The pkgbase's `LastModified` in the AUR RPC when `commit` was read.
@@ -117,11 +117,15 @@ spec:
                   srcinfo:
                     description: "`.SRCINFO` at `commit`."
                     type: string
+                  url:
+                    description: The repo `commit` was read from.
+                    type: string
                 required:
                 - checkedAt
                 - commit
                 - lastModified
                 - srcinfo
+                - url
                 type: object
               conditions:
                 description: "`Ready`, `Building`, `BuildFailed`, `Blocked`, `ArtifactMissing`."
