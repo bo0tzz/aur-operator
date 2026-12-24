@@ -1,0 +1,12 @@
+route:
+  enabled: true
+  hostname: aur.example.com
+  parentRefs:
+    - name: gateway
+      sectionName: https
+buildCache:
+  enabled: true
+publisher:
+  replicas: 1
+  persistence:
+    accessModes: [ReadWriteOnce]
