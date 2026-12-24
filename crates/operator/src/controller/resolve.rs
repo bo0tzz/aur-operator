@@ -87,7 +87,11 @@ impl Resolver {
     pub fn start(db_root: PathBuf, mirror: String, aur_rpc_url: String) -> anyhow::Result<Resolver> {
         let (tx, rx) = mpsc::channel::<Job>();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let http = reqwest::Client::builder().user_agent(USER_AGENT).build()?;
+        // A request without a timeout would hang the resolver thread, and planning with it.
+        let http = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(120))
+            .build()?;
         std::thread::Builder::new().name("resolver".into()).spawn(move || {
             let mut state = State {
                 db_root,
