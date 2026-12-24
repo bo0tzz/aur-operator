@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::time;
 
-use k8s_openapi::api::core::v1::ResourceRequirements;
+use k8s_openapi::api::core::v1::{ResourceRequirements, Toleration};
 use kube::core::Duration;
 use kube::{CustomResource, KubeSchema};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,14 @@ pub struct BuildProfileSpec {
     /// include `kubernetes.io/arch`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub node_selector: BTreeMap<String, String>,
+    /// Tolerations for the build pods, at most 32.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 32))]
+    #[x_kube(validation = Rule::new("self.all(t, !has(t.operator) || t.operator != 'Exists' || !has(t.value) || size(t.value) == 0)").message("a toleration with operator Exists must not set a value"))]
+    pub tolerations: Vec<Toleration>,
+    /// The PriorityClass of the build pods.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_class_name: Option<String>,
     /// Resources for the build container.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourceRequirements>,
@@ -120,6 +128,21 @@ mod tests {
         assert_eq!(
             timeout["x-kubernetes-validations"][0]["rule"],
             "duration(self) > duration('0s')"
+        );
+    }
+
+    #[test]
+    fn schema_rejects_exists_tolerations_with_a_value() {
+        let crd = serde_json::to_value(BuildProfile::crd()).unwrap();
+        let tolerations =
+            &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["tolerations"];
+        assert_eq!(
+            tolerations["x-kubernetes-validations"][0]["rule"],
+            "self.all(t, !has(t.operator) || t.operator != 'Exists' || !has(t.value) || size(t.value) == 0)"
+        );
+        assert_eq!(
+            tolerations["x-kubernetes-validations"][0]["message"],
+            "a toleration with operator Exists must not set a value"
         );
     }
 }

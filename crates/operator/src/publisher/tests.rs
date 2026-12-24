@@ -574,6 +574,8 @@ async fn creates_empty_databases_for_profiles() {
             arch: Arch::X86_64,
             makepkg_conf: String::new(),
             node_selector: Default::default(),
+            tolerations: Vec::new(),
+            priority_class_name: None,
             resources: None,
             timeout: None,
         },
