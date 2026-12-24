@@ -154,7 +154,7 @@ pub fn decide<'a>(
     let Some(status) = &package.status else {
         return Decision::NoUpstream;
     };
-    if status.wanted_by.is_empty() {
+    if status.wanted_by.is_empty() || package.metadata.deletion_timestamp.is_some() {
         return Decision::Unwanted;
     }
     if !profile_exists {
@@ -779,6 +779,13 @@ pub(crate) mod tests {
             Decision::NoProfile
         );
         p.status.as_mut().unwrap().wanted_by.clear();
+        assert_eq!(decide_simple(&p, &[]), Decision::Unwanted);
+    }
+
+    #[test]
+    fn a_package_being_deleted_doesnt_build() {
+        let mut p = package("foo", Some(state("a", "1-1")), None);
+        p.metadata.deletion_timestamp = Some(Time(ts(NOW)));
         assert_eq!(decide_simple(&p, &[]), Decision::Unwanted);
     }
 

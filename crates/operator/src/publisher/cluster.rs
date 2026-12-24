@@ -40,6 +40,8 @@ pub trait Cluster: Send + Sync + 'static {
     fn replace_build_status(&self, build: &PackageBuild) -> impl Future<Output = Result<(), WriteError>> + Send;
     /// Writes `package.status`, guarded by its `resourceVersion`.
     fn replace_package_status(&self, package: &Package) -> impl Future<Output = Result<(), WriteError>> + Send;
+    /// Writes `package.metadata.finalizers`, guarded by its `resourceVersion`.
+    fn replace_package_finalizers(&self, package: &Package) -> impl Future<Output = Result<(), WriteError>> + Send;
     /// Creates or updates ConfigMap `name` with `data`, as the publisher's field manager.
     fn apply_config_map(
         &self,
@@ -140,6 +142,21 @@ impl Cluster for KubeCluster {
             .map_err(write_error)
     }
 
+    async fn replace_package_finalizers(&self, package: &Package) -> Result<(), WriteError> {
+        let name = package.metadata.name.as_deref().unwrap_or_default();
+        let patch = serde_json::json!({
+            "metadata": {
+                "resourceVersion": package.metadata.resource_version,
+                "finalizers": package.metadata.finalizers.clone().unwrap_or_default(),
+            }
+        });
+        self.api::<Package>()
+            .patch(name, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+            .map(drop)
+            .map_err(write_error)
+    }
+
     async fn apply_config_map(&self, name: &str, data: BTreeMap<String, String>) -> anyhow::Result<()> {
         let cm = ConfigMap {
             metadata: kube::api::ObjectMeta {
@@ -188,6 +205,25 @@ pub mod fake {
             .iter()
             .find(|o| o.meta().name.as_deref() == Some(name))
             .cloned()
+    }
+
+    impl FakeCluster {
+        /// Deletes a Package as the API server does: with finalizers it only
+        /// gets a `deletionTimestamp`.
+        pub fn delete_package(&self, name: &str) {
+            let mut packages = self.packages.lock().unwrap();
+            let Some(i) = packages.iter().position(|p| p.metadata.name.as_deref() == Some(name)) else {
+                return;
+            };
+            let p = &mut packages[i];
+            if p.metadata.finalizers.as_ref().is_some_and(|f| !f.is_empty()) {
+                p.metadata.deletion_timestamp = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                    k8s_openapi::jiff::Timestamp::now(),
+                ));
+            } else {
+                packages.remove(i);
+            }
+        }
     }
 
     fn replace<K: kube::Resource + Clone>(
@@ -273,6 +309,17 @@ pub mod fake {
                 }
             }
             replace(&self.packages, &self.conflicts, package)
+        }
+        async fn replace_package_finalizers(&self, package: &Package) -> Result<(), WriteError> {
+            let mut next = find(&self.packages, package.metadata.name.as_deref().unwrap_or_default())
+                .ok_or_else(|| WriteError::Other(anyhow::anyhow!("not found")))?;
+            next.metadata.resource_version = package.metadata.resource_version.clone();
+            next.metadata.finalizers = package.metadata.finalizers.clone();
+            replace(&self.packages, &self.conflicts, &next)?;
+            self.packages.lock().unwrap().retain(|p| {
+                p.metadata.deletion_timestamp.is_none() || p.metadata.finalizers.as_ref().is_some_and(|f| !f.is_empty())
+            });
+            Ok(())
         }
         async fn apply_config_map(&self, name: &str, data: BTreeMap<String, String>) -> anyhow::Result<()> {
             self.config_maps.lock().unwrap().insert(name.to_owned(), data);

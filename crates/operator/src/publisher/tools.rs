@@ -1,6 +1,7 @@
 //! The external tools: `gpg` for detached signatures and `repo-add` for the
 //! signed repo database. The publisher is the only place the signing key lives.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -16,6 +17,9 @@ pub trait RepoTools: Send + Sync + 'static {
     /// `repo-add --sign` of `packages` to `db`, in one call, without
     /// `--remove`. With no packages it creates an empty database if there is none.
     fn repo_add(&self, db: &Path, packages: &[PathBuf]) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// `repo-remove --sign` of those of `pkgnames` that `db` lists, in one
+    /// call. Does nothing when it lists none of them or doesn't exist.
+    fn repo_remove(&self, db: &Path, pkgnames: &[String]) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
 /// gpg and repo-add with a key in a private `GNUPGHOME`.
@@ -128,6 +132,16 @@ fn secret_key_fingerprints(listing: &str) -> Vec<String> {
     out
 }
 
+/// The pkgnames in a `bsdtar -tf` listing of a repo database, whose entries
+/// are `{pkgname}-{pkgver}-{pkgrel}/` and files in them.
+fn db_pkgnames(listing: &str) -> HashSet<&str> {
+    listing
+        .lines()
+        .filter_map(|l| l.split('/').next())
+        .filter_map(|dir| dir.rsplitn(3, '-').nth(2))
+        .collect()
+}
+
 impl RepoTools for Gpg {
     async fn sign(&self, file: &Path) -> anyhow::Result<()> {
         let sig = PathBuf::from(format!("{}.sig", file.display()));
@@ -166,6 +180,36 @@ impl RepoTools for Gpg {
         check("repo-add", out)?;
         Ok(())
     }
+
+    async fn repo_remove(&self, db: &Path, pkgnames: &[String]) -> anyhow::Result<()> {
+        if !tokio::fs::try_exists(db).await? {
+            return Ok(());
+        }
+        let out = Command::new("bsdtar")
+            .arg("-tf")
+            .arg(db)
+            .output()
+            .await
+            .context("running bsdtar")?;
+        let out = check("bsdtar -tf", out)?;
+        let listing = String::from_utf8_lossy(&out.stdout);
+        let listed = db_pkgnames(&listing);
+        let remove: Vec<&String> = pkgnames.iter().filter(|n| listed.contains(n.as_str())).collect();
+        // repo-remove fails when it removes nothing.
+        if remove.is_empty() {
+            return Ok(());
+        }
+        let out = Command::new("repo-remove")
+            .env("GNUPGHOME", self.home.path())
+            .args(["--sign", "--key", &self.fingerprint, "--nocolor"])
+            .arg(db)
+            .args(remove)
+            .output()
+            .await
+            .context("running repo-remove")?;
+        check("repo-remove", out)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -174,11 +218,14 @@ pub mod fake {
 
     use super::*;
 
-    /// Writes placeholder signatures and databases, and records repo-add calls.
+    /// Writes placeholder signatures and databases, and records repo-add and
+    /// repo-remove calls.
     #[derive(Default)]
     pub struct FakeTools {
         pub repo_adds: Mutex<Vec<(PathBuf, Vec<PathBuf>)>>,
         pub fail_repo_add: Mutex<bool>,
+        pub repo_removes: Mutex<Vec<(PathBuf, Vec<String>)>>,
+        pub fail_repo_remove: Mutex<bool>,
     }
 
     impl RepoTools for FakeTools {
@@ -193,6 +240,19 @@ pub mod fake {
             }
             self.repo_adds.lock().unwrap().push((db.to_owned(), packages.to_vec()));
             tokio::fs::write(db, b"db").await?;
+            Ok(())
+        }
+
+        async fn repo_remove(&self, db: &Path, pkgnames: &[String]) -> anyhow::Result<()> {
+            if *self.fail_repo_remove.lock().unwrap() {
+                bail!("repo-remove failed");
+            }
+            if tokio::fs::try_exists(db).await? {
+                self.repo_removes
+                    .lock()
+                    .unwrap()
+                    .push((db.to_owned(), pkgnames.to_vec()));
+            }
             Ok(())
         }
     }
@@ -214,5 +274,11 @@ mod tests {
             secret_key_fingerprints(listing),
             ["0123456789ABCDEF0123456789ABCDEF01234567"]
         );
+    }
+
+    #[test]
+    fn finds_pkgnames_in_a_db_listing() {
+        let listing = "paru-2.0.4-1/\nparu-2.0.4-1/desc\nparu-debug-1:2.0.4-1/\nparu-debug-1:2.0.4-1/desc\n";
+        assert_eq!(db_pkgnames(listing), HashSet::from(["paru", "paru-debug"]));
     }
 }

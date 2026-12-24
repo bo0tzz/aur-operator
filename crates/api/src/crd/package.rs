@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{Artifact, Condition, Phase, Time};
 
+/// The publisher's finalizer on a Package that may have files in the repo: it
+/// drops them from the repo before the Package goes.
+pub const PUBLISHER_FINALIZER: &str = "aur-operator.bo0tzz.me/publisher";
+
 /// One pkgbase built for one profile, derived by the controller. Named
 /// `{profile}.{pkgbase}`, sanitized when the pkgbase isn't a valid object name.
 #[derive(CustomResource, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

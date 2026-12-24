@@ -99,7 +99,7 @@ metadata:
 rules:
   - apiGroups: [aur-operator.bo0tzz.me]
     resources: [packages]
-    verbs: [get, list]
+    verbs: [get, list, patch]
   - apiGroups: [aur-operator.bo0tzz.me]
     resources: [packagebuilds]
     verbs: [get]
