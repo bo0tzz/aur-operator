@@ -499,6 +499,14 @@ Rules for the controller:
   so the controller follows only http(s) URLs to hosts that resolve to public
   addresses, without redirects, and pins git's connection to the addresses it
   checked (`http.curloptResolve`).
+- **The controller goes easy on the AUR**, which resets the connections of
+  clients that send it bursts. The resolution already asks the AUR RPC
+  about every AUR base, in batches. Its `LastModified` changes on every push, so
+  the controller reads a base's HEAD again (`git ls-remote`) only when
+  `LastModified` changed or the last read is a day old. Its git requests
+  to the AUR go one at a time, a second apart. After a failed one, it
+  doesn't ask again for 5 minutes, doubling with each failure in a row up to
+  an hour. The bases it couldn't read keep their last state.
 - A requirement on one of the dependency's pkgnames is checked against its
   published version. One met through `provides` only needs the dependency to
   be published, since the provides of the published files aren't recorded.
