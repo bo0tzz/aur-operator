@@ -1,0 +1,81 @@
+buildProfiles:
+  x86-64:
+    enabled: true
+    arch: x86_64
+    makepkgConf: |
+      CFLAGS="-march=x86-64 -mtune=generic -O2 -pipe -fno-plt -fexceptions -Wp,-D_FORTIFY_SOURCE=3 -Wformat -Werror=format-security -fstack-clash-protection -fcf-protection -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer"
+      CXXFLAGS="$CFLAGS -Wp,-D_GLIBCXX_ASSERTIONS"
+      RUSTFLAGS="-Cforce-frame-pointers=yes"
+    resources:
+      requests:
+        cpu: "1"
+        memory: 2Gi
+    timeout: 3h
+
+route:
+  enabled: false
+  hostname: ""
+  parentRefs: []
+  # - name: gateway
+  #   namespace: gateway-system
+  #   sectionName: https
+  annotations: {}
+
+# A ReadWriteMany volume for the builds' source and ccache caches. Build pods run with hostUsers: false, so the
+# storage class must support idmapped mounts (NFS does not).
+buildCache:
+  enabled: false
+  size: 50Gi
+  storageClassName: ""
+
+controller:
+  replicas: 2
+  maxConcurrentBuilds: 2
+  # Extra environment variables, e.g. CONTROLLER_POLL_INTERVAL (see `aur-operator controller --help`).
+  env: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+  nodeSelector: {}
+  priorityClassName: ""
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+publisher:
+  replicas: 2
+  # The public https:// URL shown in /pacman/setup. Defaults to https://<route.hostname>.
+  baseUrl: ""
+  persistence:
+    size: 100Gi
+    storageClassName: ""
+    accessModes: [ReadWriteMany]
+  # Extra environment variables (see `aur-operator publisher --help`).
+  env: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 1Gi
+  nodeSelector: {}
+  priorityClassName: ""
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+image:
+  repository: ghcr.io/bo0tzz/aur-operator
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+builderImage:
+  repository: ghcr.io/bo0tzz/aur-operator-builder
+  # Defaults to the chart's appVersion.
+  tag: ""
+
+imagePullSecrets: []

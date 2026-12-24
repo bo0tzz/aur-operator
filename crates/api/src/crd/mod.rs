@@ -64,7 +64,7 @@ pub fn crds() -> Vec<CustomResourceDefinition> {
     ]
 }
 
-/// A CRD as the YAML written to `deploy/crds/{name}.yaml`.
+/// A CRD as the YAML written to `charts/aur-operator/crds/{name}.yaml`.
 pub fn crd_yaml(crd: &CustomResourceDefinition) -> String {
     let yaml = serde_saphyr::to_string(crd).expect("a CRD serializes to YAML");
     format!("# Generated from crates/api by `cargo run -p aur-operator-api --bin crdgen`. Do not edit.\n{yaml}")
@@ -76,10 +76,10 @@ mod tests {
 
     use super::*;
 
-    /// `deploy/crds/` must match the types. Run `cargo run -p aur-operator-api --bin crdgen` to update it.
+    /// `charts/aur-operator/crds/` must match the types. Run `cargo run -p aur-operator-api --bin crdgen` to update it.
     #[test]
-    fn deploy_crds_are_up_to_date() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/crds");
+    fn chart_crds_are_up_to_date() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../charts/aur-operator/crds");
         for crd in crds() {
             let name = crd.metadata.name.clone().unwrap();
             let path = dir.join(format!("{name}.yaml"));
