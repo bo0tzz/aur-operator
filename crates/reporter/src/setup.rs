@@ -41,28 +41,17 @@ pub fn configure(path: &Path, args: &Args) -> Result<(Config, bool)> {
     };
     let host = match &args.host {
         Some(host) => host.clone(),
-        None if interactive => Input::new()
-            .with_prompt("Host")
-            .default(default_host)
-            .validate_with(|h: &String| {
-                if is_valid_host(h) {
-                    Ok(())
-                } else {
-                    Err("must be a DNS label: a-z, 0-9 and -")
-                }
-            })
-            .interact_text()?,
+        None if interactive => Input::new().with_prompt("Host").default(default_host).interact_text()?,
         None => default_host,
     };
     if !is_valid_host(&host) {
-        bail!("the host name {host:?} is not a DNS label; pass --host");
+        bail!("the host name {host:?} is not a DNS label: use a-z, 0-9 and -");
     }
 
     let current_token = current.and_then(|c| reusable_token(c, &server, &host));
     let token = match &args.token_file {
         Some(file) => read_token(file)?,
         None if interactive => {
-            println!("The token is in the Secret aur-operator-host-{host}, in aur-operator's namespace.");
             let prompt = if current_token.is_some() {
                 "Token (empty keeps the current one)"
             } else {
