@@ -30,11 +30,7 @@ pub struct ControllerArgs {
     #[arg(long, env = "CONTROLLER_METRICS_LISTEN", default_value = "0.0.0.0:9090")]
     metrics_listen: SocketAddr,
     /// The builder image the build Jobs run.
-    #[arg(
-        long,
-        env = "CONTROLLER_BUILDER_IMAGE",
-        default_value = "ghcr.io/bo0tzz/aur-operator-builder:latest"
-    )]
+    #[arg(long, env = "CONTROLLER_BUILDER_IMAGE")]
     builder_image: String,
     /// The publisher's in-cluster base URL: builders upload to it and install dependencies from its repos.
     #[arg(
@@ -88,8 +84,12 @@ pub struct ControllerArgs {
         default_value = "https://github.com/bo0tzz/aur-operator.git"
     )]
     builtin_source_url: String,
-    #[arg(long, env = "CONTROLLER_BUILTIN_SOURCE_REF", default_value = "main")]
-    builtin_source_ref: String,
+    #[arg(
+        long,
+        env = "CONTROLLER_BUILTIN_SOURCE_REF",
+        required_unless_present = "no_builtin_source"
+    )]
+    builtin_source_ref: Option<String>,
     #[arg(long, env = "CONTROLLER_BUILTIN_SOURCE_PATH", default_value = "packaging")]
     builtin_source_path: String,
     /// Don't build the reporter into every profile's repo.
@@ -107,14 +107,17 @@ pub async fn run(args: ControllerArgs) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("creating {}", scratch.display()))?;
     let resolver = Resolver::start(args.state_dir.join("sync"), args.mirror, args.aur_rpc_url)?;
-    let builtin = (!args.no_builtin_source).then(|| SourceSpec {
-        name: BUILTIN.to_owned(),
-        url: args.builtin_source_url,
-        git_ref: args.builtin_source_ref,
-        path: args.builtin_source_path,
-        depth: 1,
-        priority: i32::MAX,
-    });
+    let builtin = args
+        .builtin_source_ref
+        .filter(|_| !args.no_builtin_source)
+        .map(|git_ref| SourceSpec {
+            name: BUILTIN.to_owned(),
+            url: args.builtin_source_url,
+            git_ref,
+            path: args.builtin_source_path,
+            depth: 1,
+            priority: i32::MAX,
+        });
     let planner = Planner::new(
         client.clone(),
         namespace.clone(),

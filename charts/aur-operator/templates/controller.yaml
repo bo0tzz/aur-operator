@@ -41,6 +41,8 @@ spec:
               value: /var/lib/aur-operator
             - name: CONTROLLER_BUILDER_IMAGE
               value: {{ include "aur-operator.builderImage" . }}
+            - name: CONTROLLER_BUILTIN_SOURCE_REF
+              value: {{ .Chart.AppVersion | quote }}
             - name: CONTROLLER_MAX_CONCURRENT_BUILDS
               value: {{ .Values.controller.maxConcurrentBuilds | quote }}
             {{- if .Values.buildCache.enabled }}
