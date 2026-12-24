@@ -139,10 +139,19 @@ jobs:
           grep -q 'warning: aur-operator: not reported' hook.log
       - run: |
           printf '[aur-operator]\nServer = https://127.0.0.1:9/pacman/repo/x86-64/$arch\n' >> /etc/pacman.conf
-          if echo secret | aur-operator-report setup --token-file - --host ci2 2>&1 | tee setup.log; [[ ${PIPESTATUS[1]} == 0 ]]; then
-            exit 1
-          fi
-          grep -q 'error: sending the first report' setup.log
+          setup() {
+            set +e
+            echo secret | aur-operator-report setup --token-file - --host ci2 2>&1 | tee setup.log
+            status=${PIPESTATUS[1]}
+            set -e
+            [[ $status == 1 ]]
+            grep -q 'error: sending the first report' setup.log
+          }
+          cp /etc/aur-operator/reporter.conf working.conf
+          setup
+          diff -u working.conf /etc/aur-operator/reporter.conf
+          rm /etc/aur-operator/reporter.conf
+          setup
           diff -u - /etc/aur-operator/reporter.conf <<'CONF'
           server = "https://127.0.0.1:9"
           token = "secret"

@@ -77,8 +77,20 @@ fn run(args: &Args) -> Result<()> {
 }
 
 fn run_setup(path: &std::path::Path, args: &setup::Args) -> Result<()> {
-    let config = setup::run(path, args)?;
-    let answer = report(&config).context("sending the first report")?;
+    let (config, replaces) = setup::configure(path, args)?;
+    let answer = match report(&config) {
+        Ok(answer) => answer,
+        Err(e) if replaces => {
+            return Err(e.context(format!("sending the first report; kept the current {}", path.display())));
+        }
+        Err(e) => {
+            config.write(path)?;
+            println!("Wrote {}.", path.display());
+            return Err(e.context("sending the first report"));
+        }
+    };
+    config.write(path)?;
+    println!("Wrote {}.", path.display());
     println!("Reported this host's packages to {}.", config.server);
     for line in answer.lines().filter(|l| !l.is_empty()) {
         println!("{line}");

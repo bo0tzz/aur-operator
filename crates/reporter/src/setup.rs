@@ -22,11 +22,13 @@ pub struct Args {
     host: Option<String>,
 }
 
-pub fn run(path: &Path, args: &Args) -> Result<Config> {
+/// The new config, and whether it replaces one that was valid.
+pub fn configure(path: &Path, args: &Args) -> Result<(Config, bool)> {
     let dir = config::parent_dir(path);
     access(dir, AccessFlags::W_OK).with_context(|| format!("can't write to {}; run this with sudo", dir.display()))?;
 
     let current = path.exists().then(|| Config::load(path).ok()).flatten();
+    let replaces = current.is_some();
     let repo = current.as_ref().map_or_else(config::default_repo, |c| c.repo.clone());
     let (server, profile) = from_pacman_conf(&repo)?;
     println!("Server:  {server}\nProfile: {profile}");
@@ -86,9 +88,7 @@ pub fn run(path: &Path, args: &Args) -> Result<Config> {
         repo,
     };
     config.validate()?;
-    config.write(path)?;
-    println!("Wrote {}.", path.display());
-    Ok(config)
+    Ok((config, replaces))
 }
 
 /// A token is for one Host on one server, so it is never sent anywhere else.
