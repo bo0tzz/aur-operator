@@ -2,7 +2,7 @@
 # commit it scanned, so there is nothing to download.
 pkgname=aur-operator-reporter
 pkgver=0.1.1 # x-release-please-version
-pkgrel=2
+pkgrel=1
 pkgdesc="Reports this host's AUR packages to aur-operator after each pacman transaction"
 arch=(x86_64 aarch64)
 url="https://github.com/bo0tzz/aur-operator"
