@@ -7,34 +7,6 @@
     "docker:pinDigests",
     "helpers:pinGitHubActionDigests"
   ],
-  "customManagers": [
-    {
-      "customType": "regex",
-      "description": "Helm, as installed by azure/setup-helm",
-      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
-      "matchStrings": ["uses: azure/setup-helm@[^\\n]*\\n\\s+with:\\n\\s+version: (?<currentValue>\\S+)"],
-      "depNameTemplate": "helm/helm",
-      "datasourceTemplate": "github-releases",
-      "versioningTemplate": "semver"
-    },
-    {
-      "customType": "regex",
-      "description": "kind, as installed by helm/kind-action",
-      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
-      "matchStrings": ["uses: helm/kind-action@[^\\n]*\\n\\s+with:\\n\\s+version: (?<currentValue>\\S+)"],
-      "depNameTemplate": "kubernetes-sigs/kind",
-      "datasourceTemplate": "github-releases",
-      "versioningTemplate": "semver"
-    },
-    {
-      "customType": "regex",
-      "description": "The kind node image",
-      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
-      "matchStrings": ["node_image: (?<depName>kindest/node):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[0-9a-f]+)"],
-      "datasourceTemplate": "docker",
-      "versioningTemplate": "docker"
-    }
-  ],
   "packageRules": [
     {
       "description": "Crates that ship in the binaries get fix(deps), so release-please cuts a release for them.",
