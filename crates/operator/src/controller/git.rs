@@ -197,16 +197,11 @@ pub async fn shallow_clone(url: &str, git_ref: &str, dir: &Path) -> anyhow::Resu
 }
 
 /// Fetches one commit of `url` into `dir` (a fresh directory) and returns
-/// the content of `file` at that commit, or None if it has no such file.
+/// the content of `file` at that commit, or None if it has no such file. The
+/// server must allow fetching a commit by hash, as the AUR does.
 pub async fn show_file(url: &str, commit: &str, file: &str, dir: &Path) -> anyhow::Result<Option<String>> {
     git(&["init", "--quiet", "--bare"], Some(dir)).await?;
-    if git(&["fetch", "--quiet", "--depth", "1", "--", url, commit], Some(dir))
-        .await
-        .is_err()
-    {
-        // Not every server lets clients fetch a commit by hash.
-        git(&["fetch", "--quiet", "--depth", "1", "--", url, "HEAD"], Some(dir)).await?;
-    }
+    git(&["fetch", "--quiet", "--depth", "1", "--", url, commit], Some(dir)).await?;
     match git(&["show", &format!("{commit}:{file}")], Some(dir)).await {
         Ok(s) => Ok(Some(s)),
         Err(e) if e.to_string().contains("does not exist") || e.to_string().contains("exists on disk") => Ok(None),

@@ -75,6 +75,8 @@ struct Planned {
     found: FoundBase,
     facts: Option<BaseFacts>,
     vcs_ref: Option<String>,
+    /// Not read because the AUR is paused.
+    skipped: bool,
 }
 
 impl Planner {
@@ -329,6 +331,13 @@ impl Planner {
                 break;
             }
         }
+        // Planning without a skipped provider's facts would drop its consumers'
+        // edges to it, and with them the provider itself.
+        let skipped = planned.values().filter(|p| p.skipped).count();
+        anyhow::ensure!(
+            skipped == 0,
+            "the AUR is paused before {skipped} bases were read; leaving the profile as it is"
+        );
 
         let facts: BTreeMap<String, BaseFacts> = planned
             .iter()
@@ -420,10 +429,12 @@ impl Planner {
             .collect();
         let results: Vec<Planned> = stream::iter(todo)
             .map(|found| async move {
+                let mut skipped = false;
                 let facts = match self.base_facts(&found, scanned, arch).await {
                     Ok(f) => Some(f),
                     Err(e) if e.downcast_ref::<BackingOff>().is_some() => {
                         tracing::debug!(pkgbase = found.pkgbase, "not read: {e}");
+                        skipped = true;
                         None
                     }
                     Err(e) => {
@@ -446,7 +457,12 @@ impl Planner {
                     Some(_) => Some(String::new()),
                     None => old_ref,
                 };
-                Planned { found, facts, vcs_ref }
+                Planned {
+                    found,
+                    facts,
+                    vcs_ref,
+                    skipped,
+                }
             })
             .buffer_unordered(GIT_CONCURRENCY)
             .collect()
