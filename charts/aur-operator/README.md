@@ -9,6 +9,13 @@ helm install aur-operator charts/aur-operator \
   --values my-values.yaml
 ```
 
+The images default to the chart's appVersion. Until that version is
+released, install the `latest` images instead:
+
+```sh
+  --set image.tag=latest --set image.pullPolicy=Always --set builderImage.tag=latest
+```
+
 Install one release per cluster. The resource names are fixed, because the
 binaries look them up by name.
 
@@ -39,7 +46,7 @@ binaries look them up by name.
 | `publisher.env` | `[]` | More settings, as `PUBLISHER_*` variables (`aur-operator publisher --help`) |
 | `route.enabled` | `false` | Create the HTTPRoute |
 | `route.hostname` | | The repo's public hostname |
-| `route.parentRefs` | `[]` | The Gateway listener, with `namespace` and `sectionName` as needed |
+| `route.parentRefs` | `[]` | The Gateway's HTTPS listener: `name`, `sectionName` and, if needed, `namespace` |
 | `defaultProfile.enabled` | `true` | Create the `x86-64` BuildProfile |
 
 Both Deployments also take `resources`, `nodeSelector`, `tolerations`,
@@ -49,8 +56,8 @@ Both Deployments also take `resources`, `nodeSelector`, `tolerations`,
 
 The HTTPRoute sends `/pacman/reports` to intake and the rest of `/pacman` to
 the publisher. Hosts send their report token on every request, so attach the
-route to an HTTPS listener only. If the Gateway has more than one listener,
-select the HTTPS one with `sectionName`. If the Gateway is in another
+route to an HTTPS listener only: each parentRef must name it with
+`sectionName`. If the Gateway is in another
 namespace, its listener's `allowedRoutes.namespaces` must admit the release
 namespace.
 

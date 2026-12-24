@@ -60,6 +60,7 @@ route:
   enabled: false
   hostname: ""
   parentRefs: []
+  # Each needs the sectionName of an HTTPS listener.
   # - name: gateway
   #   namespace: gateway-system
   #   sectionName: https

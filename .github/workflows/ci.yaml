@@ -50,9 +50,14 @@ jobs:
           kind load image-archive operator.tar --name chart-testing
           helm install aur-operator charts/aur-operator --namespace aur-operator --create-namespace --wait --timeout 5m \
             --set image.repository="$IMAGE" --set image.tag="sha-${GITHUB_SHA::12}" --set image.pullPolicy=Never \
-            --set publisher.replicas=1 --set "publisher.persistence.accessModes={ReadWriteOnce}"
+            --set publisher.replicas=1 --set "publisher.persistence.accessModes={ReadWriteOnce}" \
+            --set "publisher.env[0].name=PUBLISHER_AUDIT_INTERVAL" --set-string "publisher.env[0].value=10"
           kubectl -n aur-operator get secret aur-operator-signing-key
           kubectl get buildprofile x86-64
+          kubectl -n aur-operator port-forward svc/aur-operator-publisher 8080 &
+          for f in aur-operator.db aur-operator.db.sig; do
+            timeout 120 bash -c "until curl -fsS -o /dev/null http://localhost:8080/pacman/repo/x86-64/x86_64/$f; do sleep 2; done"
+          done
       - if: failure()
         run: |
           kubectl -n aur-operator get all,pvc,events
@@ -74,7 +79,7 @@ jobs:
       - run: helm template aur-operator charts/aur-operator --namespace aur-operator > /dev/null
       - run: |
           helm template aur-operator charts/aur-operator --namespace aur-operator \
-            --set route.enabled=true --set route.hostname=aur.example.com --set "route.parentRefs[0].name=gateway" \
+            --set route.enabled=true --set route.hostname=aur.example.com --set "route.parentRefs[0].name=gateway" --set "route.parentRefs[0].sectionName=https" \
             --set buildCache.enabled=true --set publisher.replicas=1 --set "publisher.persistence.accessModes={ReadWriteOnce}" \
             > /dev/null
 

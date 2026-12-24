@@ -5,6 +5,11 @@
 {{- if not .Values.route.parentRefs }}
 {{- fail "route.enabled needs route.parentRefs" }}
 {{- end }}
+{{- range .Values.route.parentRefs }}
+{{- if not .sectionName }}
+{{- fail "each of route.parentRefs needs the sectionName of an HTTPS listener" }}
+{{- end }}
+{{- end }}
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
