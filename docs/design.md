@@ -941,6 +941,10 @@ The CRD YAML in `charts/aur-operator/crds/` is generated from `crates/api`,
 so the Rust types are the source of truth for the schema. This document is
 the source of truth for what the fields mean.
 
+Helm installs `crds/` but never upgrades it, so after a schema change apply
+them by hand before `helm upgrade`:
+`kubectl apply --server-side -f charts/aur-operator/crds/`.
+
 ## Out of scope for the MVP
 
 These are tracked as separate work items:
