@@ -68,6 +68,7 @@ pub struct ControllerArgs {
     )]
     aur_rpc_url: String,
     /// The mirror the official sync databases come from, with `$repo` and `$arch`.
+    /// It must serve `core` and `extra`, and `multilib` for x86_64.
     #[arg(
         long,
         env = "CONTROLLER_MIRROR",

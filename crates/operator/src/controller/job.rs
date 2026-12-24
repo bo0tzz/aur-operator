@@ -16,7 +16,7 @@ use k8s_openapi::api::core::v1::{
 use kube::ResourceExt;
 use kube::api::ObjectMeta;
 
-use super::resolve::OFFICIAL_REPOS;
+use super::resolve::official_repos;
 use super::schedule::label_value;
 use crate::names::{job_name, profile_config_map};
 use crate::publisher::auth::BUILDER_SERVICE_ACCOUNT;
@@ -231,7 +231,7 @@ pub fn profile_config(profile: &BuildProfile, namespace: &str, publisher_url: &s
          SigLevel = Required DatabaseOptional\n\
          LocalFileSigLevel = Optional\n",
     );
-    for repo in OFFICIAL_REPOS {
+    for repo in official_repos(profile.spec.arch) {
         pacman.push_str(&format!("\n[{repo}]\nInclude = /etc/pacman.d/mirrorlist\n"));
     }
     // Last, so the official repos win when both have a package.
@@ -260,6 +260,7 @@ pub fn profile_config(profile: &BuildProfile, namespace: &str, publisher_url: &s
 
 #[cfg(test)]
 mod tests {
+    use aur_operator_api::Arch;
     use aur_operator_api::crd::{BuildProfileSpec, Phase};
 
     use super::*;
@@ -364,7 +365,17 @@ mod tests {
             "[aur-operator]\nSigLevel = Required\nServer = http://publisher:8080/pacman/repo/znver4/$arch\n"
         ));
         assert!(pacman.find("[extra]").unwrap() < pacman.find("[aur-operator]").unwrap());
+        assert!(pacman.find("[multilib]").unwrap() < pacman.find("[aur-operator]").unwrap());
         assert_eq!(data["makepkg.conf"], "CFLAGS=\"-march=znver4\"\n");
         assert_eq!(cm.metadata.name.unwrap(), "aur-operator-profile-znver4");
+    }
+
+    #[test]
+    fn aarch64_profiles_have_no_multilib() {
+        let mut p = profile();
+        p.spec.arch = Arch::Aarch64;
+        let pacman = &profile_config(&p, "aur", "http://publisher:8080").data.unwrap()["pacman.conf"];
+        assert!(pacman.contains("[extra]"));
+        assert!(!pacman.contains("[multilib]"));
     }
 }

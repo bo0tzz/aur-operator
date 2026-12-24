@@ -642,7 +642,7 @@ discards anything an earlier pod uploaded.
 
 The pod's `/config` is a projected volume of two ConfigMaps. The controller
 writes `aur-operator-profile-{profile}` for each BuildProfile: `pacman.conf`
-(`core`, `extra`, then `[aur-operator]` with `Server =
+(`core`, `extra`, `multilib` on x86_64 profiles only, then `[aur-operator]` with `Server =
 {publisher}/pacman/repo/{profile}/$arch`) and `makepkg.conf` (the profile's
 `makepkgConf`). The publisher writes `aur-operator-repo-key` with the repo's
 public key as `key.asc`, mounted as `/config/keys/aur-operator.asc`.
