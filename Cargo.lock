@@ -359,6 +359,7 @@ dependencies = [
  "nix",
  "pacmanconf",
  "serde",
+ "tempfile",
  "toml",
  "ureq",
 ]

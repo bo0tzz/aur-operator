@@ -11,13 +11,18 @@ mod setup;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser, Subcommand};
 
 use config::Config;
 use send::Target;
 
 #[derive(Parser)]
-#[command(version, about = "Report this host's AUR-sourced packages to aur-operator")]
+#[command(
+    name = "aur-operator-report",
+    version,
+    about = "Report this host's AUR-sourced packages to aur-operator"
+)]
 struct Args {
     #[arg(long, global = true, default_value = config::DEFAULT_PATH)]
     config: PathBuf,
@@ -34,8 +39,16 @@ enum Command {
     Setup(setup::Args),
 }
 
+fn parse<I: IntoIterator<Item = std::ffi::OsString>>(argv: I) -> Result<Args, clap::Error> {
+    let args = Args::try_parse_from(argv)?;
+    if args.dry_run && args.command.is_some() {
+        return Err(Args::command().error(ErrorKind::ArgumentConflict, "--dry-run only applies to reporting"));
+    }
+    Ok(args)
+}
+
 fn main() {
-    let args = Args::parse();
+    let args = parse(std::env::args_os()).unwrap_or_else(|e| e.exit());
     match &args.command {
         None => {
             if let Err(err) = run(&args) {
@@ -86,4 +99,17 @@ fn report(config: &Config) -> Result<String> {
         profile: &config.profile,
     };
     send::send(&target, &report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_dry_run_with_setup() {
+        let parse = |argv: &[&str]| parse(argv.iter().map(Into::into));
+        assert!(parse(&["aur-operator-report", "--dry-run", "setup"]).is_err());
+        assert!(parse(&["aur-operator-report", "setup", "--config", "x"]).is_ok());
+        assert!(parse(&["aur-operator-report", "--dry-run"]).is_ok());
+    }
 }

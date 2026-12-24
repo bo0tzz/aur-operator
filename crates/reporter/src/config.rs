@@ -1,7 +1,6 @@
 //! `/etc/aur-operator/reporter.conf`, a TOML file.
 
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -72,19 +71,14 @@ impl Config {
     /// Replaces the file at `path` in one step, readable only by its owner.
     pub fn write(&self, path: &Path) -> Result<()> {
         let text = toml::to_string(self).context("writing the config")?;
-        let mut new = path.as_os_str().to_owned();
-        new.push(".new");
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&new)
-            .with_context(|| format!("writing {}", Path::new(&new).display()))?;
+        let dir = parent_dir(path);
+        let mut file = tempfile::NamedTempFile::new_in(dir).with_context(|| format!("writing to {}", dir.display()))?;
         file.write_all(text.as_bytes())
-            .and_then(|()| file.sync_all())
-            .with_context(|| format!("writing {}", Path::new(&new).display()))?;
-        std::fs::rename(&new, path).with_context(|| format!("writing {}", path.display()))
+            .and_then(|()| file.as_file().sync_all())
+            .with_context(|| format!("writing {}", path.display()))?;
+        file.persist(path)
+            .with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
     }
 
     pub fn host(&self) -> Result<String> {
@@ -97,6 +91,12 @@ impl Config {
         }
         Ok(host)
     }
+}
+
+pub fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
 pub fn system_host() -> Result<String> {

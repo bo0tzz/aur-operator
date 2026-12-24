@@ -23,10 +23,7 @@ pub struct Args {
 }
 
 pub fn run(path: &Path, args: &Args) -> Result<Config> {
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let dir = config::parent_dir(path);
     access(dir, AccessFlags::W_OK).with_context(|| format!("can't write to {}; run this with sudo", dir.display()))?;
 
     let current = path.exists().then(|| Config::load(path).ok()).flatten();
@@ -59,7 +56,7 @@ pub fn run(path: &Path, args: &Args) -> Result<Config> {
         bail!("the host name {host:?} is not a DNS label; pass --host");
     }
 
-    let current_token = current.map(|c| c.token);
+    let current_token = current.and_then(|c| reusable_token(c, &server, &host));
     let token = match &args.token_file {
         Some(file) => read_token(file)?,
         None if interactive => {
@@ -92,6 +89,11 @@ pub fn run(path: &Path, args: &Args) -> Result<Config> {
     config.write(path)?;
     println!("Wrote {}.", path.display());
     Ok(config)
+}
+
+/// A token is for one Host on one server, so it is never sent anywhere else.
+fn reusable_token(current: Config, server: &str, host: &str) -> Option<String> {
+    (current.server == server && current.host().is_ok_and(|h| h == host)).then_some(current.token)
 }
 
 fn read_token(file: &Path) -> Result<String> {
@@ -161,6 +163,23 @@ mod tests {
             server_and_profile("https://example.com/aur/pacman/repo/x86-64/$arch").unwrap(),
             ("https://example.com/aur".to_owned(), "x86-64".to_owned())
         );
+    }
+
+    #[test]
+    fn reuses_the_token_only_for_the_same_server_and_host() {
+        let current = || Config {
+            server: "https://aur.example.com".into(),
+            token: "secret".into(),
+            profile: "znver4".into(),
+            host: Some("shiva".into()),
+            repo: config::default_repo(),
+        };
+        assert_eq!(
+            reusable_token(current(), "https://aur.example.com", "shiva").as_deref(),
+            Some("secret")
+        );
+        assert_eq!(reusable_token(current(), "https://mirror.example.com", "shiva"), None);
+        assert_eq!(reusable_token(current(), "https://aur.example.com", "vishnu"), None);
     }
 
     #[test]
