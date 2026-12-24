@@ -1,3 +1,6 @@
+          helm pull "oci://ghcr.io/$GITHUB_REPOSITORY_OWNER/charts/aur-operator" --version "${GITHUB_REF_NAME#v}" \
+            --registry-config "$(mktemp -d)/config.json" --destination "$(mktemp -d)" || {
+            echo "::error::Pulling the chart without credentials failed. On a first release the package is private: make it public in its package settings, then re-run this job."
 name: CI
 
 on:
@@ -237,8 +240,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: The chart can be pulled without credentials
         run: |
-          curl -fsS "https://ghcr.io/token?scope=repository:$GITHUB_REPOSITORY_OWNER/charts/aur-operator:pull" -o /dev/null || {
-            echo "::error::ghcr.io/$GITHUB_REPOSITORY_OWNER/charts/aur-operator is private. Make it public in its package settings, then re-run this job."
+          helm pull "oci://ghcr.io/$GITHUB_REPOSITORY_OWNER/charts/aur-operator" --version "${GITHUB_REF_NAME#v}" \
+            --registry-config "$(mktemp -d)/config.json" --destination "$(mktemp -d)" || {
+            echo "::error::Pulling the chart without credentials failed. On a first release the package is private: make it public in its package settings, then re-run this job."
             exit 1
           }
       - run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "docs/releases/$GITHUB_REF_NAME.md"
