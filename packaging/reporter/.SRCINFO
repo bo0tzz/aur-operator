@@ -1,8 +1,9 @@
 pkgbase = aur-operator-reporter
 	pkgdesc = Reports this host's AUR packages to aur-operator after each pacman transaction
 	pkgver = 0.1.0
-	pkgrel = 1
+	pkgrel = 2
 	url = https://github.com/bo0tzz/aur-operator
+	install = aur-operator-reporter.install
 	arch = x86_64
 	arch = aarch64
 	license = AGPL-3.0-only

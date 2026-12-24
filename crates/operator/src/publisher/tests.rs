@@ -691,6 +691,7 @@ async fn http_flow() {
         body.contains("pacman-key --lsign-key 0123456789ABCDEF0123456789ABCDEF01234567"),
         "{body}"
     );
+    assert!(body.contains("sudo aur-operator-report setup"), "{body}");
 }
 
 /// The real tools: gpg signs and repo-add writes a signed database that

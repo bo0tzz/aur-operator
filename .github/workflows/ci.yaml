@@ -125,7 +125,8 @@ jobs:
           su builder -c 'makepkg --noconfirm'
           pkgs=(*.pkg.tar.zst)
           [[ ${#pkgs[@]} == 1 && $pkgs == aur-operator-reporter-[0-9]* ]]
-          pacman -U --noconfirm aur-operator-reporter-*.pkg.tar.zst
+          pacman -U --noconfirm aur-operator-reporter-*.pkg.tar.zst | tee install.log
+          grep -q "Run 'sudo aur-operator-report setup'" install.log
       - run: |
           cat > /etc/aur-operator/reporter.conf <<'CONF'
           server = "https://127.0.0.1:9"
@@ -136,3 +137,25 @@ jobs:
           [[ $(aur-operator-report --dry-run) == "aur-operator-reporter $(pacman -Q aur-operator-reporter | cut -d' ' -f2)" ]]
           pacman -S --noconfirm which 2>&1 | tee hook.log
           grep -q 'warning: aur-operator: not reported' hook.log
+      - run: |
+          printf '[aur-operator]\nServer = https://127.0.0.1:9/pacman/repo/x86-64/$arch\n' >> /etc/pacman.conf
+          setup() {
+            set +e
+            echo secret | aur-operator-report setup --token-file - --host ci2 2>&1 | tee setup.log
+            status=${PIPESTATUS[1]}
+            set -e
+            [[ $status == 1 ]]
+            grep -q 'error: sending the first report' setup.log
+          }
+          cp /etc/aur-operator/reporter.conf working.conf
+          setup
+          diff -u working.conf /etc/aur-operator/reporter.conf
+          rm /etc/aur-operator/reporter.conf
+          setup
+          diff -u - /etc/aur-operator/reporter.conf <<'CONF'
+          server = "https://127.0.0.1:9"
+          token = "secret"
+          profile = "x86-64"
+          host = "ci2"
+          CONF
+          [[ $(stat -c %a /etc/aur-operator/reporter.conf) == 600 ]]
