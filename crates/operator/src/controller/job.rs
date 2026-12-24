@@ -287,9 +287,7 @@ mod tests {
             {"key": "dedicated", "operator": "Equal", "value": "builds", "effect": "NoSchedule"},
         ]);
         p.spec.tolerations = serde_json::from_value(tolerations.clone()).unwrap();
-        let pkg = package("paru", Some(state("a", "2.0.4-1")), None);
-        let b = build(&pkg, 7, Phase::Pending, 1, None);
-        let j = serde_json::to_value(build_job(&b, &p, &config(false)).unwrap()).unwrap();
+        let j = serde_json::to_value(job_for(&p, false)).unwrap();
         let pod = &j["spec"]["template"]["spec"];
         assert_eq!(pod["priorityClassName"], "batch-low");
         assert_eq!(pod["tolerations"], tolerations);
@@ -304,10 +302,14 @@ mod tests {
     }
 
     fn job(cache: bool) -> Job {
+        job_for(&profile(), cache)
+    }
+
+    fn job_for(profile: &BuildProfile, cache: bool) -> Job {
         let p = package("paru", Some(state("a", "2.0.4-1")), None);
         let mut b = build(&p, 7, Phase::Pending, 1, None);
         b.metadata.uid = Some("build-uid".into());
-        build_job(&b, &profile(), &config(cache)).unwrap()
+        build_job(&b, profile, &config(cache)).unwrap()
     }
 
     #[test]
