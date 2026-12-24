@@ -81,6 +81,55 @@ struct State {
     rt: tokio::runtime::Runtime,
 }
 
+/// A [`raur::Handle`] that remembers a failed search. aur-depends treats a
+/// failed provides search as finding nothing, so a dependency only an AUR
+/// package provides would come back missing.
+struct CheckedRaur {
+    inner: raur::Handle,
+    search_error: std::sync::Mutex<Option<String>>,
+}
+
+impl CheckedRaur {
+    fn new(inner: raur::Handle) -> Self {
+        CheckedRaur {
+            inner,
+            search_error: Default::default(),
+        }
+    }
+
+    fn check(&self) -> anyhow::Result<()> {
+        match self.search_error.lock().unwrap().take() {
+            Some(e) => Err(anyhow!(e)),
+            None => Ok(()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl raur::Raur for CheckedRaur {
+    type Err = raur::Error;
+
+    async fn raw_info<S: AsRef<str> + Send + Sync>(&self, pkg_names: &[S]) -> Result<Vec<raur::Package>, raur::Error> {
+        self.inner.raw_info(pkg_names).await
+    }
+
+    async fn search_by<S: AsRef<str> + Send + Sync>(
+        &self,
+        query: S,
+        strategy: raur::SearchBy,
+    ) -> Result<Vec<raur::Package>, raur::Error> {
+        let query = query.as_ref();
+        let result = self.inner.search_by(query, strategy).await;
+        if let Err(e) = &result {
+            self.search_error
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| format!("searching the AUR by {strategy} for {query}: {e}"));
+        }
+        result
+    }
+}
+
 impl Resolver {
     /// Starts the thread. `db_root` holds one sync database directory per
     /// arch; `mirror` is a pacman `Server` URL with `$repo` and `$arch`.
@@ -206,7 +255,7 @@ impl State {
         deps: &[String],
         sources: &[ScannedSource],
     ) -> anyhow::Result<Resolved> {
-        let raur = raur::Handle::new_with_settings(self.http.clone(), &self.aur_rpc_url);
+        let raur = CheckedRaur::new(raur::Handle::new_with_settings(self.http.clone(), &self.aur_rpc_url));
         // Borrow the handle and the runtime separately.
         self.alpm(arch)?;
         let alpm = &self.handles[&arch].0;
@@ -287,6 +336,7 @@ impl State {
             let actions = rt
                 .block_on(resolver.resolve_targets(targets))
                 .context("resolving the reported packages")?;
+            raur.check().context("resolving the reported packages")?;
             add(actions, true, &mut out);
         }
         if !deps.is_empty() {
@@ -296,6 +346,7 @@ impl State {
             let actions = rt
                 .block_on(resolver.resolve_depends(deps, none))
                 .context("resolving dependencies")?;
+            raur.check().context("resolving dependencies")?;
             add(actions, false, &mut out);
         }
         // A missing target is reported by name; drop the ones found after all.
@@ -338,11 +389,12 @@ mod tests {
         tar.finish().unwrap();
     }
 
-    /// A fake AUR RPC: `info` answers from `pkgs`, `search` finds nothing.
-    /// Like the real one, it answers a request without a User-Agent with HTML.
-    async fn fake_aur(pkgs: Vec<serde_json::Value>) -> String {
+    /// A fake AUR RPC: `info` answers from `pkgs`, `search` finds nothing, or
+    /// fails with `searches_fail`. Like the real one, it answers a request
+    /// without a User-Agent with HTML.
+    async fn fake_aur(pkgs: Vec<serde_json::Value>, searches_fail: bool) -> String {
         async fn rpc(
-            State(pkgs): State<Arc<Vec<serde_json::Value>>>,
+            State((pkgs, searches_fail)): State<(Arc<Vec<serde_json::Value>>, bool)>,
             headers: axum::http::HeaderMap,
             Form(form): Form<Vec<(String, String)>>,
         ) -> axum::response::Response {
@@ -351,6 +403,9 @@ mod tests {
                 return axum::response::Html("<title>Oh noes!</title>").into_response();
             }
             let is_info = form.iter().any(|(k, v)| k == "type" && v == "info");
+            if !is_info && searches_fail {
+                return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "try again later").into_response();
+            }
             let wanted: Vec<&String> = form.iter().filter(|(k, _)| k == "arg[]").map(|(_, v)| v).collect();
             let results: Vec<&serde_json::Value> = if is_info {
                 pkgs.iter()
@@ -365,7 +420,9 @@ mod tests {
             }))
             .into_response()
         }
-        let app = axum::Router::new().route("/rpc/", post(rpc)).with_state(Arc::new(pkgs));
+        let app = axum::Router::new()
+            .route("/rpc/", post(rpc))
+            .with_state((Arc::new(pkgs), searches_fail));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -393,11 +450,14 @@ mod tests {
             "extra",
             &[("cmake", "3.31-1", &[]), ("python", "3.13.1-1", &["python3=3.13.1"])],
         );
-        let rpc = fake_aur(vec![
-            aur_pkg("foo-app", "1.0-1", &["glibc", "libfoo>=2"], &["cmake"]),
-            aur_pkg("libfoo", "1.0-1", &["glibc"], &[]),
-            aur_pkg("bar", "3-1", &["python3"], &[]),
-        ])
+        let rpc = fake_aur(
+            vec![
+                aur_pkg("foo-app", "1.0-1", &["glibc", "libfoo>=2"], &["cmake"]),
+                aur_pkg("libfoo", "1.0-1", &["glibc"], &[]),
+                aur_pkg("bar", "3-1", &["python3"], &[]),
+            ],
+            false,
+        )
         .await;
         let dbs = tempfile::tempdir().unwrap();
         let mirror_url = format!("file://{}", mirror.path().display());
@@ -470,5 +530,31 @@ mod tests {
         // Without the source only the AUR's libfoo 1 exists, which doesn't fit.
         assert!(deps.bases.is_empty(), "{deps:#?}");
         assert_eq!(deps.missing, ["libfoo>=2".to_owned()].into());
+    }
+
+    #[tokio::test]
+    async fn a_failed_provides_search_fails_the_resolution() {
+        let mirror = tempfile::tempdir().unwrap();
+        write_db(mirror.path(), "core", &[("glibc", "2.40-1", &[])]);
+        write_db(mirror.path(), "extra", &[]);
+        let rpc = fake_aur(vec![aur_pkg("foo-app", "1.0-1", &["glibc", "libfoo"], &[])], true).await;
+        let dbs = tempfile::tempdir().unwrap();
+        let mirror_url = format!("file://{}", mirror.path().display());
+        let r = Resolver::start(dbs.path().into(), mirror_url, rpc).unwrap();
+
+        let targets = r
+            .resolve(Arch::X86_64, vec!["foo-app".into()], vec![], vec![])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{targets:#}").contains("searching the AUR by provides for libfoo"),
+            "{targets:#}"
+        );
+
+        let deps = r
+            .resolve(Arch::X86_64, vec![], vec!["libfoo".into()], vec![])
+            .await
+            .unwrap_err();
+        assert!(format!("{deps:#}").contains("resolving dependencies"), "{deps:#}");
     }
 }
