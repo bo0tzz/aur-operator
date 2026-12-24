@@ -28,7 +28,7 @@ use tokio::io::AsyncWriteExt;
 use self::auth::Uploader;
 use self::cluster::{Cluster, WriteError};
 use self::lock::{LeaseLost, RepoLock};
-use self::pkginfo::{PKGEXT, PkgInfo};
+use self::pkginfo::{PKGEXT, PkgInfo, split_file_name};
 use self::store::{Store, remove_if_exists, safe_segment};
 use self::tools::RepoTools;
 use self::vercmp::vercmp;
@@ -91,6 +91,12 @@ pub enum PublishError {
 
 fn reject(msg: impl Into<String>) -> PublishError {
     PublishError::Rejected(msg.into())
+}
+
+struct Publication {
+    artifacts: Vec<Artifact>,
+    version: String,
+    previous_files: Vec<String>,
 }
 
 pub struct Config {
@@ -201,8 +207,13 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                     Ok(artifacts)
                 }
                 None => match self.publish(&up, &frozen, &req.files).await {
-                    Ok((artifacts, version)) => {
-                        self.record_success(&up.build, &artifacts, &version).await?;
+                    Ok(Publication {
+                        artifacts,
+                        version,
+                        previous_files,
+                    }) => {
+                        self.record_success(&up.build, &artifacts, &version, previous_files)
+                            .await?;
                         Ok(artifacts)
                     }
                     // Not this build's fault: leave it and every upload for a
@@ -261,13 +272,8 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
     }
 
     /// Checks the staged files, moves them into the repo, signs them and runs
-    /// repo-add. Returns the artifacts and the published version.
-    async fn publish(
-        &self,
-        up: &Uploader,
-        frozen: &Path,
-        files: &[String],
-    ) -> Result<(Vec<Artifact>, String), PublishError> {
+    /// repo-add.
+    async fn publish(&self, up: &Uploader, frozen: &Path, files: &[String]) -> Result<Publication, PublishError> {
         let spec = &up.build.spec;
         if files.is_empty() {
             return Err(reject("the build reported no files"));
@@ -409,6 +415,9 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             Ok(_) => {}
             Err(e) => tracing::warn!("pruning {}: {e}", dir.display()),
         }
+        // Only a file the last database listed is worth keeping for hosts; a
+        // file pruning kept for want of one may be an interrupted publish's.
+        let kept = previous_files.into_iter().filter(|f| !current.contains(f)).collect();
 
         let artifacts = checked
             .iter()
@@ -428,7 +437,11 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             .info
             .pkgver
             .clone();
-        Ok((artifacts, version))
+        Ok(Publication {
+            artifacts,
+            version,
+            previous_files: kept,
+        })
     }
 
     /// Moves new files into the repo and signs any without a signature.
@@ -453,7 +466,13 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         Ok(())
     }
 
-    async fn record_success(&self, build: &PackageBuild, artifacts: &[Artifact], version: &str) -> anyhow::Result<()> {
+    async fn record_success(
+        &self,
+        build: &PackageBuild,
+        artifacts: &[Artifact],
+        version: &str,
+        previous_files: Vec<String>,
+    ) -> anyhow::Result<()> {
         let name = build_name(build);
         let now = Time(Timestamp::now());
         let published = Published {
@@ -465,6 +484,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             build: name.to_owned(),
             at: now.clone(),
             artifacts: artifacts.to_vec(),
+            previous_files: Some(previous_files),
         };
         // The Package first: a build that shows Succeeded must be published.
         self.update_package(&build.spec.package, |s| {
@@ -739,6 +759,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
     /// size. For a Package with a missing file or one of another size, clears
     /// `status.published` and sets `ArtifactMissing`, so the controller
     /// rebuilds it. Content is checked at publish; pacman checks signatures.
+    /// Last, it deletes package files that nothing lists (see [`Self::sweep`]).
     pub async fn audit(&self) -> anyhow::Result<()> {
         let _guard = self.lock.lock().await;
         if let Err(e) = self.collect_staging().await {
@@ -776,6 +797,95 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                 );
             })
             .await?;
+        }
+        self.sweep().await
+    }
+
+    /// Deletes the package files, and signatures, that no repo database lists
+    /// and no Package's `published` names, e.g. those a publish linked before
+    /// it stopped short of `repo-add`. Left in place, they would make a
+    /// rebuild of that version with other bytes fail as an overwrite. The
+    /// caller holds the lock, so no publish is between linking and `repo-add`.
+    async fn sweep(&self) -> anyhow::Result<()> {
+        let mut keep = Keep::default();
+        for package in self.cluster.packages().await? {
+            let Some(published) = package.status.and_then(|s| s.published) else {
+                continue;
+            };
+            for a in &published.artifacts {
+                let Some(path) = self.store.artifact_path(&a.url) else {
+                    continue;
+                };
+                match &published.previous_files {
+                    Some(previous) => {
+                        for f in previous.iter().filter(|f| safe_segment(f)) {
+                            keep.named.insert(path.with_file_name(f));
+                        }
+                    }
+                    None => {
+                        if let (Some(dir), Some((name, version))) = (path.parent(), split_file_name(&a.file)) {
+                            keep.older_than
+                                .push((dir.to_owned(), name.to_owned(), version.to_owned()));
+                        }
+                    }
+                }
+                keep.named.insert(path);
+            }
+        }
+        let mut profiles = match tokio::fs::read_dir(self.store.repo_root()).await {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        while let Some(profile) = profiles.next_entry().await? {
+            if !profile.file_type().await?.is_dir() {
+                continue;
+            }
+            let Some(profile) = profile.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let mut arches = tokio::fs::read_dir(self.store.repo_root().join(&profile)).await?;
+            while let Some(arch) = arches.next_entry().await? {
+                let Some(arch) = arch.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if let Err(e) = self.sweep_dir(&profile, &arch, &keep).await {
+                    tracing::warn!(profile, arch, "sweeping unlisted files: {e:#}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn sweep_dir(&self, profile: &str, arch: &str, keep: &Keep) -> anyhow::Result<()> {
+        let dir = self.store.repo_dir(profile, arch);
+        // Without a database, nothing says which files are served.
+        let Some(listed) = self
+            .tools
+            .db_files(&self.store.db_path(profile, arch))
+            .await
+            .context("reading the database")?
+        else {
+            return Ok(());
+        };
+        let listed: HashSet<String> = listed.into_iter().collect();
+        let mut deleted = Vec::new();
+        let mut entries = tokio::fs::read_dir(&dir).await?;
+        while let Some(e) = entries.next_entry().await? {
+            let Some(file) = e.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let package = file.strip_suffix(".sig").unwrap_or(&file);
+            if !package.ends_with(PKGEXT) || listed.contains(package) || keep.keeps(&dir, package) {
+                continue;
+            }
+            self.lock.check()?;
+            remove_if_exists(&e.path()).await?;
+            deleted.push(file);
+        }
+        if !deleted.is_empty() {
+            deleted.sort();
+            tracing::info!(profile, arch, ?deleted, "deleted files no publication lists");
         }
         Ok(())
     }
@@ -841,6 +951,30 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             }
         }
         Ok(problems)
+    }
+}
+
+/// What the sweep keeps besides the files a database lists.
+#[derive(Default)]
+struct Keep {
+    named: HashSet<PathBuf>,
+    /// For publications without `previousFiles`: (dir, pkgname, version) of
+    /// each artifact. Older files of that pkgname may be the one pruning kept;
+    /// newer ones are taken as leftovers, which is wrong only after a downgrade.
+    older_than: Vec<(PathBuf, String, String)>,
+}
+
+impl Keep {
+    fn keeps(&self, dir: &Path, file: &str) -> bool {
+        if self.named.contains(&dir.join(file)) {
+            return true;
+        }
+        let Some((name, version)) = split_file_name(file) else {
+            return false;
+        };
+        self.older_than
+            .iter()
+            .any(|(d, n, v)| d == dir && n == name && vercmp(version, v) == Ordering::Less)
     }
 }
 

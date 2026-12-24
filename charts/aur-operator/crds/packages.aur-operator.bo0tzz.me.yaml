@@ -228,6 +228,15 @@ spec:
                     type: string
                   commit:
                     type: string
+                  previousFiles:
+                    description: |-
+                      The files of the publication before, next to the artifacts, which
+                      pruning keeps for hosts whose database still lists them. Unset for a
+                      publication recorded before the field existed.
+                    items:
+                      type: string
+                    nullable: true
+                    type: array
                   vcsRef:
                     default: ""
                     description: "For VCS packages: the upstream ref from `git ls-remote`. Empty otherwise."
