@@ -835,6 +835,16 @@ async fn a_pass_interrupted_after_repo_remove_is_finished_by_the_next() {
 }
 
 #[tokio::test]
+async fn drops_a_published_file_that_is_no_longer_readable() {
+    let e = env();
+    publish_paru(&e).await;
+    std::fs::write(e.repo().join("paru-2.0.4-1-x86_64.pkg.tar.zst"), b"truncated").unwrap();
+    e.p.cluster.delete_package("znver4.paru");
+    e.p.drop_deleted().await.unwrap();
+    assert!(repo_files(&e).is_empty(), "{:?}", repo_files(&e));
+}
+
+#[tokio::test]
 async fn never_holds_a_package_being_deleted() {
     let e = env();
     publish_paru(&e).await;

@@ -671,6 +671,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                 match info {
                     Ok(info) if info.pkgbase == *pkgbase => {}
                     Ok(_) => continue,
+                    Err(_) if published_files(package).any(|f| f == file) => {}
                     Err(err) => {
                         tracing::warn!(file, "reading .PKGINFO: {err}");
                         continue;
