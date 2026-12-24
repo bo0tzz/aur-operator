@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 use super::sources::ScannedSource;
 
 /// The official repos the controller and the builders use.
-pub const OFFICIAL_REPOS: &[&str] = &["core", "extra"];
+pub const OFFICIAL_REPOS: &[&str] = &["core", "extra", "multilib"];
 
 /// How old the sync databases may get before a request refreshes them.
 const DB_MAX_AGE: Duration = Duration::from_secs(60 * 60);
@@ -393,6 +393,7 @@ mod tests {
             "extra",
             &[("cmake", "3.31-1", &[]), ("python", "3.13.1-1", &["python3=3.13.1"])],
         );
+        write_db(mirror.path(), "multilib", &[("lib32-glibc", "2.40-1", &[])]);
         let rpc = fake_aur(vec![
             aur_pkg("foo-app", "1.0-1", &["glibc", "libfoo>=2"], &["cmake"]),
             aur_pkg("libfoo", "1.0-1", &["glibc"], &[]),
@@ -456,11 +457,11 @@ mod tests {
         let official = r
             .official(
                 Arch::X86_64,
-                ["glibc", "python3>=3", "cmake<3", "libfoo"].map(String::from).to_vec(),
+                ["glibc", "python3>=3", "cmake<3", "libfoo", "lib32-glibc"].map(String::from).to_vec(),
             )
             .await
             .unwrap();
-        assert_eq!(official, [true, true, false, false]);
+        assert_eq!(official, [true, true, false, false, true]);
 
         // Dependency strings resolve too, e.g. a split package's own needs.
         let deps = r

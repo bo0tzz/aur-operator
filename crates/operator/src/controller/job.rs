@@ -364,6 +364,7 @@ mod tests {
             "[aur-operator]\nSigLevel = Required\nServer = http://publisher:8080/pacman/repo/znver4/$arch\n"
         ));
         assert!(pacman.find("[extra]").unwrap() < pacman.find("[aur-operator]").unwrap());
+        assert!(pacman.find("[multilib]").unwrap() < pacman.find("[aur-operator]").unwrap());
         assert_eq!(data["makepkg.conf"], "CFLAGS=\"-march=znver4\"\n");
         assert_eq!(cm.metadata.name.unwrap(), "aur-operator-profile-znver4");
     }
