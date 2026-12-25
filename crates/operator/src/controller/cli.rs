@@ -11,10 +11,10 @@ use axum::routing::get;
 use super::job::JobConfig;
 use super::metrics::Metrics;
 use super::planner::{Planner, PlannerConfig};
-use super::resolve::Resolver;
+use super::resolve::{Resolver, ResolverConfig};
 use super::schedule::Retries;
 use super::sources::{BUILTIN, SourceSpec};
-use super::{Settings, Stores};
+use super::{Settings, Stores, aur};
 use crate::intake::{self, KubeBackend};
 
 fn parse_secs(s: &str) -> Result<Duration, std::num::ParseIntError> {
@@ -67,6 +67,13 @@ pub struct ControllerArgs {
         default_value = "https://aur.archlinux.org/rpc/"
     )]
     aur_rpc_url: String,
+    /// The AUR's metadata archive, which dependencies are resolved from.
+    #[arg(
+        long,
+        env = "CONTROLLER_AUR_ARCHIVE_URL",
+        default_value = "https://aur.archlinux.org/packages-meta-ext-v1.json.gz"
+    )]
+    aur_archive_url: String,
     /// The mirror the official sync databases come from, with `$repo` and `$arch`.
     /// It must serve `core` and `extra`, and `multilib` for x86_64.
     #[arg(
@@ -75,7 +82,7 @@ pub struct ControllerArgs {
         default_value = "https://geo.mirror.pkgbuild.com/$repo/os/$arch"
     )]
     mirror: String,
-    /// Scratch space: sync databases and clones.
+    /// Scratch space: sync databases, the AUR's metadata archive and clones.
     #[arg(long, env = "CONTROLLER_STATE_DIR", default_value = "/var/lib/aur-operator")]
     state_dir: PathBuf,
     /// The repo holding the reporter's PKGBUILD (the built-in source).
@@ -107,7 +114,18 @@ pub async fn run(args: ControllerArgs) -> anyhow::Result<()> {
     tokio::fs::create_dir_all(&scratch)
         .await
         .with_context(|| format!("creating {}", scratch.display()))?;
-    let resolver = Resolver::start(args.state_dir.join("sync"), args.mirror, args.aur_rpc_url)?;
+    let metrics = Metrics::default();
+    let resolver = Resolver::start(
+        ResolverConfig {
+            db_root: args.state_dir.join("sync"),
+            mirror: args.mirror,
+            aur_rpc_url: args.aur_rpc_url,
+            aur_archive_url: args.aur_archive_url,
+            archive_dir: args.state_dir.join("aur-archive"),
+            rpc_spacing: aur::SPACING,
+        },
+        metrics.clone(),
+    )?;
     let builtin = args
         .builtin_source_ref
         .filter(|_| !args.no_builtin_source)
@@ -143,7 +161,6 @@ pub async fn run(args: ControllerArgs) -> anyhow::Result<()> {
         max_concurrent_builds: args.max_concurrent_builds,
         poll_interval: args.poll_interval,
     };
-    let metrics = Metrics::default();
     let (stores_tx, stores_rx) = tokio::sync::watch::channel::<Option<Stores>>(None);
 
     let backend = Arc::new(KubeBackend {

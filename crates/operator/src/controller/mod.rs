@@ -11,6 +11,7 @@
 //! Every replica runs the watches and intake; only the holder of the Lease
 //! ([`crate::lease`]) runs the loops.
 
+pub mod archive;
 pub mod aur;
 pub mod builds;
 pub mod cli;
@@ -22,6 +23,7 @@ pub mod metrics;
 pub mod plan;
 pub mod planner;
 pub mod resolve;
+pub mod rpc;
 pub mod schedule;
 pub mod sources;
 
