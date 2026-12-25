@@ -157,12 +157,11 @@ impl Build {
         }
         self.user.set_env("PKGDEST", PKGDEST);
         self.user.set_env("PKGEXT", PKGEXT);
-        let jobs = jobs(std::env::var("BUILD_JOBS").ok().as_deref(), || {
-            std::thread::available_parallelism().map_or(1, usize::from)
-        });
-        self.log.line(format_args!("building with {jobs} jobs"));
-        for (name, value) in jobs_env(jobs) {
-            self.user.set_env(name, value);
+        if let Some(jobs) = jobs(std::env::var("BUILD_JOBS").ok().as_deref()) {
+            self.log.line(format_args!("building with {jobs} jobs"));
+            for (name, value) in jobs_env(jobs) {
+                self.user.set_env(name, value);
+            }
         }
         if Path::new(SRCDEST).is_dir() {
             self.user.chown(SRCDEST)?;
@@ -340,12 +339,11 @@ impl Build {
     }
 }
 
-/// The build's job count: `BUILD_JOBS` (in the cluster, the container's CPU
-/// limit), or the number of CPUs when that is unset or not a positive number.
-fn jobs(var: Option<&str>, cpus: impl FnOnce() -> usize) -> usize {
-    var.and_then(|v| v.trim().parse().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or_else(cpus)
+/// The build's job count from `BUILD_JOBS` (in the cluster, the container's
+/// CPU limit). None when it is unset or not a positive number: the build
+/// tools then keep their own defaults.
+fn jobs(var: Option<&str>) -> Option<usize> {
+    var.and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0)
 }
 
 /// The job count for the build tools that take one from the environment.
@@ -507,11 +505,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn jobs_come_from_build_jobs_or_the_cpus() {
-        assert_eq!(jobs(Some("4"), || 16), 4);
-        assert_eq!(jobs(Some(" 4\n"), || 16), 4);
+    fn jobs_come_from_build_jobs_only() {
+        assert_eq!(jobs(Some("4")), Some(4));
+        assert_eq!(jobs(Some(" 4\n")), Some(4));
         for unusable in [None, Some(""), Some("0"), Some("-2"), Some("4000m"), Some("many")] {
-            assert_eq!(jobs(unusable, || 16), 16, "{unusable:?}");
+            assert_eq!(jobs(unusable), None, "{unusable:?}");
         }
     }
 

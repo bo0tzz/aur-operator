@@ -294,11 +294,6 @@ spec:
                   - type
                   type: object
                 type: array
-              failureReason:
-                description: |-
-                  Why a `Failed` build failed, when the cause changes what happens next:
-                  `OOMKilled` for a build that ran out of memory. Empty otherwise.
-                type: string
               finishedAt:
                 description: >-
                   Time is a wrapper around time.Time which supports correct marshaling to YAML

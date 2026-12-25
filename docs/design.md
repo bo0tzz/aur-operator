@@ -263,8 +263,9 @@ many parallel jobs as its container's CPU limit, rounded up to whole CPUs:
 from the environment, so a PKGBUILD that passes its own count
 (`make -j$(nproc)`) still gets that one. Memory use grows with the job count, at very roughly 2Gi per job
 for C++ and Rust, so size the memory limit along with the CPU limit. Without
-a CPU limit the count is the node's allocatable CPUs, however little CPU the
-build requests. A profile's `makepkgConf` can still set `MAKEFLAGS` itself.
+a CPU limit the builder sets no count and each tool keeps its own default:
+`make` runs one job, and cargo and ninja one per CPU of the node, however
+little CPU the build requests. A profile's `makepkgConf` can still set `MAKEFLAGS` itself.
 See [Inputs](#inputs) for what the builder sets.
 
 **Builds run natively, with no cross-building.** makepkg has no cross-compile
@@ -551,13 +552,8 @@ Rules for the controller:
   Each PackageBuild carries its try number in the annotation
   `aur-operator.bo0tzz.me/attempt`; retention keeps the newest failed build,
   so the count survives.
-- A build killed for lack of memory is not retried: with the same resources
-  it would run out again, after hours of a build slot. The Package's
-  `BuildFailed` condition gets the reason `OOMKilled` (the others are
-  `Retrying` and `RetriesExhausted`), and the Package waits like one that
-  used up its tries.
-- Changing the profile's `resources` also ends that wait, for `OOMKilled` and
-  for `RetriesExhausted`: the next build is try 1 again, at once. Each
+- Changing the profile's `resources` also ends that wait: the next build is
+  try 1 again, at once. Each
   PackageBuild records the resources it was created with in
   `spec.resources`, and a failed build holds its Package back only while the
   profile's resources equal them. A failed build without them (from before
@@ -626,7 +622,6 @@ status:
   artifacts: []               # set by the publisher; same shape as Package.status.published.artifacts
   logURL: /api/v1/builds/znver4.paru.7/log
   message: ""
-  failureReason: ""           # OOMKilled when the build ran out of memory, else unset
   conditions: []              # PodScheduled, mirrored from the build pod
 ```
 
@@ -639,15 +634,10 @@ disappears, or when the Job completes and the publisher hasn't recorded
 validation) fails the build with the server's message. One refused for a full
 quota is retried without spending a try.
 
-When the build container's terminated reason is `OOMKilled`, the controller
-sets `failureReason: OOMKilled` and a message that names the memory limit,
-e.g. `the build ran out of memory at its 8Gi limit; raise the profile's
-memory limit`. It goes by the reason, not the exit code. A container with no
-memory limit is killed when its node runs out of memory; that gets the same
-reason, and a message that says so. The Job can show as failed before the
-controller's pod watch has the container's exit, so the controller then
-reads the Job's pods from the API server before it records the failure. The build's log is lost with the
-container, since the builder uploads it at the end.
+An OOM-killed build is retried like any other failure. Its message names
+the container's memory limit (`exit code 137 (OOMKilled): ran out of memory
+at its 8Gi limit`), since the build's log is lost with the container: the
+builder uploads it at the end.
 
 The build's Job gets the build's `spec.resources`, so the record is what
 the build ran with even when the profile changed while the build waited for
@@ -700,10 +690,10 @@ writes `aur-operator-profile-{profile}` for each BuildProfile: `pacman.conf`
 `makepkgConf`). The publisher writes `aur-operator-repo-key` with the repo's
 public key as `key.asc`, mounted as `/config/keys/aur-operator.asc`.
 `BUILD_UPLOAD_URL` is `{publisher}/api/v1/builds/{build}`, where
-`{publisher}` is the publisher's in-cluster URL. `BUILD_JOBS` comes from the
-downward API: the build container's `limits.cpu` with divisor 1, which
-rounds up to whole CPUs. For a container without a CPU limit, Kubernetes
-gives the node's allocatable CPUs. With a cache PVC set, the
+`{publisher}` is the publisher's in-cluster URL. When the build's resources have a CPU
+limit, `BUILD_JOBS` comes from the downward API: the build container's
+`limits.cpu` with divisor 1, which rounds up to whole CPUs. Without a CPU
+limit it isn't set, since the downward API would give the node's CPUs. With a cache PVC set, the
 Job mounts its `srcdest/{pkgbase}` and `ccache/{profile}/{pkgbase}`
 subPaths. The Job's name is the build's, or a prefix of it with a hash when
 the name is longer than a label value (63 characters).
@@ -728,7 +718,7 @@ podman run --env-file build.env -v ./config:/config:ro ghcr.io/bo0tzz/aur-operat
 | `BUILD_SOURCE_PATH` | no | directory in the repo holding the PKGBUILD (default: root) |
 | `BUILD_UPLOAD_URL` | no | per-build publisher URL, e.g. `https://publisher/api/v1/builds/znver4.paru.7`. Unset: leave the artifacts in `/out` and don't upload |
 | `BUILD_UPLOAD_TOKEN_FILE` | with upload | file holding the upload token, readable by root only (so the pod sets no `fsGroup`). The builder refuses to start if the build user can read it. In the cluster this is a projected service account token (see [Auth](#auth)), re-read before each request because kubelet rotates it |
-| `BUILD_JOBS` | no | how many parallel jobs the build runs; in the cluster, the container's CPU limit. Unset or not a positive number: the number of CPUs |
+| `BUILD_JOBS` | no | how many parallel jobs the build runs; in the cluster, the container's CPU limit. Unset or not a positive number: the build tools keep their own defaults |
 | `/config/pacman.conf` | in the cluster | pacman config. Without it (a local run) the image's default is used, with only the official repos. It lists the aur-operator repo for this profile, so AUR dependencies install as normal repo packages. The repo's key is trusted through `/config/keys/` |
 | `/config/keys/*.asc` | no | public keys to add and locally sign in the build pod's keyring |
 | `/config/makepkg.conf` | no | appended to the image's default `makepkg.conf` (the profile's `makepkgConf`) |
@@ -736,7 +726,7 @@ podman run --env-file build.env -v ./config:/config:ro ghcr.io/bo0tzz/aur-operat
 | `/cache/ccache` | no | if mounted, ccache/sccache directory, and `ccache` is enabled in `BUILDENV`. The controller mounts only this pkgbase's and profile's directory |
 | `/out` | no | artifacts are also written here, for local runs |
 
-The builder passes the job count to makepkg in its environment, as
+With `BUILD_JOBS` set, the builder passes the job count to makepkg in its environment, as
 `MAKEFLAGS=-j{N}`, `NINJAFLAGS=-j{N}` (for PKGBUILDs that call
 `ninja $NINJAFLAGS`), `CARGO_BUILD_JOBS={N}` and
 `CMAKE_BUILD_PARALLEL_LEVEL={N}`. makepkg reads `makepkg.conf` after its

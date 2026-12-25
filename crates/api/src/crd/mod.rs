@@ -20,8 +20,7 @@ pub use package::{
     PackageStatus, Published, Review, UpstreamState, WantedBy, WantedByKind,
 };
 pub use package_build::{
-    BuildReason, BuildSource, FAILURE_OOM_KILLED, PackageBuild, PackageBuildSpec, PackageBuildStatus, Phase,
-    pod_scheduled_condition,
+    BuildReason, BuildSource, PackageBuild, PackageBuildSpec, PackageBuildStatus, Phase, pod_scheduled_condition,
 };
 pub use package_set::{PackageSet, PackageSetSpec, PackageSetStatus, ResolvedPackage, UnresolvedPackage};
 pub use package_source::{PackageSource, PackageSourceSpec};

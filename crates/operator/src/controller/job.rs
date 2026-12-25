@@ -77,19 +77,6 @@ pub fn build_job(build: &PackageBuild, profile: &BuildProfile, config: &JobConfi
     if !build.spec.source.path.is_empty() {
         envs.push(env("BUILD_SOURCE_PATH", &build.spec.source.path));
     }
-    // Whole CPUs, rounded up. Without a CPU limit it is the node's allocatable CPUs.
-    envs.push(EnvVar {
-        name: "BUILD_JOBS".into(),
-        value_from: Some(EnvVarSource {
-            resource_field_ref: Some(ResourceFieldSelector {
-                resource: "limits.cpu".into(),
-                divisor: Some(Quantity("1".into())),
-                container_name: None,
-            }),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
 
     let mount = |name: &str, path: &str, sub: Option<String>, read_only: bool| VolumeMount {
         name: name.to_owned(),
@@ -180,6 +167,25 @@ pub fn build_job(build: &PackageBuild, profile: &BuildProfile, config: &JobConfi
 
     // What the build recorded, so a failure is judged against what it ran with.
     let resources = build.spec.resources.clone().or_else(|| profile.spec.resources.clone());
+    // Only with a CPU limit: without one the downward API gives the node's CPUs.
+    let cpu_limited = resources
+        .as_ref()
+        .and_then(|r| r.limits.as_ref())
+        .is_some_and(|l| l.contains_key("cpu"));
+    if cpu_limited {
+        envs.push(EnvVar {
+            name: "BUILD_JOBS".into(),
+            value_from: Some(EnvVarSource {
+                resource_field_ref: Some(ResourceFieldSelector {
+                    resource: "limits.cpu".into(),
+                    divisor: Some(Quantity("1".into())),
+                    container_name: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
     let owner = kube::Resource::controller_owner_ref(build, &())
         .ok_or_else(|| anyhow::anyhow!("build {} has no uid yet", build.name_any()))?;
     Ok(Job {
@@ -379,17 +385,30 @@ mod tests {
     }
 
     #[test]
-    fn the_cpu_limit_reaches_the_builder_as_its_job_count() {
-        let j = serde_json::to_value(job(false)).unwrap();
-        let env = j["spec"]["template"]["spec"]["containers"][0]["env"]
-            .as_array()
-            .unwrap();
-        let jobs = env.iter().find(|e| e["name"] == "BUILD_JOBS").unwrap();
+    fn a_cpu_limit_reaches_the_builder_as_its_job_count() {
+        let jobs_env = |resources: serde_json::Value| {
+            let mut p = profile();
+            p.spec.resources = Some(serde_json::from_value(resources).unwrap());
+            let package = package("paru", Some(state("a", "2.0.4-1")), None);
+            let mut b = new_build(&package, 7, &p, BuildReason::New, 1).unwrap();
+            b.metadata.uid = Some("build-uid".into());
+            let j = serde_json::to_value(build_job(&b, &p, &config(false)).unwrap()).unwrap();
+            let env = j["spec"]["template"]["spec"]["containers"][0]["env"].clone();
+            env.as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["name"] == "BUILD_JOBS")
+                .cloned()
+        };
+        let jobs = jobs_env(serde_json::json!({"limits": {"cpu": "4", "memory": "8Gi"}})).unwrap();
         assert_eq!(
             jobs["valueFrom"]["resourceFieldRef"],
             serde_json::json!({"resource": "limits.cpu", "divisor": "1"})
         );
-        assert!(jobs["value"].is_null());
+        assert_eq!(
+            jobs_env(serde_json::json!({"requests": {"cpu": "1"}, "limits": {"memory": "8Gi"}})),
+            None
+        );
     }
 
     #[test]

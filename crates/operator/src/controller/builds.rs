@@ -8,9 +8,7 @@
 
 use std::time::Duration;
 
-use aur_operator_api::crd::{
-    FAILURE_OOM_KILLED, PackageBuild, PackageBuildStatus, Phase, Time, pod_scheduled_condition,
-};
+use aur_operator_api::crd::{PackageBuild, PackageBuildStatus, Phase, Time, pod_scheduled_condition};
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
@@ -51,16 +49,28 @@ fn newest_pod<'a>(pods: &[&'a Pod]) -> Option<&'a Pod> {
 /// Why the build pod failed, in one line: its exit code, its reason, and the
 /// error line of its termination message (the end of its log, with
 /// `FallbackToLogsOnError`). An OOM kill's log tail is whatever was running
-/// at the time, so it gets none.
+/// at the time, so it gets the container's memory limit instead. A container
+/// without one is killed when its node runs out of memory.
 fn pod_failure(pod: &Pod) -> Option<String> {
     let statuses = pod.status.as_ref()?.container_statuses.as_ref()?;
-    let terminated = statuses.iter().find_map(|s| s.state.as_ref()?.terminated.as_ref())?;
+    let (container, terminated) = statuses
+        .iter()
+        .find_map(|s| Some((&s.name, s.state.as_ref()?.terminated.as_ref()?)))?;
     let mut out = format!("exit code {}", terminated.exit_code);
     let reason = terminated.reason.as_deref().filter(|r| !r.is_empty() && *r != "Error");
     if let Some(reason) = reason {
         out.push_str(&format!(" ({reason})"));
     }
     if reason == Some("OOMKilled") {
+        let limit = pod
+            .spec
+            .as_ref()
+            .and_then(|s| s.containers.iter().find(|c| &c.name == container))
+            .and_then(|c| c.resources.as_ref()?.limits.as_ref()?.get("memory"));
+        out.push_str(&match limit {
+            Some(limit) => format!(": ran out of memory at its {} limit", limit.0),
+            None => ": its node ran out of memory, and the build has no memory limit".to_owned(),
+        });
         return Some(out);
     }
     if let Some(line) = terminated.message.as_deref().and_then(error_line) {
@@ -68,46 +78,6 @@ fn pod_failure(pod: &Pod) -> Option<String> {
         out.push_str(&line);
     }
     Some(out)
-}
-
-/// Is a failed Job's pod still without its container's exit? The Job and Pod
-/// watches are independent, so the Job's failure can arrive first, and the
-/// exit holds the reason for it.
-pub fn exit_not_seen(job: Option<&Job>, pods: &[&Pod]) -> bool {
-    let exited = |p: &Pod| {
-        p.status
-            .as_ref()
-            .and_then(|s| s.container_statuses.as_ref())
-            .is_some_and(|c| {
-                c.iter()
-                    .any(|s| s.state.as_ref().is_some_and(|s| s.terminated.is_some()))
-            })
-    };
-    job.is_some_and(|j| condition(j, "Failed").is_some()) && !newest_pod(pods).is_some_and(exited)
-}
-
-/// The message for a build whose container was killed for lack of memory,
-/// going by the container's terminated reason: the kill can leave any exit
-/// code. A container with no memory limit is killed when its node runs out.
-fn oom_kill(pod: &Pod) -> Option<String> {
-    let status = pod.status.as_ref()?.container_statuses.as_ref()?.iter().find(|s| {
-        s.state
-            .as_ref()
-            .and_then(|s| s.terminated.as_ref())
-            .is_some_and(|t| t.reason.as_deref() == Some(FAILURE_OOM_KILLED))
-    })?;
-    let limit = pod
-        .spec
-        .as_ref()
-        .and_then(|s| s.containers.iter().find(|c| c.name == status.name))
-        .and_then(|c| c.resources.as_ref()?.limits.as_ref()?.get("memory"));
-    Some(match limit {
-        Some(limit) => format!(
-            "the build ran out of memory at its {} limit; raise the profile's memory limit",
-            limit.0
-        ),
-        None => "the build was killed when its node ran out of memory; it has no memory limit".to_owned(),
-    })
 }
 
 const ERROR_LINE_MAX: usize = 300;
@@ -181,12 +151,7 @@ pub fn observe(build: &PackageBuild, job: Option<&Job>, pods: &[&Pod], now: Time
                 }
             }
 
-            if condition(job, "Failed").is_some()
-                && let Some(message) = pod.and_then(oom_kill)
-            {
-                status.failure_reason = FAILURE_OOM_KILLED.to_owned();
-                fail(&mut status, message);
-            } else if let Some(failed) = condition(job, "Failed") {
+            if let Some(failed) = condition(job, "Failed") {
                 let mut message = match failed.reason.as_deref() {
                     Some("DeadlineExceeded") => format!(
                         "timed out after {}s",
@@ -392,7 +357,20 @@ mod tests {
                 .reason = Some(reason.into());
         };
         with_reason(&mut oom, "OOMKilled");
-        assert_eq!(pod_failure(&oom).unwrap(), "exit code 137 (OOMKilled)");
+        assert_eq!(
+            pod_failure(&oom).unwrap(),
+            "exit code 137 (OOMKilled): its node ran out of memory, and the build has no memory limit"
+        );
+        oom.spec = Some(
+            serde_json::from_value(serde_json::json!({
+                "containers": [{"name": "build", "resources": {"limits": {"cpu": "4", "memory": "8Gi"}}}],
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            pod_failure(&oom).unwrap(),
+            "exit code 137 (OOMKilled): ran out of memory at its 8Gi limit"
+        );
 
         let mut start = pod(
             true,
@@ -426,51 +404,6 @@ mod tests {
         assert!(!line.contains('\n'));
         assert!(line.ends_with('…'));
         assert_eq!(line.chars().count(), "exit code 1: ".len() + ERROR_LINE_MAX);
-    }
-
-    #[test]
-    fn an_oom_killed_pod_fails_the_build_with_its_own_reason() {
-        let build = b(Phase::Running, Some("p.paru.7"));
-        let j = job(&[("Failed", "BackoffLimitExceeded")], None);
-        let mut p = pod(true, Some((137, "   Compiling czkawka_core v8.0.0")));
-        let statuses = p.status.as_mut().unwrap().container_statuses.as_mut().unwrap();
-        statuses[0].state.as_mut().unwrap().terminated.as_mut().unwrap().reason = Some("OOMKilled".into());
-        let s = observe(&build, Some(&j), &[&p], ts(NOW)).status.unwrap();
-        assert_eq!(s.phase, Phase::Failed);
-        assert_eq!(s.failure_reason, "OOMKilled");
-        assert_eq!(
-            s.message,
-            "the build was killed when its node ran out of memory; it has no memory limit"
-        );
-
-        p.spec = Some(
-            serde_json::from_value(serde_json::json!({
-                "containers": [{"name": "build", "resources": {"limits": {"cpu": "4", "memory": "8Gi"}}}],
-            }))
-            .unwrap(),
-        );
-        let s = observe(&build, Some(&j), &[&p], ts(NOW)).status.unwrap();
-        assert_eq!(s.failure_reason, "OOMKilled");
-        assert_eq!(
-            s.message,
-            "the build ran out of memory at its 8Gi limit; raise the profile's memory limit"
-        );
-
-        let other = pod(true, Some((137, "Killed")));
-        let s = observe(&build, Some(&j), &[&other], ts(NOW)).status.unwrap();
-        assert_eq!(s.failure_reason, "");
-    }
-
-    #[test]
-    fn a_failed_job_seen_before_its_pods_exit_needs_the_pods_read_again() {
-        let failed = job(&[("Failed", "BackoffLimitExceeded")], None);
-        let running = pod(true, None);
-        let exited = pod(true, Some((137, "")));
-        assert!(exit_not_seen(Some(&failed), &[&running]));
-        assert!(exit_not_seen(Some(&failed), &[]));
-        assert!(!exit_not_seen(Some(&failed), &[&exited]));
-        assert!(!exit_not_seen(Some(&job(&[], None)), &[&running]));
-        assert!(!exit_not_seen(None, &[]));
     }
 
     #[test]

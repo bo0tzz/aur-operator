@@ -37,7 +37,7 @@ use futures_util::{Stream, StreamExt};
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{ConfigMap, Pod, ServiceAccount};
 use k8s_openapi::jiff::Timestamp;
-use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams, PropagationPolicy};
+use kube::api::{Api, DeleteParams, Patch, PatchParams, PostParams, PropagationPolicy};
 use kube::runtime::events::{Event, EventType, Recorder, Reporter};
 use kube::runtime::reflector::{self, Store};
 use kube::runtime::{WatchStreamExt, watcher};
@@ -367,7 +367,6 @@ impl Controller {
         let builds_api: Api<PackageBuild> = Api::namespaced(self.client.clone(), &self.namespace);
         let packages_api: Api<Package> = Api::namespaced(self.client.clone(), &self.namespace);
         let jobs_api: Api<Job> = Api::namespaced(self.client.clone(), &self.namespace);
-        let pods_api: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
         let jobs: HashMap<String, Arc<Job>> = s.jobs.state().into_iter().map(|j| (j.name_any(), j)).collect();
         let pods = s.pods.state();
         let mut requeue = None;
@@ -395,19 +394,6 @@ impl Controller {
                 .filter(|p| job.is_some_and(|j| owned_by(p.as_ref(), j)))
                 .map(|p| p.as_ref())
                 .collect();
-            let mut fresh = Vec::new();
-            if let Some(j) = job.filter(|_| builds::exit_not_seen(job, &pods)) {
-                let selector = format!("{}={}", job::BUILD_LABEL, schedule::label_value(&build.name_any()));
-                match pods_api.list(&ListParams::default().labels(&selector)).await {
-                    Ok(list) => fresh = list.items.into_iter().filter(|p| owned_by(p, j)).collect(),
-                    Err(e) => {
-                        tracing::warn!(build = build.name_any(), "listing its pods: {e:#}");
-                        requeue = Some(requeue.map_or(RETRY, |r: Duration| r.min(RETRY)));
-                        continue;
-                    }
-                }
-            }
-            let pods: Vec<&Pod> = if fresh.is_empty() { pods } else { fresh.iter().collect() };
             let observed = builds::observe(&build, job, &pods, Timestamp::now());
             if let Some(d) = observed.requeue {
                 requeue = Some(requeue.map_or(d, |r: Duration| r.min(d)));

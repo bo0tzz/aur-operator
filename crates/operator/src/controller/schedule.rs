@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use aur_operator_api::crd::{
-    BuildProfile, BuildReason, BuildSource, Condition, FAILURE_OOM_KILLED, Package, PackageBuild, PackageBuildSpec,
-    Phase, Time, UpstreamState, condition,
+    BuildProfile, BuildReason, BuildSource, Condition, Package, PackageBuild, PackageBuildSpec, Phase, Time,
+    UpstreamState, condition,
 };
 use k8s_openapi::api::core::v1::ResourceRequirements;
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
@@ -58,8 +58,6 @@ pub enum Decision {
     Backoff { build: String, attempt: u32, at: Timestamp },
     /// Every try for this upstream state failed.
     GaveUp { build: String, attempts: u32 },
-    /// The build ran out of memory; another try with the same resources would too.
-    OomKilled { build: String },
     /// A build should start.
     Due { reason: BuildReason, attempt: u32 },
 }
@@ -212,13 +210,6 @@ pub fn decide<'a>(
         && phase(last) == Phase::Failed
         && last.spec.resources.as_ref() == Some(&profile_resources(profile))
     {
-        if last
-            .status
-            .as_ref()
-            .is_some_and(|s| s.failure_reason == FAILURE_OOM_KILLED)
-        {
-            return Decision::OomKilled { build: last.name_any() };
-        }
         let tries = attempt(last);
         if tries >= retries.max_attempts {
             return Decision::GaveUp {
@@ -442,9 +433,7 @@ pub fn conditions(
         ),
         Decision::Building { build } => (false, "Building", format!("{build} is building")),
         Decision::Blocked { reason, message } => (false, *reason, message.clone()),
-        Decision::Backoff { .. } | Decision::GaveUp { .. } | Decision::OomKilled { .. } => {
-            (false, "BuildFailed", String::new())
-        }
+        Decision::Backoff { .. } | Decision::GaveUp { .. } => (false, "BuildFailed", String::new()),
         Decision::Due { .. } => (false, "BuildDue", "a build is queued".into()),
     };
     let ready_msg = match (ready, up) {
@@ -459,16 +448,6 @@ pub fn conditions(
                 true,
                 "RetriesExhausted",
                 format!("build {build} failed {attempts} times for {st}, waiting for a new commit{message}.{log}"),
-            )
-        }
-        Decision::OomKilled { build } => {
-            let (st, message, log) = failed_detail(build);
-            (
-                true,
-                FAILURE_OOM_KILLED,
-                format!(
-                    "build {build} failed for {st}, waiting for a new commit or for new resources on its profile{message}.{log}"
-                ),
             )
         }
         Decision::Backoff { build, attempt, at } => {
@@ -740,45 +719,6 @@ pub(crate) mod tests {
         );
     }
 
-    fn oom_killed(mut b: PackageBuild) -> PackageBuild {
-        let s = b.status.as_mut().unwrap();
-        s.failure_reason = FAILURE_OOM_KILLED.into();
-        s.message = "the build ran out of memory at its 8Gi limit; raise the profile's memory limit".into();
-        s.log_url = None;
-        b
-    }
-
-    #[test]
-    fn an_oom_kill_is_not_retried() {
-        let p = package("foo", Some(state("a", "1-1")), None);
-        let b = oom_killed(build(&p, 1, Phase::Failed, 1, Some("2026-12-23T01:00:00Z")));
-        let d = decide_simple(&p, &[&b]);
-        assert_eq!(
-            d,
-            Decision::OomKilled {
-                build: "p.foo.1".into()
-            }
-        );
-        let c = conditions(&[], &d, &p, &[&b], Retries::default(), &Time(ts(NOW)));
-        let failed = c.iter().find(|c| c.type_ == condition::BUILD_FAILED).unwrap();
-        assert_eq!((failed.status.as_str(), failed.reason.as_str()), ("True", "OOMKilled"));
-        assert_eq!(
-            failed.message,
-            "build p.foo.1 failed for 1-1 (commit aaaaaaaaaaaa), waiting for a new commit or for new resources on \
-             its profile: the build ran out of memory at its 8Gi limit; raise the profile's memory limit."
-        );
-        assert!(!condition_true(&c, condition::READY));
-
-        let p2 = package("foo", Some(state("b", "1-2")), None);
-        assert_eq!(
-            decide_simple(&p2, &[&b]),
-            Decision::Due {
-                reason: BuildReason::New,
-                attempt: 1
-            }
-        );
-    }
-
     #[test]
     fn new_profile_resources_start_the_tries_over() {
         let p = package("foo", Some(state("a", "1-1")), None);
@@ -807,10 +747,6 @@ pub(crate) mod tests {
         ));
         assert_eq!(decide_with(&gave_up, &limit("16Gi")), fresh);
         assert_eq!(decide_with(&gave_up, &profile(None)), fresh);
-
-        let oom = oom_killed(failed(&limit("8Gi")));
-        assert!(matches!(decide_with(&oom, &limit("8Gi")), Decision::OomKilled { .. }));
-        assert_eq!(decide_with(&oom, &limit("16Gi")), fresh);
 
         let unlimited = failed(&profile(None));
         assert!(matches!(
