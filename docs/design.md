@@ -558,10 +558,10 @@ Rules for the controller:
   used up its tries.
 - Changing the profile's `resources` also ends that wait, for `OOMKilled` and
   for `RetriesExhausted`: the next build is try 1 again, at once. Each
-  PackageBuild records the resources it was created with in the annotation
-  `aur-operator.bo0tzz.me/resources`, and a failed build holds its Package
-  back only while the profile's resources equal them. A failed build without
-  the annotation (from before v0.3.0) doesn't hold it back either.
+  PackageBuild records the resources it was created with in
+  `spec.resources`, and a failed build holds its Package back only while the
+  profile's resources equal them. A failed build without them (from before
+  v0.3.0) doesn't hold it back either.
 - **Who writes what.** The controller applies `Package.spec` (without
   `review`) with server-side apply. Status is shared: the controller writes
   `wantedBy`, `unwantedSince`, `pkgnames`, `dependsOn`, `upstream`, `aur`,
@@ -615,6 +615,9 @@ spec:
   vcsRef: ""                  # VCS packages: Package.status.upstream.vcsRef when created
   pkgnames: [paru, paru-debug]   # the only package names the publisher accepts
   reason: update              # new | update | vcs | retry | manual
+  resources:                  # the profile's resources when created; the Job runs with these
+    requests: {cpu: "1", memory: 8Gi}
+    limits: {cpu: "4", memory: 8Gi}
 status:
   phase: Running              # Pending | Running | Succeeded | Failed
   job: znver4.paru.7
@@ -646,10 +649,9 @@ controller's pod watch has the container's exit, so the controller then
 reads the Job's pods from the API server before it records the failure. The build's log is lost with the
 container, since the builder uploads it at the end.
 
-The build's Job gets the resources in the build's
-`aur-operator.bo0tzz.me/resources` annotation, so the record is what the
-build ran with even when the profile changed while the build waited for its
-Job.
+The build's Job gets the build's `spec.resources`, so the record is what
+the build ran with even when the profile changed while the build waited for
+its Job.
 
 ### The Job
 

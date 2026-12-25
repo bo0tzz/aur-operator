@@ -19,7 +19,7 @@ use kube::ResourceExt;
 use kube::api::ObjectMeta;
 
 use super::resolve::official_repos;
-use super::schedule::{label_value, recorded_resources};
+use super::schedule::label_value;
 use crate::names::{job_name, profile_config_map};
 use crate::publisher::auth::BUILDER_SERVICE_ACCOUNT;
 
@@ -179,10 +179,7 @@ pub fn build_job(build: &PackageBuild, profile: &BuildProfile, config: &JobConfi
     }
 
     // What the build recorded, so a failure is judged against what it ran with.
-    let resources = match recorded_resources(build) {
-        Some(recorded) => Some(recorded),
-        None => profile.spec.resources.clone(),
-    };
+    let resources = build.spec.resources.clone().or_else(|| profile.spec.resources.clone());
     let owner = kube::Resource::controller_owner_ref(build, &())
         .ok_or_else(|| anyhow::anyhow!("build {} has no uid yet", build.name_any()))?;
     Ok(Job {
@@ -286,8 +283,8 @@ mod tests {
     use aur_operator_api::crd::{BuildProfileSpec, BuildReason, Phase};
 
     use super::*;
+    use crate::controller::schedule::new_build;
     use crate::controller::schedule::tests::{build, package, state};
-    use crate::controller::schedule::{RESOURCES_ANNOTATION, new_build};
 
     fn profile() -> BuildProfile {
         let spec: BuildProfileSpec = serde_json::from_value(serde_json::json!({
@@ -410,7 +407,7 @@ mod tests {
         let j = container(build_job(&b, &new, &config(false)).unwrap());
         assert_eq!(j["resources"], resources("4"));
 
-        b.metadata.annotations.as_mut().unwrap().remove(RESOURCES_ANNOTATION);
+        b.spec.resources = None;
         let j = container(build_job(&b, &new, &config(false)).unwrap());
         assert_eq!(j["resources"], resources("8"));
     }

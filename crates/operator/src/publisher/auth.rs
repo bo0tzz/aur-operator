@@ -195,6 +195,7 @@ pub mod tests {
                 vcs_ref: String::new(),
                 pkgnames: pkgnames.iter().map(|s| s.to_string()).collect(),
                 reason: BuildReason::New,
+                resources: None,
             },
         );
         b.metadata.uid = Some(format!("uid-{name}"));

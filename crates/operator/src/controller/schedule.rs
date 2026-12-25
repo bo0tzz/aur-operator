@@ -18,10 +18,6 @@ use crate::publisher::is_vcs;
 
 /// The annotation on a PackageBuild that counts the tries for its upstream state.
 pub const ATTEMPT_ANNOTATION: &str = "aur-operator.bo0tzz.me/attempt";
-/// The annotation on a PackageBuild holding the build container's resources
-/// as JSON, copied from its profile when the build was created. An annotation
-/// and not a spec field, so a cluster still on the older CRD keeps it.
-pub const RESOURCES_ANNOTATION: &str = "aur-operator.bo0tzz.me/resources";
 /// The label on a PackageBuild naming its Package.
 pub const PACKAGE_LABEL: &str = "aur-operator.bo0tzz.me/package";
 
@@ -75,12 +71,6 @@ pub fn attempt(build: &PackageBuild) -> u32 {
         .get(ATTEMPT_ANNOTATION)
         .and_then(|a| a.parse().ok())
         .unwrap_or(1)
-}
-
-/// The resources a build was created with, or None for a build from before
-/// they were recorded.
-pub fn recorded_resources(build: &PackageBuild) -> Option<ResourceRequirements> {
-    serde_json::from_str(build.annotations().get(RESOURCES_ANNOTATION)?).ok()
 }
 
 fn profile_resources(profile: &BuildProfile) -> ResourceRequirements {
@@ -220,7 +210,7 @@ pub fn decide<'a>(
     if let Some(last) = newest(&name, builds)
         && builds_state(last, up)
         && phase(last) == Phase::Failed
-        && recorded_resources(last).is_some_and(|r| r == profile_resources(profile))
+        && last.spec.resources.as_ref() == Some(&profile_resources(profile))
     {
         if last
             .status
@@ -316,22 +306,14 @@ pub fn new_build(
             vcs_ref: up.vcs_ref.clone(),
             pkgnames: status.pkgnames.clone(),
             reason,
+            resources: Some(profile_resources(profile)),
         },
     );
     build.metadata = ObjectMeta {
         name: build.metadata.name.take(),
         namespace: package.namespace(),
         labels: Some([(PACKAGE_LABEL.to_owned(), label_value(&name))].into()),
-        annotations: Some(
-            [
-                (ATTEMPT_ANNOTATION.to_owned(), attempt.to_string()),
-                (
-                    RESOURCES_ANNOTATION.to_owned(),
-                    serde_json::to_string(&profile_resources(profile)).ok()?,
-                ),
-            ]
-            .into(),
-        ),
+        annotations: Some([(ATTEMPT_ANNOTATION.to_owned(), attempt.to_string())].into()),
         owner_references: Some(vec![kube::Resource::controller_owner_ref(package, &())?]),
         ..Default::default()
     };
@@ -842,11 +824,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_profile_without_resources_is_still_recorded() {
+        let p = package("foo", Some(state("a", "1-1")), None);
+        let b = new_build(&p, 1, &profile(None), BuildReason::New, 1).unwrap();
+        let spec = serde_json::to_value(&b.spec).unwrap();
+        assert_eq!(spec["resources"], serde_json::json!({}));
+        let read: PackageBuildSpec = serde_json::from_value(spec).unwrap();
+        assert_eq!(read.resources, Some(ResourceRequirements::default()));
+    }
+
+    #[test]
     fn a_failed_build_with_no_recorded_resources_starts_the_tries_over() {
         let p = package("foo", Some(state("a", "1-1")), None);
         let mut b = build(&p, 3, Phase::Failed, 3, Some("2026-12-23T11:59:00Z"));
         assert!(matches!(decide_simple(&p, &[&b]), Decision::GaveUp { .. }));
-        b.metadata.annotations.as_mut().unwrap().remove(RESOURCES_ANNOTATION);
+        b.spec.resources = None;
         assert_eq!(
             decide_simple(&p, &[&b]),
             Decision::Due {
