@@ -396,24 +396,18 @@ impl Planner {
             });
         }
 
-        // A name the AUR couldn't be asked about counts as not found. A Package
-        // planned from such a name before must not become unwanted over that.
-        if !unchecked.is_empty() {
-            let dropped: Vec<&str> = existing
-                .iter()
-                .filter(|(_, e)| e.status.as_ref().is_some_and(|s| !s.wanted_by.is_empty()))
-                .filter(|(pkgbase, e)| {
-                    let planned = planned.contains_key(*pkgbase) && wanted.get(*pkgbase).is_some_and(|w| !w.is_empty());
-                    !planned && !kept.contains(&e.name_any())
-                })
-                .map(|(pkgbase, _)| pkgbase.as_str())
-                .collect();
-            anyhow::ensure!(
-                dropped.is_empty(),
-                "the AUR couldn't be asked about {unchecked:?}, and without them {dropped:?} would be unwanted; \
-                 leaving the profile as it is"
+        let held = held_for_unchecked(&existing, &unchecked, |pkgbase| {
+            planned.contains_key(pkgbase) && wanted.get(pkgbase).is_some_and(|w| !w.is_empty())
+        });
+        if !held.is_empty() {
+            tracing::info!(
+                profile = profile_name,
+                ?unchecked,
+                ?held,
+                "the AUR couldn't be asked about these names; keeping the Packages built from them"
             );
         }
+        kept.extend(held);
 
         let mut names = BTreeSet::new();
         for (pkgbase, p) in &planned {
@@ -860,6 +854,29 @@ fn same_set_status(a: &PackageSetStatus, b: &PackageSetStatus) -> bool {
     strip(a) == strip(b)
 }
 
+/// The wanted Packages this plan leaves out that build a name the AUR couldn't
+/// be asked about: the name may exist, so they stay as they are.
+fn held_for_unchecked(
+    existing: &HashMap<String, &Package>,
+    unchecked: &BTreeSet<String>,
+    planned: impl Fn(&str) -> bool,
+) -> BTreeSet<String> {
+    if unchecked.is_empty() {
+        return BTreeSet::new();
+    }
+    existing
+        .iter()
+        .filter(|(pkgbase, _)| !planned(pkgbase))
+        .filter(|(pkgbase, p)| {
+            let Some(status) = p.status.as_ref().filter(|s| !s.wanted_by.is_empty()) else {
+                return false;
+            };
+            unchecked.contains(*pkgbase) || status.pkgnames.iter().any(|n| unchecked.contains(n))
+        })
+        .map(|(_, p)| p.name_any())
+        .collect()
+}
+
 /// A stand-in `.SRCINFO` for a Package planned from a PKGBUILD whose
 /// `.SRCINFO` can't be read now: its pkgbase, version and pkgnames, enough
 /// for the resolver to keep it in place of the AUR package.
@@ -935,6 +952,30 @@ mod tests {
         );
         let mirror = "https://mirror.example/foo.git";
         assert_eq!(commit(known_head(&heads, mirror, Some(5), now)), None);
+    }
+
+    #[test]
+    fn unchecked_names_hold_only_the_packages_that_build_them() {
+        let mut split = package("split", Some(state("a", "1-1")), None);
+        split.status.as_mut().unwrap().pkgnames = vec!["split-qt".into(), "split-gtk".into()];
+        let mut unwanted = package("riff-bin", Some(state("a", "1-1")), None);
+        unwanted.status.as_mut().unwrap().wanted_by.clear();
+        let packages = [
+            package("electron45", Some(state("a", "1-1")), None),
+            split,
+            unwanted,
+            package("lib32-ncurses-git", Some(state("a", "1-1")), None),
+            package("mesa-git", Some(state("a", "1-1")), None),
+        ];
+        let existing: HashMap<String, &Package> = packages.iter().map(|p| (p.spec.pkgbase.clone(), p)).collect();
+        let unchecked: BTreeSet<String> = ["electron45", "split-gtk", "riff-bin", "X-ABI-XINPUT_VERSION"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        let held = held_for_unchecked(&existing, &unchecked, |b| b == "mesa-git");
+        assert_eq!(held, ["p.electron45".to_owned(), "p.split".to_owned()].into());
+        assert!(held_for_unchecked(&existing, &BTreeSet::new(), |_| false).is_empty());
     }
 
     #[test]

@@ -89,8 +89,8 @@ const USER_AGENT: &str = concat!(
 
 /// How long the copy of the archive serves before the AUR is asked for a newer one.
 const ARCHIVE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
-/// A name the archive lacked and the RPC had shows the copy is behind: then
-/// it is refreshed sooner, but not more often than this.
+/// A name the archive lacked and the RPC had or couldn't be asked about may be
+/// in a newer copy: then it is refreshed sooner, but not more often than this.
 const ARCHIVE_MIN_AGE: Duration = Duration::from_secs(60 * 60);
 /// How long a name the RPC didn't have isn't asked about again.
 const NOT_FOUND_FOR: Duration = Duration::from_secs(6 * 60 * 60);
@@ -150,7 +150,8 @@ struct Memo {
     search_error: Option<String>,
     /// Names the RPC didn't have, and when it said so.
     not_found: HashMap<String, Instant>,
-    /// The RPC had a name the archive lacks.
+    /// The RPC had a name the archive lacks, or couldn't say: a newer copy
+    /// may have it.
     archive_behind: bool,
     /// Names the archive lacks that the RPC gave no answer about, in the
     /// resolution that is running.
@@ -245,6 +246,7 @@ impl raur::Raur for Aur {
                 tracing::debug!(names = ?unknown, "not in the archive, and the RPC gave no answer: {e:#}");
                 let mut memo = self.memo.lock().unwrap();
                 memo.unchecked.extend(unknown.iter().map(|n| (*n).to_owned()));
+                memo.archive_behind = true;
             }
             Err(e) => {
                 return Err(AurError(
@@ -967,6 +969,30 @@ mod tests {
             text.contains(r#"aur_operator_aur_rpc_requests_total{kind="info",result="rate_limited"} 1"#),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn dependencies_the_archive_lacks_while_the_rpc_is_rate_limited_dont_drop_what_needs_them() {
+        let bench = Bench::new(
+            &[
+                aur_pkg("xf86-input-foo-git", "1-1", &["X-ABI-XINPUT_VERSION", "libfoo"], &[]),
+                aur_pkg("libfoo", "1.0-1", &["glibc", "libwpe-1.0.so"], &[]),
+            ],
+            FakeRpc::default(),
+        )
+        .await;
+        bench.rpc.rate_limited.store(true, Ordering::SeqCst);
+        let (r, _) = bench.resolver();
+
+        r.begin_round(strings(&["xf86-input-foo-git"])).await.unwrap();
+        let targets = strings(&["xf86-input-foo-git", "paru-debug"]);
+        let resolved = r.resolve(Arch::X86_64, targets, vec![], vec![]).await.unwrap();
+        assert_eq!(pkgbases(&resolved), ["libfoo", "xf86-input-foo-git"]);
+        assert_eq!(resolved.targets["xf86-input-foo-git"], "xf86-input-foo-git");
+        let lacking = strings(&["X-ABI-XINPUT_VERSION", "libwpe-1.0.so", "paru-debug"]);
+        assert_eq!(resolved.missing, lacking.iter().cloned().collect());
+        assert_eq!(resolved.unchecked, lacking.into_iter().collect());
+        r.end_round().await.unwrap();
     }
 
     #[tokio::test]
