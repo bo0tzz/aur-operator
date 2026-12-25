@@ -2,11 +2,11 @@
 
 A self-hosted Arch Linux repository of the AUR packages your machines use.
 It builds them ahead of time, so `pacman -Syu` installs them like any repo
-package and never waits on a local compile.
+package and doesn't wait on a local compile.
 
 A pacman hook on each machine reports the AUR packages it has installed, and a
-Kubernetes controller builds them in pods and keeps them up to date. The publisher signs the built packages and serves them
-as a pacman repository.
+Kubernetes controller builds them in pods and keeps them up to date. The
+publisher signs the built packages and serves them as a pacman repository.
 
 - Each build profile (target and compiler flags) gets its own repo.
 - Only the publisher holds the signing key. It signs the packages a build
@@ -25,8 +25,6 @@ as a pacman repository.
 - A StorageClass for the publisher's volume. The chart asks for
   `ReadWriteMany` and runs 2 publisher replicas. With `ReadWriteOnce`, set
   `publisher.replicas: 1` and `publisher.persistence.accessModes: [ReadWriteOnce]`.
-  `publisher.persistence.storageClassName` picks a class other than the default.
-- x86_64 nodes for the builds.
 
 ## Install
 
@@ -49,10 +47,16 @@ route:
       sectionName: https # the HTTPS listener
 ```
 
+Package builds run untrusted code from the AUR. We recommend that you restrict
+the `aur-operator` namespace with network policies.
+
 ### Build profiles
 
 The chart creates one profile, `x86-64`, with Arch's default flags. Add more
-under `buildProfiles`:
+under `buildProfiles`, for example one tuned for a specific CPU. The Arch wiki
+on [building optimized binaries](https://wiki.archlinux.org/title/Makepkg#Building_optimized_binaries)
+and GCC's [x86 options](https://gcc.gnu.org/onlinedocs/gcc/x86-Options.html)
+explain the flags.
 
 ```yaml
 buildProfiles:
