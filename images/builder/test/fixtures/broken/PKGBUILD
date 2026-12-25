@@ -10,6 +10,7 @@ license=(MIT)
 build() {
 	# A process that outlives the build, holding the log pipe open.
 	sleep 3600 &
+	echo "MAKEFLAGS=$MAKEFLAGS"
 	echo "this build fails on purpose"
 	false
 }

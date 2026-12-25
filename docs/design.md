@@ -635,8 +635,8 @@ validation) fails the build with the server's message. One refused for a full
 quota is retried without spending a try.
 
 An OOM-killed build is retried like any other failure. Its message names
-the container's memory limit (`exit code 137 (OOMKilled): ran out of memory
-at its 8Gi limit`), since the build's log is lost with the container: the
+the container's memory limit (`exit code 137 (OOMKilled): its memory limit
+is 8Gi`), since the build's log is lost with the container: the
 builder uploads it at the end.
 
 The build's Job gets the build's `spec.resources`, so the record is what

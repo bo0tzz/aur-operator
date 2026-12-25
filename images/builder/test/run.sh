@@ -115,6 +115,7 @@ start_publisher "$work/broken"
 if builder \
 	-e BUILD_SOURCE_URL="http://127.0.0.1:$port/git/broken.git" \
 	-e BUILD_SOURCE_COMMIT="$commit" \
+	-e BUILD_JOBS=2 \
 	-e BUILD_UPLOAD_URL="http://127.0.0.1:$port/api/v1/builds/test" \
 	-e BUILD_UPLOAD_TOKEN_FILE=/run/secrets/upload-token; then
 	fail "broken: the builder exited 0"
@@ -123,6 +124,7 @@ jq -e '.result == "failed" and .files == [] and (.message | test("building"))' \
 	"$work/broken/finish.json" >/dev/null ||
 	fail "broken: finish says $(cat "$work/broken/finish.json")"
 grep -q 'this build fails on purpose' "$work/broken/log" || fail "broken: the log is incomplete"
+grep -qx 'MAKEFLAGS=-j2' "$work/broken/log" || fail "broken: make's job count isn't BUILD_JOBS"
 [[ ! -d $work/broken/files ]] || fail "broken: uploaded files"
 echo "ok"
 

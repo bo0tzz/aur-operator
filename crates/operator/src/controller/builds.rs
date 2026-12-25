@@ -49,8 +49,7 @@ fn newest_pod<'a>(pods: &[&'a Pod]) -> Option<&'a Pod> {
 /// Why the build pod failed, in one line: its exit code, its reason, and the
 /// error line of its termination message (the end of its log, with
 /// `FallbackToLogsOnError`). An OOM kill's log tail is whatever was running
-/// at the time, so it gets the container's memory limit instead. A container
-/// without one is killed when its node runs out of memory.
+/// at the time, so it gets the container's memory limit instead.
 fn pod_failure(pod: &Pod) -> Option<String> {
     let statuses = pod.status.as_ref()?.container_statuses.as_ref()?;
     let (container, terminated) = statuses
@@ -68,8 +67,8 @@ fn pod_failure(pod: &Pod) -> Option<String> {
             .and_then(|s| s.containers.iter().find(|c| &c.name == container))
             .and_then(|c| c.resources.as_ref()?.limits.as_ref()?.get("memory"));
         out.push_str(&match limit {
-            Some(limit) => format!(": ran out of memory at its {} limit", limit.0),
-            None => ": its node ran out of memory, and the build has no memory limit".to_owned(),
+            Some(limit) => format!(": its memory limit is {}", limit.0),
+            None => ": it has no memory limit".to_owned(),
         });
         return Some(out);
     }
@@ -359,7 +358,7 @@ mod tests {
         with_reason(&mut oom, "OOMKilled");
         assert_eq!(
             pod_failure(&oom).unwrap(),
-            "exit code 137 (OOMKilled): its node ran out of memory, and the build has no memory limit"
+            "exit code 137 (OOMKilled): it has no memory limit"
         );
         oom.spec = Some(
             serde_json::from_value(serde_json::json!({
@@ -369,7 +368,7 @@ mod tests {
         );
         assert_eq!(
             pod_failure(&oom).unwrap(),
-            "exit code 137 (OOMKilled): ran out of memory at its 8Gi limit"
+            "exit code 137 (OOMKilled): its memory limit is 8Gi"
         );
 
         let mut start = pod(
