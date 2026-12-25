@@ -523,7 +523,8 @@ Rules for the controller:
     request: aurweb counts requests in its RPC handler only, and the AUR
     serves the archive to an address whose RPC requests it answers with 429.
     The parsed archive takes about 100MB, so it is in memory only during a
-    planning round.
+    planning round. The binary uses jemalloc, which gives that memory back
+    to the system within a minute; glibc's allocator keeps about 70MB of it.
   - **The RPC is asked two things.** Once per round, about the AUR bases
     already planned, in one `info` request: their `LastModified` changes on
     every push, and the archive's can be a day old. And about names the

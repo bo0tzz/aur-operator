@@ -16,6 +16,11 @@ mod lease;
 mod names;
 mod publisher;
 
+// glibc keeps the memory of the AUR metadata archive after a planning round
+// drops it; jemalloc's background thread gives it back to the system.
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use publisher::cluster::KubeCluster;
 use publisher::lock::{PUBLISHER_LEASE, RepoLock};
 use publisher::signing_key;

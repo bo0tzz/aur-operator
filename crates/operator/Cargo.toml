@@ -39,6 +39,7 @@ tower-http = { version = "0.7.1", features = ["fs", "trace"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 zstd = "0.14.6"
+tikv-jemallocator = { version = "0.8.0", features = ["background_threads"] }
 
 [lints]
 workspace = true
