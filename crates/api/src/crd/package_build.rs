@@ -1,4 +1,4 @@
-use k8s_openapi::api::core::v1::PodCondition;
+use k8s_openapi::api::core::v1::{PodCondition, ResourceRequirements};
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,10 @@ pub struct PackageBuildSpec {
     /// The only package names the publisher accepts from this build.
     pub pkgnames: Vec<String>,
     pub reason: BuildReason,
+    /// The build container's resources, copied from the profile when the
+    /// build was created. Unset only on builds from before v0.3.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ResourceRequirements>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

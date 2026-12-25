@@ -557,12 +557,12 @@ impl Controller {
         for package in &packages {
             let name = package.name_any();
             let builds = builds_of.get(name.as_str()).cloned().unwrap_or_default();
-            let profile_exists = profiles.iter().any(|p| p.name_any() == package.spec.profile);
+            let profile = profiles.iter().find(|p| p.name_any() == package.spec.profile);
             let decision = decide(
                 package,
                 &builds,
                 |n| by_name.get(n).copied(),
-                profile_exists,
+                profile.map(|p| p.as_ref()),
                 retries,
                 now,
             );
@@ -635,7 +635,7 @@ impl Controller {
                 &package,
                 &builds,
                 |n| by_name.get(n).copied(),
-                true,
+                Some(profile.as_ref()),
                 retries,
                 Timestamp::now(),
             ) {
@@ -643,7 +643,7 @@ impl Controller {
                 _ => continue,
             };
             let n = next_build_number(&package, &builds);
-            let Some(build) = new_build(&package, n, profile.spec.arch, reason, attempt) else {
+            let Some(build) = new_build(&package, n, profile, reason, attempt) else {
                 continue;
             };
             match builds_api.create(&PostParams::default(), &build).await {

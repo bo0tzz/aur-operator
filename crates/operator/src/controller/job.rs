@@ -10,9 +10,11 @@ use k8s_openapi::api::batch::v1::{
     Job, JobSpec, PodFailurePolicy, PodFailurePolicyOnPodConditionsPattern, PodFailurePolicyRule,
 };
 use k8s_openapi::api::core::v1::{
-    ConfigMap, ConfigMapProjection, Container, EnvVar, KeyToPath, PersistentVolumeClaimVolumeSource, PodSpec,
-    PodTemplateSpec, ProjectedVolumeSource, ServiceAccountTokenProjection, Volume, VolumeMount, VolumeProjection,
+    ConfigMap, ConfigMapProjection, Container, EnvVar, EnvVarSource, KeyToPath, PersistentVolumeClaimVolumeSource,
+    PodSpec, PodTemplateSpec, ProjectedVolumeSource, ResourceFieldSelector, ServiceAccountTokenProjection, Volume,
+    VolumeMount, VolumeProjection,
 };
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::ResourceExt;
 use kube::api::ObjectMeta;
 
@@ -163,6 +165,27 @@ pub fn build_job(build: &PackageBuild, profile: &BuildProfile, config: &JobConfi
         });
     }
 
+    // What the build recorded, so a failure is judged against what it ran with.
+    let resources = build.spec.resources.clone().or_else(|| profile.spec.resources.clone());
+    // Only with a CPU limit: without one the downward API gives the node's CPUs.
+    let cpu_limited = resources
+        .as_ref()
+        .and_then(|r| r.limits.as_ref())
+        .is_some_and(|l| l.contains_key("cpu"));
+    if cpu_limited {
+        envs.push(EnvVar {
+            name: "BUILD_JOBS".into(),
+            value_from: Some(EnvVarSource {
+                resource_field_ref: Some(ResourceFieldSelector {
+                    resource: "limits.cpu".into(),
+                    divisor: Some(Quantity("1".into())),
+                    container_name: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
     let owner = kube::Resource::controller_owner_ref(build, &())
         .ok_or_else(|| anyhow::anyhow!("build {} has no uid yet", build.name_any()))?;
     Ok(Job {
@@ -206,7 +229,7 @@ pub fn build_job(build: &PackageBuild, profile: &BuildProfile, config: &JobConfi
                         image: Some(config.builder_image.clone()),
                         env: Some(envs),
                         volume_mounts: Some(mounts),
-                        resources: profile.spec.resources.clone(),
+                        resources,
                         termination_message_policy: Some("FallbackToLogsOnError".into()),
                         ..Default::default()
                     }],
@@ -263,9 +286,10 @@ pub fn profile_config(profile: &BuildProfile, namespace: &str, publisher_url: &s
 #[cfg(test)]
 mod tests {
     use aur_operator_api::Arch;
-    use aur_operator_api::crd::{BuildProfileSpec, Phase};
+    use aur_operator_api::crd::{BuildProfileSpec, BuildReason, Phase};
 
     use super::*;
+    use crate::controller::schedule::new_build;
     use crate::controller::schedule::tests::{build, package, state};
 
     fn profile() -> BuildProfile {
@@ -345,7 +369,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|e| (e["name"].as_str().unwrap().into(), e["value"].as_str().unwrap().into()))
+            .filter_map(|e| Some((e["name"].as_str().unwrap().into(), e["value"].as_str()?.into())))
             .collect();
         assert_eq!(env["BUILD_SOURCE_URL"], "https://aur.archlinux.org/paru.git");
         assert_eq!(env["BUILD_SOURCE_COMMIT"], "a".repeat(40));
@@ -358,6 +382,53 @@ mod tests {
         assert_eq!(pod["volumes"].as_array().unwrap().len(), 2);
         assert!(pod["tolerations"].is_null());
         assert!(pod["priorityClassName"].is_null());
+    }
+
+    #[test]
+    fn a_cpu_limit_reaches_the_builder_as_its_job_count() {
+        let jobs_env = |resources: serde_json::Value| {
+            let mut p = profile();
+            p.spec.resources = Some(serde_json::from_value(resources).unwrap());
+            let package = package("paru", Some(state("a", "2.0.4-1")), None);
+            let mut b = new_build(&package, 7, &p, BuildReason::New, 1).unwrap();
+            b.metadata.uid = Some("build-uid".into());
+            let j = serde_json::to_value(build_job(&b, &p, &config(false)).unwrap()).unwrap();
+            let env = j["spec"]["template"]["spec"]["containers"][0]["env"].clone();
+            env.as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["name"] == "BUILD_JOBS")
+                .cloned()
+        };
+        let jobs = jobs_env(serde_json::json!({"limits": {"cpu": "4", "memory": "8Gi"}})).unwrap();
+        assert_eq!(
+            jobs["valueFrom"]["resourceFieldRef"],
+            serde_json::json!({"resource": "limits.cpu", "divisor": "1"})
+        );
+        assert_eq!(
+            jobs_env(serde_json::json!({"requests": {"cpu": "1"}, "limits": {"memory": "8Gi"}})),
+            None
+        );
+    }
+
+    #[test]
+    fn a_build_runs_with_the_resources_it_recorded() {
+        let resources = |cpu: &str| serde_json::json!({"limits": {"cpu": cpu, "memory": "8Gi"}});
+        let mut old = profile();
+        old.spec.resources = Some(serde_json::from_value(resources("4")).unwrap());
+        let mut new = old.clone();
+        new.spec.resources = Some(serde_json::from_value(resources("8")).unwrap());
+
+        let p = package("paru", Some(state("a", "2.0.4-1")), None);
+        let mut b = new_build(&p, 7, &old, BuildReason::New, 1).unwrap();
+        b.metadata.uid = Some("build-uid".into());
+        let container = |j: Job| serde_json::to_value(j).unwrap()["spec"]["template"]["spec"]["containers"][0].clone();
+        let j = container(build_job(&b, &new, &config(false)).unwrap());
+        assert_eq!(j["resources"], resources("4"));
+
+        b.spec.resources = None;
+        let j = container(build_job(&b, &new, &config(false)).unwrap());
+        assert_eq!(j["resources"], resources("8"));
     }
 
     #[test]

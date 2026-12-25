@@ -73,15 +73,17 @@ builder() {
 		"$@" "$image"
 }
 
-echo "=== hello: split package from a subdirectory, with upload, ccache and a profile"
+echo "=== hello: split package from a subdirectory, with upload, ccache, a job count and a profile"
 commit=$(fixture_repo hello)
 start_publisher "$work/hello"
 mkdir -p "$work/cache/hello/ccache" "$work/cache/hello/srcdest" "$work/config/hello"
 cat >"$work/config/hello/makepkg.conf" <<'CONF'
 PKGEXT='.pkg.tar.xz'
 OPTIONS=(strip docs !libtool !staticlibs emptydirs zipman purge debug lto)
+MAKEFLAGS="-j3"
 CONF
 builder \
+	-e BUILD_JOBS=2 \
 	-e BUILD_SOURCE_URL="http://127.0.0.1:$port/git/hello.git" \
 	-e BUILD_SOURCE_COMMIT="$commit" \
 	-e BUILD_SOURCE_PATH=pkg \
@@ -101,6 +103,8 @@ done
 [[ $(jq -r '.files | sort | join(" ")' "$work/hello/finish.json") == "$(find "$work/hello/files" -type f -printf "%f\n" | sort | paste -sd" ")" ]] ||
 	fail "hello: finish's files don't match the uploads"
 grep -q "Starting check()" "$work/hello/log" || fail "hello: the log shows no check()"
+grep -qx "jobs: MAKEFLAGS=-j3 NINJAFLAGS=-j2 CARGO_BUILD_JOBS=2 CMAKE_BUILD_PARALLEL_LEVEL=2" "$work/hello/log" ||
+	fail "hello: the job count is $(grep '^jobs:' "$work/hello/log")"
 [[ -n $(podman unshare find "$work/cache/hello/ccache" -mindepth 3 -type f ! -name stats) ]] ||
 	fail "hello: ccache stored nothing: $(podman unshare find "$work/cache/hello/ccache")"
 echo "ok"
@@ -111,6 +115,7 @@ start_publisher "$work/broken"
 if builder \
 	-e BUILD_SOURCE_URL="http://127.0.0.1:$port/git/broken.git" \
 	-e BUILD_SOURCE_COMMIT="$commit" \
+	-e BUILD_JOBS=2 \
 	-e BUILD_UPLOAD_URL="http://127.0.0.1:$port/api/v1/builds/test" \
 	-e BUILD_UPLOAD_TOKEN_FILE=/run/secrets/upload-token; then
 	fail "broken: the builder exited 0"
@@ -119,6 +124,7 @@ jq -e '.result == "failed" and .files == [] and (.message | test("building"))' \
 	"$work/broken/finish.json" >/dev/null ||
 	fail "broken: finish says $(cat "$work/broken/finish.json")"
 grep -q 'this build fails on purpose' "$work/broken/log" || fail "broken: the log is incomplete"
+grep -qx 'MAKEFLAGS=-j2' "$work/broken/log" || fail "broken: make's job count isn't BUILD_JOBS"
 [[ ! -d $work/broken/files ]] || fail "broken: uploaded files"
 echo "ok"
 

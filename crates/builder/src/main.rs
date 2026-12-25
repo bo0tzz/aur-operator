@@ -157,6 +157,12 @@ impl Build {
         }
         self.user.set_env("PKGDEST", PKGDEST);
         self.user.set_env("PKGEXT", PKGEXT);
+        if let Some(jobs) = jobs(std::env::var("BUILD_JOBS").ok().as_deref()) {
+            self.log.line(format_args!("building with {jobs} jobs"));
+            for (name, value) in jobs_env(jobs) {
+                self.user.set_env(name, value);
+            }
+        }
         if Path::new(SRCDEST).is_dir() {
             self.user.chown(SRCDEST)?;
             self.user.set_env("SRCDEST", SRCDEST);
@@ -333,6 +339,25 @@ impl Build {
     }
 }
 
+/// The build's job count from `BUILD_JOBS` (in the cluster, the container's
+/// CPU limit). None when it is unset or not a positive number: the build
+/// tools then keep their own defaults.
+fn jobs(var: Option<&str>) -> Option<usize> {
+    var.and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0)
+}
+
+/// The job count for the build tools that take one from the environment.
+/// makepkg.conf is sourced after the environment, so a profile's MAKEFLAGS
+/// replaces this one.
+fn jobs_env(jobs: usize) -> [(&'static str, String); 4] {
+    [
+        ("MAKEFLAGS", format!("-j{jobs}")),
+        ("NINJAFLAGS", format!("-j{jobs}")),
+        ("CARGO_BUILD_JOBS", jobs.to_string()),
+        ("CMAKE_BUILD_PARALLEL_LEVEL", jobs.to_string()),
+    ]
+}
+
 /// Copies `src` to /out/`name` through a new file renamed over it: a symlink
 /// there is replaced, not written through, and a failed copy keeps the old file.
 fn write_out(src: &Path, name: &str) -> Result<()> {
@@ -478,6 +503,28 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jobs_come_from_build_jobs_only() {
+        assert_eq!(jobs(Some("4")), Some(4));
+        assert_eq!(jobs(Some(" 4\n")), Some(4));
+        for unusable in [None, Some(""), Some("0"), Some("-2"), Some("4000m"), Some("many")] {
+            assert_eq!(jobs(unusable), None, "{unusable:?}");
+        }
+    }
+
+    #[test]
+    fn the_job_count_reaches_make_ninja_cargo_and_cmake() {
+        assert_eq!(
+            jobs_env(4),
+            [
+                ("MAKEFLAGS", "-j4".to_owned()),
+                ("NINJAFLAGS", "-j4".to_owned()),
+                ("CARGO_BUILD_JOBS", "4".to_owned()),
+                ("CMAKE_BUILD_PARALLEL_LEVEL", "4".to_owned()),
+            ]
+        );
+    }
 
     #[test]
     fn package_filenames() {

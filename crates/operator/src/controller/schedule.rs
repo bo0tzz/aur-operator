@@ -4,8 +4,10 @@
 use std::time::Duration;
 
 use aur_operator_api::crd::{
-    BuildReason, BuildSource, Condition, Package, PackageBuild, PackageBuildSpec, Phase, Time, UpstreamState, condition,
+    BuildProfile, BuildReason, BuildSource, Condition, Package, PackageBuild, PackageBuildSpec, Phase, Time,
+    UpstreamState, condition,
 };
+use k8s_openapi::api::core::v1::ResourceRequirements;
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use kube::ResourceExt;
 use kube::api::ObjectMeta;
@@ -67,6 +69,10 @@ pub fn attempt(build: &PackageBuild) -> u32 {
         .get(ATTEMPT_ANNOTATION)
         .and_then(|a| a.parse().ok())
         .unwrap_or(1)
+}
+
+fn profile_resources(profile: &BuildProfile) -> ResourceRequirements {
+    profile.spec.resources.clone().unwrap_or_default()
 }
 
 pub fn phase(build: &PackageBuild) -> Phase {
@@ -140,13 +146,17 @@ fn short(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 
-/// Decides what a Package needs. `builds` are its PackageBuilds and `dep`
-/// looks up another Package by name.
+/// Decides what a Package needs. `builds` are its PackageBuilds, `dep` looks
+/// up another Package by name, and `profile` is its BuildProfile, if that exists.
+///
+/// A failed build holds the Package back only while the profile still has the
+/// resources the build ran with: with other resources the outcome may differ,
+/// so the tries start over.
 pub fn decide<'a>(
     package: &Package,
     builds: &[&PackageBuild],
     dep: impl Fn(&str) -> Option<&'a Package>,
-    profile_exists: bool,
+    profile: Option<&BuildProfile>,
     retries: Retries,
     now: Timestamp,
 ) -> Decision {
@@ -157,9 +167,9 @@ pub fn decide<'a>(
     if status.wanted_by.is_empty() || package.metadata.deletion_timestamp.is_some() {
         return Decision::Unwanted;
     }
-    if !profile_exists {
+    let Some(profile) = profile else {
         return Decision::NoProfile;
-    }
+    };
     let Some(up) = &status.upstream else {
         return Decision::NoUpstream;
     };
@@ -198,6 +208,7 @@ pub fn decide<'a>(
     if let Some(last) = newest(&name, builds)
         && builds_state(last, up)
         && phase(last) == Phase::Failed
+        && last.spec.resources.as_ref() == Some(&profile_resources(profile))
     {
         let tries = attempt(last);
         if tries >= retries.max_attempts {
@@ -263,7 +274,7 @@ pub fn next_build_number(package: &Package, builds: &[&PackageBuild]) -> u64 {
 pub fn new_build(
     package: &Package,
     n: u64,
-    arch: aur_operator_api::Arch,
+    profile: &BuildProfile,
     reason: BuildReason,
     attempt: u32,
 ) -> Option<PackageBuild> {
@@ -276,7 +287,7 @@ pub fn new_build(
             package: name.clone(),
             pkgbase: package.spec.pkgbase.clone(),
             profile: package.spec.profile.clone(),
-            arch,
+            arch: profile.spec.arch,
             source: BuildSource {
                 url: package.spec.source.url.clone(),
                 commit: up.commit.clone(),
@@ -286,6 +297,7 @@ pub fn new_build(
             vcs_ref: up.vcs_ref.clone(),
             pkgnames: status.pkgnames.clone(),
             reason,
+            resources: Some(profile_resources(profile)),
         },
     );
     build.metadata = ObjectMeta {
@@ -507,7 +519,6 @@ pub fn condition_true(conditions: &[Condition], type_: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use aur_operator_api::Arch;
     use aur_operator_api::crd::{
         Dependency, PackageBuildStatus, PackageSourceKind, PackageSourceRef, PackageSpec, PackageStatus, Published,
         Review, WantedBy, WantedByKind,
@@ -563,8 +574,13 @@ pub(crate) mod tests {
         p
     }
 
+    pub fn profile(resources: Option<serde_json::Value>) -> BuildProfile {
+        let spec = serde_json::json!({"arch": "x86_64", "resources": resources});
+        BuildProfile::new("p", serde_json::from_value(spec).unwrap())
+    }
+
     pub fn build(package: &Package, n: u64, phase: Phase, attempt: u32, finished: Option<&str>) -> PackageBuild {
-        let mut b = new_build(package, n, Arch::X86_64, BuildReason::New, attempt).unwrap();
+        let mut b = new_build(package, n, &profile(None), BuildReason::New, attempt).unwrap();
         b.status = Some(PackageBuildStatus {
             phase,
             finished_at: finished.map(|f| Time(ts(f))),
@@ -578,7 +594,7 @@ pub(crate) mod tests {
     const NOW: &str = "2026-12-23T12:00:00Z";
 
     fn decide_simple(p: &Package, builds: &[&PackageBuild]) -> Decision {
-        decide(p, builds, |_| None, true, Retries::default(), ts(NOW))
+        decide(p, builds, |_| None, Some(&profile(None)), Retries::default(), ts(NOW))
     }
 
     #[test]
@@ -704,6 +720,71 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn new_profile_resources_start_the_tries_over() {
+        let p = package("foo", Some(state("a", "1-1")), None);
+        let limit = |memory: &str| profile(Some(serde_json::json!({"limits": {"cpu": "4", "memory": memory}})));
+        let decide_with = |b: &PackageBuild, profile: &BuildProfile| {
+            decide(&p, &[b], |_| None, Some(profile), Retries::default(), ts(NOW))
+        };
+        let fresh = Decision::Due {
+            reason: BuildReason::New,
+            attempt: 1,
+        };
+        let failed = |profile: &BuildProfile| {
+            let mut b = new_build(&p, 3, profile, BuildReason::Retry, 3).unwrap();
+            b.status = Some(PackageBuildStatus {
+                phase: Phase::Failed,
+                finished_at: Some(Time(ts("2026-12-23T11:59:00Z"))),
+                ..Default::default()
+            });
+            b
+        };
+
+        let gave_up = failed(&limit("8Gi"));
+        assert!(matches!(
+            decide_with(&gave_up, &limit("8Gi")),
+            Decision::GaveUp { attempts: 3, .. }
+        ));
+        assert_eq!(decide_with(&gave_up, &limit("16Gi")), fresh);
+        assert_eq!(decide_with(&gave_up, &profile(None)), fresh);
+
+        let unlimited = failed(&profile(None));
+        assert!(matches!(
+            decide_with(&unlimited, &profile(None)),
+            Decision::GaveUp { .. }
+        ));
+        assert!(matches!(
+            decide_with(&unlimited, &profile(Some(serde_json::json!({})))),
+            Decision::GaveUp { .. }
+        ));
+    }
+
+    #[test]
+    fn a_profile_without_resources_is_still_recorded() {
+        let p = package("foo", Some(state("a", "1-1")), None);
+        let b = new_build(&p, 1, &profile(None), BuildReason::New, 1).unwrap();
+        let spec = serde_json::to_value(&b.spec).unwrap();
+        assert_eq!(spec["resources"], serde_json::json!({}));
+        let read: PackageBuildSpec = serde_json::from_value(spec).unwrap();
+        assert_eq!(read.resources, Some(ResourceRequirements::default()));
+    }
+
+    #[test]
+    fn a_failed_build_with_no_recorded_resources_starts_the_tries_over() {
+        let p = package("foo", Some(state("a", "1-1")), None);
+        let mut b = build(&p, 3, Phase::Failed, 3, Some("2026-12-23T11:59:00Z"));
+        assert!(matches!(decide_simple(&p, &[&b]), Decision::GaveUp { .. }));
+        b.spec.resources = None;
+        assert_eq!(
+            decide_simple(&p, &[&b]),
+            Decision::Due {
+                reason: BuildReason::New,
+                attempt: 1
+            }
+        );
+    }
+
+    #[test]
     fn waits_for_dependencies_to_be_published() {
         let mut p = package("bar", Some(state("a", "1-1")), None);
         p.status.as_mut().unwrap().depends_on = vec![Dependency {
@@ -712,14 +793,28 @@ pub(crate) mod tests {
         }];
         let old_foo = package("foo", Some(state("a", "2-1")), Some(state("a", "1-1")));
         let new_foo = package("foo", Some(state("a", "2-1")), Some(state("a", "2-1")));
-        let d = decide(&p, &[], |_| Some(&old_foo), true, Retries::default(), ts(NOW));
+        let d = decide(
+            &p,
+            &[],
+            |_| Some(&old_foo),
+            Some(&profile(None)),
+            Retries::default(),
+            ts(NOW),
+        );
         assert!(
             matches!(&d, Decision::Blocked { reason: "WaitingForDependencies", message } if message.contains("p.foo (foo>=2)")),
             "{d:?}"
         );
-        let d = decide(&p, &[], |_| Some(&new_foo), true, Retries::default(), ts(NOW));
+        let d = decide(
+            &p,
+            &[],
+            |_| Some(&new_foo),
+            Some(&profile(None)),
+            Retries::default(),
+            ts(NOW),
+        );
         assert!(matches!(d, Decision::Due { .. }), "{d:?}");
-        let d = decide(&p, &[], |_| None, true, Retries::default(), ts(NOW));
+        let d = decide(&p, &[], |_| None, Some(&profile(None)), Retries::default(), ts(NOW));
         assert!(matches!(d, Decision::Blocked { .. }), "{d:?}");
     }
 
@@ -776,7 +871,7 @@ pub(crate) mod tests {
     fn unwanted_packages_and_missing_profiles_dont_build() {
         let mut p = package("foo", Some(state("a", "1-1")), None);
         assert_eq!(
-            decide(&p, &[], |_| None, false, Retries::default(), ts(NOW)),
+            decide(&p, &[], |_| None, None, Retries::default(), ts(NOW)),
             Decision::NoProfile
         );
         p.status.as_mut().unwrap().wanted_by.clear();
@@ -808,7 +903,7 @@ pub(crate) mod tests {
         let mut up = state("a", "1-1");
         up.vcs_ref = "f".repeat(40);
         let p = package("foo-git", Some(up.clone()), None);
-        let b = new_build(&p, 3, Arch::X86_64, BuildReason::Retry, 2).unwrap();
+        let b = new_build(&p, 3, &profile(None), BuildReason::Retry, 2).unwrap();
         assert_eq!(b.name_any(), "p.foo-git.3");
         assert_eq!(b.spec.source.commit, up.commit);
         assert_eq!(b.spec.vcs_ref, up.vcs_ref);

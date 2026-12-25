@@ -49,16 +49,27 @@ fn newest_pod<'a>(pods: &[&'a Pod]) -> Option<&'a Pod> {
 /// Why the build pod failed, in one line: its exit code, its reason, and the
 /// error line of its termination message (the end of its log, with
 /// `FallbackToLogsOnError`). An OOM kill's log tail is whatever was running
-/// at the time, so it gets none.
+/// at the time, so it gets the container's memory limit instead.
 fn pod_failure(pod: &Pod) -> Option<String> {
     let statuses = pod.status.as_ref()?.container_statuses.as_ref()?;
-    let terminated = statuses.iter().find_map(|s| s.state.as_ref()?.terminated.as_ref())?;
+    let (container, terminated) = statuses
+        .iter()
+        .find_map(|s| Some((&s.name, s.state.as_ref()?.terminated.as_ref()?)))?;
     let mut out = format!("exit code {}", terminated.exit_code);
     let reason = terminated.reason.as_deref().filter(|r| !r.is_empty() && *r != "Error");
     if let Some(reason) = reason {
         out.push_str(&format!(" ({reason})"));
     }
     if reason == Some("OOMKilled") {
+        let limit = pod
+            .spec
+            .as_ref()
+            .and_then(|s| s.containers.iter().find(|c| &c.name == container))
+            .and_then(|c| c.resources.as_ref()?.limits.as_ref()?.get("memory"));
+        out.push_str(&match limit {
+            Some(limit) => format!(": its memory limit is {}", limit.0),
+            None => ": it has no memory limit".to_owned(),
+        });
         return Some(out);
     }
     if let Some(line) = terminated.message.as_deref().and_then(error_line) {
@@ -345,7 +356,20 @@ mod tests {
                 .reason = Some(reason.into());
         };
         with_reason(&mut oom, "OOMKilled");
-        assert_eq!(pod_failure(&oom).unwrap(), "exit code 137 (OOMKilled)");
+        assert_eq!(
+            pod_failure(&oom).unwrap(),
+            "exit code 137 (OOMKilled): it has no memory limit"
+        );
+        oom.spec = Some(
+            serde_json::from_value(serde_json::json!({
+                "containers": [{"name": "build", "resources": {"limits": {"cpu": "4", "memory": "8Gi"}}}],
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            pod_failure(&oom).unwrap(),
+            "exit code 137 (OOMKilled): its memory limit is 8Gi"
+        );
 
         let mut start = pod(
             true,
