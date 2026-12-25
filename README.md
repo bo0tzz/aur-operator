@@ -50,6 +50,18 @@ route:
 Package builds run untrusted code from the AUR. We recommend that you restrict
 the `aur-operator` namespace with network policies.
 
+### Upgrade
+
+`helm upgrade` does not update CRDs. Apply the new version's CRDs first, then
+upgrade the chart:
+
+```sh
+helm show crds oci://ghcr.io/bo0tzz/charts/aur-operator --version <version> \
+  | kubectl apply --server-side -f -
+```
+
+Flux does this for you if the HelmRelease sets `upgrade.crds: CreateReplace`.
+
 ### Build profiles
 
 The chart creates one profile, `x86-64`, with Arch's default flags. Add more
