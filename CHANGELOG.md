@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.2.0](https://github.com/bo0tzz/aur-operator/compare/v0.1.1...v0.2.0) (2026-12-24)
+
+
+### Features
+
+* **controller:** keep the planner's AUR reads in Package status ([#41](https://github.com/bo0tzz/aur-operator/issues/41)) ([7ab508f](https://github.com/bo0tzz/aur-operator/commit/7ab508f39e0cdc11842eccccb651e62de5c04aad))
+* **controller:** priority class and tolerations for build pods ([#38](https://github.com/bo0tzz/aur-operator/issues/38)) ([65a2902](https://github.com/bo0tzz/aur-operator/commit/65a29028234e3c40a322b47dae04a064f8fa78f5))
+* **publisher:** drop a deleted Package's files from the repo ([#37](https://github.com/bo0tzz/aur-operator/issues/37)) ([2a2dc14](https://github.com/bo0tzz/aur-operator/commit/2a2dc14658f9544f55fde46681c984ffb5a06bde))
+* **publisher:** sweep repo files that no publication lists ([#40](https://github.com/bo0tzz/aur-operator/issues/40)) ([d072b72](https://github.com/bo0tzz/aur-operator/commit/d072b72451047cded8cd89aa6ad2aec5298436e9))
+
+
+### Bug Fixes
+
+* **controller:** fail the resolution when an AUR search errors ([#34](https://github.com/bo0tzz/aur-operator/issues/34)) ([8c6ddd0](https://github.com/bo0tzz/aur-operator/commit/8c6ddd0dd7519af8939d51ffee8dd30bfad7d2d1))
+* **controller:** keep a failed build pod's message to one line ([#39](https://github.com/bo0tzz/aur-operator/issues/39)) ([d8de869](https://github.com/bo0tzz/aur-operator/commit/d8de8697925af1112d5e4d2a298ca5553e8f4afb))
+* **controller:** resolve against multilib and ignore status-only planner wakeups ([#28](https://github.com/bo0tzz/aur-operator/issues/28)) ([b7ab3e3](https://github.com/bo0tzz/aur-operator/commit/b7ab3e3ce62e7942e1f9c52bd75a6cdbecb335a7))
+* **deps:** update docker.io/archlinux/archlinux:base-devel docker digest to 1df1628 ([#32](https://github.com/bo0tzz/aur-operator/issues/32)) ([8db42a5](https://github.com/bo0tzz/aur-operator/commit/8db42a51d9b5c8bed0833ee07c2f39b853f89bfd))
+* **deps:** update rust crate prometheus-client to 0.26 ([#13](https://github.com/bo0tzz/aur-operator/issues/13)) ([c1d9885](https://github.com/bo0tzz/aur-operator/commit/c1d988513fd6ff6cc9bff565488649a5eb616165))
+* **deps:** update rust crate toml to v1 ([#21](https://github.com/bo0tzz/aur-operator/issues/21)) ([3e21388](https://github.com/bo0tzz/aur-operator/commit/3e21388ac81189682ff24b21d6529aeb596a3723))
+* **reporter:** reset pkgrel to 1 ([#33](https://github.com/bo0tzz/aur-operator/issues/33)) ([cee967e](https://github.com/bo0tzz/aur-operator/commit/cee967ec3cd01a2d82187ea1b06771c7a21cbc2e))
+
 ## [0.1.1](https://github.com/bo0tzz/aur-operator/compare/v0.1.0...v0.1.1) (2026-12-24)
 
 
