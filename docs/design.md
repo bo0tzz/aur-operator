@@ -510,16 +510,55 @@ Rules for the controller:
   addresses, without redirects, and pins git's connection to the addresses it
   checked (`http.curloptResolve`).
 - **The controller goes easy on the AUR**, which resets the connections of
-  clients that send it bursts. The resolution already asks the AUR RPC
-  about every AUR base, in batches. Its `LastModified` changes on every push, so
-  the controller reads a base's HEAD again (`git ls-remote`) only when
-  `LastModified` changed or the last read is a day old. It keeps that read
-  and the `.SRCINFO` in `status.aur`, so a restart or failover doesn't read
-  every base again. Its git requests
-  to the AUR go one at a time, a second apart. When the AUR fails to answer
-  one (a reset, a refusal, a timeout), the controller doesn't ask again for
-  5 minutes, doubling with each failure in a row up to an hour. A profile
-  with bases left unread by such a pause stays as it is until a later round.
+  clients that send it bursts, and allows an address 4000 RPC requests a day.
+  - **Resolution reads the AUR's metadata archive**
+    (`packages-meta-ext-v1.json.gz`: every package, in the format of the
+    RPC's `info` answers), as the AUR asks of bulk users of its RPC. Which
+    packages exist and what they provide comes from the archive, so a
+    resolution needs no RPC searches. The copy is a cache in the controller's
+    state directory, with its ETag. A new controller process asks whether it
+    is still current, which costs a 304. After that the controller fetches it
+    again once a day, or after an hour when the RPC had a name the copy
+    lacks. A download that fails or isn't an archive keeps the copy. The download isn't an RPC
+    request: aurweb counts requests in its RPC handler only, and the AUR
+    serves the archive to an address whose RPC requests it answers with 429.
+    The parsed archive takes about 100MB, so it is in memory only during a
+    planning round. The binary uses jemalloc, which gives that memory back
+    to the system within a minute; glibc's allocator keeps about 70MB of it.
+  - **The RPC is asked two things.** Once per round, about the AUR bases
+    already planned, in one `info` request per 500 bases: their `LastModified` changes on
+    every push, and the archive's can be a day old. And about names the
+    archive lacks, e.g. a package published since the copy was made. A name
+    the RPC doesn't have either isn't asked about again for 6 hours.
+  - **RPC requests go one at a time, a second apart. After a 429 none are
+    sent for an hour**, or for as long as the answer's `Retry-After` says.
+    The pause doubles with each 429 in a row, up to a day: the limit counts a
+    day from an address's first request, and requests over it still count. It
+    is in memory, so a new leader learns it from its first 429. After any
+    other RPC failure the rest of the round doesn't ask it again.
+  - **A round without the RPC still plans.** It resolves from the archive.
+    A name the archive lacks counts as not found for that round. When that
+    would make a wanted Package unwanted (one planned from the RPC's answer
+    in an earlier round), the profile stays as it is. Without the
+    archive too (no copy, and the download fails), the RPC answers everything
+    as before, and a round with neither fails. A controller pointed at
+    another RPC endpoint (`CONTROLLER_AUR_RPC_URL`) reads an archive only
+    when `CONTROLLER_AUR_ARCHIVE_URL` names one.
+  - The controller reads a base's HEAD again (`git ls-remote`) only when its
+    `LastModified` changed or the last read is a day old. In a round where
+    the RPC didn't give `LastModified`, only the age counts. The controller
+    keeps that read and the `.SRCINFO` in `status.aur`, so a restart or
+    failover doesn't read every base again.
+  - Its git requests to the AUR go one at a time, a second apart. When the
+    AUR fails to answer one (a reset, a refusal, a timeout), the controller
+    doesn't ask again for 5 minutes, doubling with each failure in a row up
+    to an hour. A profile with bases left unread by such a pause stays as it
+    is until a later round.
+  - `/metrics` counts the RPC requests
+    (`aur_operator_aur_rpc_requests_total{kind,result}`, with `kind` `info`
+    or `search` and `result` `ok`, `rate_limited` or `error`) and the fetches
+    of the archive (`aur_operator_aur_archive_fetches_total{result}`:
+    `downloaded`, `not_modified` or `error`).
 - A requirement on one of the dependency's pkgnames is checked against its
   published version. One met through `provides` only needs the dependency to
   be published, since the provides of the published files aren't recorded.

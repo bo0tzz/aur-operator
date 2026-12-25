@@ -93,7 +93,7 @@ impl Planner {
             config,
             srcinfos: Mutex::default(),
             scans: Mutex::default(),
-            aur: AurGate::default(),
+            aur: AurGate::git(),
             aur_heads: Mutex::default(),
         }
     }
@@ -113,6 +113,19 @@ impl Planner {
         let Some(scanned) = self.scan_sources(sources, packages).await else {
             anyhow::bail!("a PKGBUILD repo couldn't be read and has no earlier scan; not planning until it can");
         };
+        self.resolver.begin_round(aur_names(&packages.state())).await?;
+        let planned = self.plan_round(sets, profiles, packages, &scanned).await;
+        self.resolver.end_round().await?;
+        planned
+    }
+
+    async fn plan_round(
+        &self,
+        sets: &Store<PackageSet>,
+        profiles: &Store<BuildProfile>,
+        packages: &Store<Package>,
+        scanned: &[ScannedSource],
+    ) -> anyhow::Result<()> {
         let profiles = super::usable_profiles(profiles);
         let sets = sets.state();
         let packages = packages.state();
@@ -147,7 +160,7 @@ impl Planner {
                     set.spec.packages.iter().map(|p| p.name.clone()).collect(),
                 );
             }
-            match self.plan_profile(profile, &reported, &scanned, &packages).await {
+            match self.plan_profile(profile, &reported, scanned, &packages).await {
                 Ok(result) => {
                     planned_profiles.insert(name.clone());
                     desired_names.extend(result.packages);
@@ -294,6 +307,7 @@ impl Planner {
             .resolve(arch, targets.into_iter().collect(), Vec::new(), scanned.to_vec())
             .await?;
         let target_map = resolved.targets.clone();
+        let mut unchecked = resolved.unchecked.clone();
         let mut planned: BTreeMap<String, Planned> = BTreeMap::new();
         let mut new_bases = resolved.bases.clone();
         let mut official = BTreeSet::new();
@@ -336,6 +350,7 @@ impl Planner {
                 .resolver
                 .resolve(arch, Vec::new(), to_resolve, scanned.to_vec())
                 .await?;
+            unchecked.extend(more.unchecked);
             new_bases = more
                 .bases
                 .into_iter()
@@ -379,6 +394,25 @@ impl Planner {
                 kind: WantedByKind::Operator,
                 name: REPORTER.to_owned(),
             });
+        }
+
+        // A name the AUR couldn't be asked about counts as not found. A Package
+        // planned from such a name before must not become unwanted over that.
+        if !unchecked.is_empty() {
+            let dropped: Vec<&str> = existing
+                .iter()
+                .filter(|(_, e)| e.status.as_ref().is_some_and(|s| !s.wanted_by.is_empty()))
+                .filter(|(pkgbase, e)| {
+                    let planned = planned.contains_key(*pkgbase) && wanted.get(*pkgbase).is_some_and(|w| !w.is_empty());
+                    !planned && !kept.contains(&e.name_any())
+                })
+                .map(|(pkgbase, _)| pkgbase.as_str())
+                .collect();
+            anyhow::ensure!(
+                dropped.is_empty(),
+                "the AUR couldn't be asked about {unchecked:?}, and without them {dropped:?} would be unwanted; \
+                 leaving the profile as it is"
+            );
         }
 
         let mut names = BTreeSet::new();
@@ -559,7 +593,8 @@ impl Planner {
     }
 
     /// The commit at an AUR base's HEAD. Asks the AUR only when the RPC's
-    /// `LastModified` changed since the last read, or that read is old.
+    /// `LastModified` changed since the last read, or that read is old. A
+    /// round in which the RPC didn't say goes by the read's age alone.
     async fn aur_head(&self, found: &FoundBase, url: &str) -> anyhow::Result<AurHead> {
         let known = known_head(
             &self.aur_heads.lock().unwrap(),
@@ -571,12 +606,18 @@ impl Planner {
             return Ok(head);
         }
         let commit = self.aur.run(git::ls_remote(url, "HEAD")).await?;
+        let mut heads = self.aur_heads.lock().unwrap();
+        // An unchanged commit still has the `LastModified` it was first read with.
+        let last_modified = found.last_modified.or_else(|| {
+            let before = heads.get(url).filter(|h| h.commit == commit)?;
+            before.last_modified
+        });
         let head = AurHead {
-            last_modified: found.last_modified,
+            last_modified,
             commit,
             checked: Timestamp::now(),
         };
-        self.aur_heads.lock().unwrap().insert(url.to_owned(), head.clone());
+        heads.insert(url.to_owned(), head.clone());
         Ok(head)
     }
 
@@ -725,8 +766,25 @@ fn known_head(
 ) -> Option<AurHead> {
     let head = heads.get(url)?;
     let age = now.duration_since(head.checked);
-    (last_modified.is_some() && last_modified == head.last_modified && age >= SignedDuration::ZERO && age < RECHECK)
-        .then(|| head.clone())
+    let unchanged = last_modified.is_none() || last_modified == head.last_modified;
+    (unchanged && age >= SignedDuration::ZERO && age < RECHECK).then(|| head.clone())
+}
+
+/// A name of each planned AUR base, for asking the RPC about them in one request.
+fn aur_names(packages: &[Arc<Package>]) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for package in packages {
+        if package.spec.source.kind != PackageSourceKind::Aur {
+            continue;
+        }
+        let pkgbase = &package.spec.pkgbase;
+        let debug = format!("{pkgbase}-debug");
+        let pkgnames = package.status.iter().flat_map(|s| &s.pkgnames);
+        // A base needn't have a package of its own name.
+        let name = pkgnames.filter(|n| **n != debug).min_by_key(|n| *n != pkgbase);
+        names.insert(name.unwrap_or(pkgbase).clone());
+    }
+    names.into_iter().collect()
 }
 
 fn ready(set: &PackageSet, ok: bool, reason: &str, message: String) -> Condition {
@@ -863,7 +921,12 @@ mod tests {
         );
         assert_eq!(commit(known_head(&heads, url, Some(5), now)), Some("a".repeat(40)));
         assert_eq!(commit(known_head(&heads, url, Some(6), now)), None);
-        assert_eq!(commit(known_head(&heads, url, None, now)), None);
+        assert_eq!(
+            commit(known_head(&heads, url, None, now)),
+            Some("a".repeat(40)),
+            "without the RPC's LastModified the read's age decides"
+        );
+        assert_eq!(commit(known_head(&heads, url, None, now + RECHECK)), None);
         assert_eq!(commit(known_head(&heads, url, Some(5), now + RECHECK)), None);
         assert_eq!(
             commit(known_head(&heads, url, Some(5), now - SignedDuration::from_secs(60))),
@@ -872,6 +935,30 @@ mod tests {
         );
         let mirror = "https://mirror.example/foo.git";
         assert_eq!(commit(known_head(&heads, mirror, Some(5), now)), None);
+    }
+
+    #[test]
+    fn asks_the_rpc_for_one_name_of_each_aur_base() {
+        let with_names = |pkgbase: &str, names: &[&str]| {
+            let mut p = package(pkgbase, Some(state("a", "1-1")), None);
+            p.status.as_mut().unwrap().pkgnames = names.iter().map(|n| (*n).to_owned()).collect();
+            p
+        };
+        let mut local = with_names("local", &["local"]);
+        local.spec.source.kind = PackageSourceKind::PackageSource;
+        let mut other_profile = with_names("foo", &["foo-extra", "foo", "foo-debug"]);
+        other_profile.spec.profile = "other".into();
+        let packages: Vec<Arc<Package>> = [
+            with_names("foo", &["foo-extra", "foo", "foo-debug"]),
+            other_profile,
+            with_names("split", &["split-debug", "split-qt", "split-gtk"]),
+            with_names("unread", &[]),
+            local,
+        ]
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+        assert_eq!(aur_names(&packages), ["foo", "split-qt", "unread"]);
     }
 
     #[test]

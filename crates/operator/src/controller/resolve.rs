@@ -1,5 +1,6 @@
 //! Dependency resolution with paru's crates: `aur-depends` on top of `alpm`
-//! (the official repos' sync databases) and `raur` (the AUR RPC).
+//! (the official repos' sync databases) and `raur`'s interface to the AUR,
+//! answered from the AUR's metadata archive and, for what it lacks, the RPC.
 //!
 //! An `alpm::Alpm` handle isn't `Send`, so one thread owns the handles (one
 //! per arch, each with its own sync databases) and runs requests on a
@@ -16,6 +17,10 @@ use aur_depends::{Base, Flags, PkgbuildRepo};
 use aur_operator_api::Arch;
 use tokio::sync::oneshot;
 
+use super::archive::{self, Archive, Fetched, dep_name};
+use super::aur::BackingOff;
+use super::metrics::Metrics;
+use super::rpc::AurRpc;
 use super::sources::ScannedSource;
 
 /// The official repos the controller and the builders use for `arch`.
@@ -45,7 +50,9 @@ pub enum Origin {
 pub struct FoundBase {
     pub pkgbase: String,
     pub origin: Origin,
-    /// For an AUR base: its `LastModified` in the AUR RPC, which every push bumps.
+    /// For an AUR base: its `LastModified` in the AUR RPC, which every push
+    /// bumps. None when the RPC didn't say in this round: the archive's value
+    /// can be a day old.
     pub last_modified: Option<i64>,
 }
 
@@ -60,6 +67,9 @@ pub struct Resolved {
     pub official: BTreeSet<String>,
     /// Targets and dependencies found nowhere.
     pub missing: BTreeSet<String>,
+    /// Names the archive lacks that the RPC couldn't be asked about in this
+    /// resolution: they count as not found, but may exist.
+    pub unchecked: BTreeSet<String>,
 }
 
 type Job = Box<dyn FnOnce(&mut State) + Send>;
@@ -77,68 +87,213 @@ const USER_AGENT: &str = concat!(
     " (+https://github.com/bo0tzz/aur-operator)"
 );
 
+/// How long the copy of the archive serves before the AUR is asked for a newer one.
+const ARCHIVE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// A name the archive lacked and the RPC had shows the copy is behind: then
+/// it is refreshed sooner, but not more often than this.
+const ARCHIVE_MIN_AGE: Duration = Duration::from_secs(60 * 60);
+/// How long a name the RPC didn't have isn't asked about again.
+const NOT_FOUND_FOR: Duration = Duration::from_secs(6 * 60 * 60);
+
+pub struct ResolverConfig {
+    /// Holds one sync database directory per arch.
+    pub db_root: PathBuf,
+    /// A pacman `Server` URL with `$repo` and `$arch`.
+    pub mirror: String,
+    pub aur_rpc_url: String,
+    /// None: every question goes to the RPC.
+    pub aur_archive_url: Option<String>,
+    /// Where the copy of the AUR's metadata archive is kept.
+    pub archive_dir: PathBuf,
+    /// The least time between two RPC requests.
+    pub rpc_spacing: Duration,
+}
+
 struct State {
     db_root: PathBuf,
     mirror: String,
-    aur_rpc_url: String,
+    aur_archive_url: Option<String>,
+    archive_dir: PathBuf,
+    /// When the AUR last served the archive or said the copy is current.
+    archive_checked: Option<Instant>,
     http: reqwest::Client,
+    metrics: Metrics,
     handles: HashMap<Arch, (Alpm, Instant)>,
+    aur: Aur,
+    in_round: bool,
     rt: tokio::runtime::Runtime,
 }
 
-/// A [`raur::Handle`] that remembers a failed search. aur-depends treats a
-/// failed provides search as finding nothing, so a dependency only an AUR
-/// package provides would come back missing.
-struct CheckedRaur {
-    inner: raur::Handle,
-    search_error: std::sync::Mutex<Option<String>>,
+#[derive(Debug, thiserror::Error)]
+#[error("{0:#}")]
+struct AurError(anyhow::Error);
+
+/// The AUR as aur-depends sees it: the metadata archive, and the RPC for the
+/// names the archive lacks. Without an archive every question goes to the RPC.
+struct Aur {
+    rpc: AurRpc,
+    /// Parsed for a round, and dropped after it.
+    archive: Option<Archive>,
+    memo: std::sync::Mutex<Memo>,
 }
 
-impl CheckedRaur {
-    fn new(inner: raur::Handle) -> Self {
-        CheckedRaur {
-            inner,
-            search_error: Default::default(),
-        }
+#[derive(Default)]
+struct Memo {
+    /// pkgbase → `LastModified`, from this round's RPC answers.
+    fresh: HashMap<String, i64>,
+    /// This round's RPC answers, by name. They are newer than the archive.
+    answers: HashMap<String, raur::Package>,
+    /// The RPC failed a request this round: it isn't asked again until the next.
+    rpc_failed: bool,
+    /// aur-depends treats a failed provides search as finding nothing, so a
+    /// dependency only an AUR package provides would come back missing.
+    search_error: Option<String>,
+    /// Names the RPC didn't have, and when it said so.
+    not_found: HashMap<String, Instant>,
+    /// The RPC had a name the archive lacks.
+    archive_behind: bool,
+    /// Names the archive lacks that the RPC gave no answer about, in the
+    /// resolution that is running.
+    unchecked: BTreeSet<String>,
+}
+
+impl Aur {
+    fn begin_round(&self) {
+        let mut memo = self.memo.lock().unwrap();
+        memo.fresh.clear();
+        memo.answers.clear();
+        memo.rpc_failed = false;
+        memo.search_error = None;
+        memo.not_found.retain(|_, at| at.elapsed() < NOT_FOUND_FOR);
     }
 
     fn check(&self) -> anyhow::Result<()> {
-        match self.search_error.lock().unwrap().take() {
+        match self.memo.lock().unwrap().search_error.take() {
             Some(e) => Err(anyhow!(e)),
             None => Ok(()),
+        }
+    }
+
+    fn last_modified(&self, pkgbase: &str) -> Option<i64> {
+        self.memo.lock().unwrap().fresh.get(pkgbase).copied()
+    }
+
+    /// Asks the RPC about `names` and keeps what it says for the round.
+    async fn ask(&self, names: &[&str]) -> anyhow::Result<Vec<raur::Package>> {
+        if self.memo.lock().unwrap().rpc_failed {
+            anyhow::bail!("the AUR RPC failed earlier in this round");
+        }
+        let result = self.rpc.info(names).await;
+        let mut memo = self.memo.lock().unwrap();
+        match result {
+            Ok(found) => {
+                let now = Instant::now();
+                for name in names {
+                    if !found.iter().any(|p| p.name == *name) {
+                        memo.not_found.insert((*name).to_owned(), now);
+                    }
+                }
+                for pkg in &found {
+                    memo.not_found.remove(&pkg.name);
+                    memo.fresh.insert(pkg.package_base.clone(), pkg.last_modified);
+                    memo.answers.insert(pkg.name.clone(), pkg.clone());
+                }
+                Ok(found)
+            }
+            Err(e) => {
+                memo.rpc_failed = true;
+                Err(e)
+            }
         }
     }
 }
 
 #[async_trait::async_trait]
-impl raur::Raur for CheckedRaur {
-    type Err = raur::Error;
+impl raur::Raur for Aur {
+    type Err = AurError;
 
-    async fn raw_info<S: AsRef<str> + Send + Sync>(&self, pkg_names: &[S]) -> Result<Vec<raur::Package>, raur::Error> {
-        self.inner.raw_info(pkg_names).await
+    async fn raw_info<S: AsRef<str> + Send + Sync>(&self, pkg_names: &[S]) -> Result<Vec<raur::Package>, AurError> {
+        let mut found = Vec::new();
+        let mut unknown = Vec::new();
+        {
+            let memo = self.memo.lock().unwrap();
+            // aur-depends also asks about unmet dependencies as they are
+            // written, such as `foo>=2`: no package has such a name.
+            let names = pkg_names.iter().map(AsRef::as_ref).filter(|n| dep_name(n) == *n);
+            for name in names {
+                if let Some(pkg) = memo.answers.get(name) {
+                    found.push(pkg.clone());
+                } else if let Some(pkg) = self.archive.as_ref().and_then(|a| a.info(name)) {
+                    found.push(pkg);
+                } else if !memo.not_found.contains_key(name) {
+                    unknown.push(name);
+                }
+            }
+        }
+        if unknown.is_empty() {
+            return Ok(found);
+        }
+        match self.ask(&unknown).await {
+            Ok(answers) => {
+                if self.archive.is_some() && !answers.is_empty() {
+                    self.memo.lock().unwrap().archive_behind = true;
+                }
+                found.extend(answers);
+            }
+            // With an archive, what it lacks counts as not found for this round.
+            Err(e) if self.archive.is_some() => {
+                tracing::debug!(names = ?unknown, "not in the archive, and the RPC gave no answer: {e:#}");
+                let mut memo = self.memo.lock().unwrap();
+                memo.unchecked.extend(unknown.iter().map(|n| (*n).to_owned()));
+            }
+            Err(e) => {
+                return Err(AurError(
+                    e.context("there is no copy of the AUR's metadata archive, and its RPC failed"),
+                ));
+            }
+        }
+        Ok(found)
     }
 
     async fn search_by<S: AsRef<str> + Send + Sync>(
         &self,
         query: S,
         strategy: raur::SearchBy,
-    ) -> Result<Vec<raur::Package>, raur::Error> {
+    ) -> Result<Vec<raur::Package>, AurError> {
         let query = query.as_ref();
-        let result = self.inner.search_by(query, strategy).await;
-        if let Err(e) = &result {
-            self.search_error
-                .lock()
-                .unwrap()
-                .get_or_insert_with(|| format!("searching the AUR by {strategy} for {query}: {e}"));
+        if let (Some(archive), raur::SearchBy::Provides) = (&self.archive, strategy) {
+            let memo = self.memo.lock().unwrap();
+            let mut found = archive.providers(query);
+            found.retain(|pkg| !memo.answers.contains_key(&pkg.name));
+            let provides =
+                |pkg: &&raur::Package| pkg.name == query || pkg.provides.iter().any(|p| dep_name(p) == query);
+            found.extend(memo.answers.values().filter(provides).cloned());
+            return Ok(found);
         }
-        result
+        let failed = self.memo.lock().unwrap().rpc_failed;
+        let result = match failed {
+            true => Err(anyhow!("the AUR RPC failed earlier in this round")),
+            false => self.rpc.search(query, strategy).await,
+        };
+        result.map_err(|e| {
+            let mut memo = self.memo.lock().unwrap();
+            memo.rpc_failed = true;
+            memo.search_error
+                .get_or_insert_with(|| format!("searching the AUR by {strategy} for {query}: {e:#}"));
+            AurError(e)
+        })
+    }
+}
+
+fn archive_refresh_due(age: Option<Duration>, behind: bool) -> bool {
+    match age {
+        None => true,
+        Some(age) => age >= ARCHIVE_MAX_AGE || (behind && age >= ARCHIVE_MIN_AGE),
     }
 }
 
 impl Resolver {
-    /// Starts the thread. `db_root` holds one sync database directory per
-    /// arch; `mirror` is a pacman `Server` URL with `$repo` and `$arch`.
-    pub fn start(db_root: PathBuf, mirror: String, aur_rpc_url: String) -> anyhow::Result<Resolver> {
+    pub fn start(config: ResolverConfig, metrics: Metrics) -> anyhow::Result<Resolver> {
         let (tx, rx) = mpsc::channel::<Job>();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         // A request without a timeout would hang the resolver thread, and planning with it.
@@ -147,12 +302,22 @@ impl Resolver {
             .timeout(Duration::from_secs(120))
             .build()?;
         std::thread::Builder::new().name("resolver".into()).spawn(move || {
+            let rpc = AurRpc::new(http.clone(), config.aur_rpc_url, config.rpc_spacing, metrics.clone());
             let mut state = State {
-                db_root,
-                mirror,
-                aur_rpc_url,
+                db_root: config.db_root,
+                mirror: config.mirror,
+                aur_archive_url: config.aur_archive_url,
+                archive_dir: config.archive_dir,
+                archive_checked: None,
                 http,
+                metrics,
                 handles: HashMap::new(),
+                aur: Aur {
+                    rpc,
+                    archive: None,
+                    memo: Default::default(),
+                },
+                in_round: false,
                 rt,
             };
             for job in rx {
@@ -173,6 +338,27 @@ impl Resolver {
             }))
             .map_err(|_| anyhow!("the resolver thread is gone"))?;
         rx.await.map_err(|_| anyhow!("the resolver thread dropped a request"))?
+    }
+
+    /// Starts a planning round: brings the AUR's metadata archive up to date
+    /// and into memory, and asks the RPC once about `own`, the names of the
+    /// AUR packages already planned, for their bases' current `LastModified`.
+    /// Neither failing stops the round.
+    pub async fn begin_round(&self, own: Vec<String>) -> anyhow::Result<()> {
+        self.run(move |state| {
+            state.begin_round(&own);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Ends the round: the archive leaves memory until the next one.
+    pub async fn end_round(&self) -> anyhow::Result<()> {
+        self.run(|state| {
+            state.end_round();
+            Ok(())
+        })
+        .await
     }
 
     /// Resolves `targets` (reported pkgnames) and `deps` (dependency
@@ -201,6 +387,76 @@ impl Resolver {
 }
 
 impl State {
+    fn begin_round(&mut self, own: &[String]) {
+        self.aur.archive = None;
+        self.aur.archive = match self.refresh_archive() {
+            Some(downloaded) => Some(downloaded),
+            None if self.aur_archive_url.is_none() => None,
+            None => Archive::open(&self.archive_dir).unwrap_or_else(|e| {
+                tracing::warn!("the copy of the AUR's metadata archive is unusable, dropping it: {e:#}");
+                archive::discard(&self.archive_dir);
+                self.archive_checked = None;
+                None
+            }),
+        };
+        let packages = self.aur.archive.as_ref().map(Archive::len);
+        tracing::debug!(packages, "read the AUR's metadata archive");
+        self.aur.begin_round();
+        self.in_round = true;
+        if own.is_empty() {
+            return;
+        }
+        let names: Vec<&str> = own.iter().map(String::as_str).collect();
+        if let Err(e) = self.rt.block_on(self.aur.ask(&names)) {
+            let planning = match self.aur.archive {
+                Some(_) => "planning from the archive, without the bases' LastModified",
+                None => "and there is no copy of the archive",
+            };
+            // The gate warned when the pause began.
+            if e.is::<BackingOff>() {
+                tracing::debug!("the AUR RPC is paused, {planning}: {e:#}");
+            } else {
+                tracing::warn!("the AUR RPC failed, {planning}: {e:#}");
+            }
+        }
+    }
+
+    fn end_round(&mut self) {
+        self.aur.archive = None;
+        self.in_round = false;
+    }
+
+    /// Asks the AUR for a newer archive when the copy is due for it. The
+    /// archive when one was downloaded: the copy on disk is then the same.
+    fn refresh_archive(&mut self) -> Option<Archive> {
+        let url = self.aur_archive_url.as_ref()?;
+        let behind = self.aur.memo.lock().unwrap().archive_behind;
+        if !archive_refresh_due(self.archive_checked.map(|at| at.elapsed()), behind) {
+            return None;
+        }
+        let fetched = self.rt.block_on(archive::fetch(&self.http, url, &self.archive_dir));
+        let fetched = match fetched {
+            Ok(fetched) => fetched,
+            Err(e) => {
+                self.metrics.archive_fetch("error");
+                tracing::warn!("fetching the AUR's metadata archive failed: {e:#}");
+                return None;
+            }
+        };
+        self.archive_checked = Some(Instant::now());
+        self.aur.memo.lock().unwrap().archive_behind = false;
+        match fetched {
+            Fetched::Downloaded(archive) => {
+                self.metrics.archive_fetch("downloaded");
+                Some(archive)
+            }
+            Fetched::NotModified => {
+                self.metrics.archive_fetch("not_modified");
+                None
+            }
+        }
+    }
+
     /// The handle for `arch`, with sync databases no older than [`DB_MAX_AGE`].
     fn alpm(&mut self, arch: Arch) -> anyhow::Result<&Alpm> {
         let stale = self
@@ -260,11 +516,15 @@ impl State {
         deps: &[String],
         sources: &[ScannedSource],
     ) -> anyhow::Result<Resolved> {
-        let raur = CheckedRaur::new(raur::Handle::new_with_settings(self.http.clone(), &self.aur_rpc_url));
-        // Borrow the handle and the runtime separately.
+        if !self.in_round {
+            self.begin_round(&[]);
+        }
+        // Borrow the handle, the AUR and the runtime separately.
         self.alpm(arch)?;
         let alpm = &self.handles[&arch].0;
+        let raur = &self.aur;
         let rt = &self.rt;
+        raur.memo.lock().unwrap().unchecked.clear();
 
         let repos = || -> Vec<PkgbuildRepo<'_>> {
             sources
@@ -314,7 +574,7 @@ impl State {
                     continue;
                 }
                 let last_modified = match base {
-                    Base::Aur(b) => b.pkgs.first().map(|p| p.pkg.last_modified),
+                    Base::Aur(_) => raur.last_modified(&pkgbase),
                     Base::Pkgbuild(_) => None,
                 };
                 let origin = match base {
@@ -337,7 +597,7 @@ impl State {
 
         if !targets.is_empty() {
             let mut cache = raur::Cache::new();
-            let resolver = aur_depends::Resolver::new(alpm, &mut cache, &raur, flags).pkgbuild_repos(repos());
+            let resolver = aur_depends::Resolver::new(alpm, &mut cache, raur, flags).pkgbuild_repos(repos());
             let actions = rt
                 .block_on(resolver.resolve_targets(targets))
                 .context("resolving the reported packages")?;
@@ -346,7 +606,7 @@ impl State {
         }
         if !deps.is_empty() {
             let mut cache = raur::Cache::new();
-            let resolver = aur_depends::Resolver::new(alpm, &mut cache, &raur, flags).pkgbuild_repos(repos());
+            let resolver = aur_depends::Resolver::new(alpm, &mut cache, raur, flags).pkgbuild_repos(repos());
             let none: &[String] = &[];
             let actions = rt
                 .block_on(resolver.resolve_depends(deps, none))
@@ -356,6 +616,7 @@ impl State {
         }
         // A missing target is reported by name; drop the ones found after all.
         out.missing.retain(|m| !out.targets.contains_key(m));
+        out.unchecked = std::mem::take(&mut raur.memo.lock().unwrap().unchecked);
         Ok(out)
     }
 }
@@ -365,11 +626,11 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::Arc;
-
-    use axum::extract::{Form, State};
-    use axum::routing::post;
+    use std::sync::atomic::Ordering;
 
     use super::*;
+    use crate::controller::archive::tests::FakeArchive;
+    use crate::controller::rpc::tests::{FakeRpc, aur_pkg, serve};
     use crate::controller::sources::{FoundPkgbuild, SourceSpec};
 
     /// A sync database with one package per `(name, version, provides)`.
@@ -394,80 +655,96 @@ mod tests {
         tar.finish().unwrap();
     }
 
-    /// A fake AUR RPC: `info` answers from `pkgs`, `search` finds nothing, or
-    /// fails with `searches_fail`. Like the real one, it answers a request
-    /// without a User-Agent with HTML.
-    async fn fake_aur(pkgs: Vec<serde_json::Value>, searches_fail: bool) -> String {
-        async fn rpc(
-            State((pkgs, searches_fail)): State<(Arc<Vec<serde_json::Value>>, bool)>,
-            headers: axum::http::HeaderMap,
-            Form(form): Form<Vec<(String, String)>>,
-        ) -> axum::response::Response {
-            use axum::response::IntoResponse;
-            if headers.get("user-agent").is_none() {
-                return axum::response::Html("<title>Oh noes!</title>").into_response();
-            }
-            let is_info = form.iter().any(|(k, v)| k == "type" && v == "info");
-            if !is_info && searches_fail {
-                return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "try again later").into_response();
-            }
-            let wanted: Vec<&String> = form.iter().filter(|(k, _)| k == "arg[]").map(|(_, v)| v).collect();
-            let results: Vec<&serde_json::Value> = if is_info {
-                pkgs.iter()
-                    .filter(|p| wanted.iter().any(|w| p["Name"] == w.as_str()))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            axum::Json(serde_json::json!({
-                "version": 5, "type": if is_info { "multiinfo" } else { "search" },
-                "resultcount": results.len(), "results": results,
-            }))
-            .into_response()
-        }
-        let app = axum::Router::new()
-            .route("/rpc/", post(rpc))
-            .with_state((Arc::new(pkgs), searches_fail));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        format!("http://{addr}/rpc/")
+    /// A fake AUR and mirror, and the directories of a controller.
+    struct Bench {
+        rpc: Arc<FakeRpc>,
+        archive: Arc<FakeArchive>,
+        aur_url: String,
+        mirror: tempfile::TempDir,
+        state: tempfile::TempDir,
+        with_archive: bool,
     }
 
-    fn aur_pkg(name: &str, version: &str, depends: &[&str], make_depends: &[&str]) -> serde_json::Value {
-        serde_json::json!({
-            "ID": 1, "Name": name, "PackageBaseID": 1, "PackageBase": name, "Version": version,
-            "NumVotes": 0, "Popularity": 0.0, "FirstSubmitted": 0, "LastModified": 1_700_000_000,
-            "Depends": depends, "MakeDepends": make_depends,
-        })
+    impl Bench {
+        async fn new(archived: &[serde_json::Value], rpc: FakeRpc) -> Bench {
+            let mirror = tempfile::tempdir().unwrap();
+            write_db(
+                mirror.path(),
+                "core",
+                &[("glibc", "2.40-1", &[]), ("pacman", "7.1.0-1", &[])],
+            );
+            write_db(
+                mirror.path(),
+                "extra",
+                &[("cmake", "3.31-1", &[]), ("python", "3.13.1-1", &["python3=3.13.1"])],
+            );
+            write_db(mirror.path(), "multilib", &[("lib32-glibc", "2.40-1", &[])]);
+            let rpc = Arc::new(rpc);
+            let archive = FakeArchive::new(archived);
+            let aur_url = serve(rpc.router().merge(archive.router())).await;
+            Bench {
+                rpc,
+                archive,
+                aur_url,
+                mirror,
+                state: tempfile::tempdir().unwrap(),
+                with_archive: true,
+            }
+        }
+
+        /// A resolver as a new controller process starts it.
+        fn resolver(&self) -> (Resolver, Metrics) {
+            let metrics = Metrics::default();
+            let config = ResolverConfig {
+                db_root: self.state.path().join("sync"),
+                mirror: format!("file://{}", self.mirror.path().display()),
+                aur_rpc_url: format!("{}/rpc/", self.aur_url),
+                aur_archive_url: self
+                    .with_archive
+                    .then(|| format!("{}/packages-meta-ext-v1.json.gz", self.aur_url)),
+                archive_dir: self.state.path().join("aur-archive"),
+                rpc_spacing: Duration::ZERO,
+            };
+            (Resolver::start(config, metrics.clone()).unwrap(), metrics)
+        }
+    }
+
+    fn with_provides(mut pkg: serde_json::Value, provides: &[&str]) -> serde_json::Value {
+        pkg["Provides"] = serde_json::json!(provides);
+        pkg
+    }
+
+    fn modified(mut pkg: serde_json::Value, last_modified: i64) -> serde_json::Value {
+        pkg["LastModified"] = last_modified.into();
+        pkg
+    }
+
+    fn pkgbases(resolved: &Resolved) -> Vec<&str> {
+        let mut bases: Vec<&str> = resolved.bases.iter().map(|b| b.pkgbase.as_str()).collect();
+        bases.sort_unstable();
+        bases
+    }
+
+    fn strings(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| (*n).to_owned()).collect()
     }
 
     #[tokio::test]
     async fn resolves_aur_and_source_packages_against_the_official_repos() {
-        let mirror = tempfile::tempdir().unwrap();
-        write_db(
-            mirror.path(),
-            "core",
-            &[("glibc", "2.40-1", &[]), ("pacman", "7.1.0-1", &[])],
-        );
-        write_db(
-            mirror.path(),
-            "extra",
-            &[("cmake", "3.31-1", &[]), ("python", "3.13.1-1", &["python3=3.13.1"])],
-        );
-        write_db(mirror.path(), "multilib", &[("lib32-glibc", "2.40-1", &[])]);
-        let rpc = fake_aur(
-            vec![
-                aur_pkg("foo-app", "1.0-1", &["glibc", "libfoo>=2"], &["cmake"]),
+        let foo_app = aur_pkg("foo-app", "1.0-1", &["glibc", "libfoo>=2"], &["cmake"]);
+        let bench = Bench::new(
+            &[
+                foo_app.clone(),
                 aur_pkg("libfoo", "1.0-1", &["glibc"], &[]),
                 aur_pkg("bar", "3-1", &["python3"], &[]),
             ],
-            false,
+            FakeRpc {
+                pkgs: vec![modified(foo_app, 1_800_000_000)],
+                ..Default::default()
+            },
         )
         .await;
-        let dbs = tempfile::tempdir().unwrap();
-        let mirror_url = format!("file://{}", mirror.path().display());
-        let r = Resolver::start(dbs.path().into(), mirror_url, rpc).unwrap();
+        let (r, _) = bench.resolver();
 
         // libfoo 2 comes from a PackageSource and masks the AUR's libfoo 1.
         let srcinfo: srcinfo::Srcinfo =
@@ -491,7 +768,8 @@ mod tests {
             }],
             broken: vec![],
         };
-        let targets = ["foo-app", "bar", "pacman", "nowhere"].map(String::from).to_vec();
+        r.begin_round(strings(&["foo-app"])).await.unwrap();
+        let targets = strings(&["foo-app", "bar", "pacman", "nowhere"]);
         let resolved = r.resolve(Arch::X86_64, targets, vec![], vec![source]).await.unwrap();
         let bases: BTreeMap<&str, &Origin> = resolved.bases.iter().map(|b| (b.pkgbase.as_str(), &b.origin)).collect();
         assert_eq!(bases.len(), 3, "{resolved:#?}");
@@ -504,12 +782,14 @@ mod tests {
                 path: "libs/libfoo".into()
             }
         );
+        // LastModified is what the RPC said this round, not what the archive has.
         let modified: BTreeMap<&str, Option<i64>> = resolved
             .bases
             .iter()
             .map(|b| (b.pkgbase.as_str(), b.last_modified))
             .collect();
-        assert_eq!(modified["foo-app"], Some(1_700_000_000));
+        assert_eq!(modified["foo-app"], Some(1_800_000_000));
+        assert_eq!(modified["bar"], None);
         assert_eq!(modified["libfoo"], None);
         // Dependencies come before what needs them.
         let pos = |b: &str| resolved.bases.iter().position(|x| x.pkgbase == b).unwrap();
@@ -522,9 +802,7 @@ mod tests {
         let official = r
             .official(
                 Arch::X86_64,
-                ["glibc", "python3>=3", "cmake<3", "libfoo", "lib32-glibc"]
-                    .map(String::from)
-                    .to_vec(),
+                strings(&["glibc", "python3>=3", "cmake<3", "libfoo", "lib32-glibc"]),
             )
             .await
             .unwrap();
@@ -532,24 +810,280 @@ mod tests {
 
         // Dependency strings resolve too, e.g. a split package's own needs.
         let deps = r
-            .resolve(Arch::X86_64, vec![], vec!["libfoo>=2".into(), "glibc".into()], vec![])
+            .resolve(Arch::X86_64, vec![], strings(&["libfoo>=2", "glibc"]), vec![])
             .await
             .unwrap();
         // Without the source only the AUR's libfoo 1 exists, which doesn't fit.
         assert!(deps.bases.is_empty(), "{deps:#?}");
         assert_eq!(deps.missing, ["libfoo>=2".to_owned()].into());
+        r.end_round().await.unwrap();
     }
 
     #[tokio::test]
-    async fn a_failed_provides_search_fails_the_resolution() {
-        let mirror = tempfile::tempdir().unwrap();
-        write_db(mirror.path(), "core", &[("glibc", "2.40-1", &[])]);
-        write_db(mirror.path(), "extra", &[]);
-        write_db(mirror.path(), "multilib", &[]);
-        let rpc = fake_aur(vec![aur_pkg("foo-app", "1.0-1", &["glibc", "libfoo"], &[])], true).await;
-        let dbs = tempfile::tempdir().unwrap();
-        let mirror_url = format!("file://{}", mirror.path().display());
-        let r = Resolver::start(dbs.path().into(), mirror_url, rpc).unwrap();
+    async fn asks_the_rpc_only_for_names_the_archive_lacks() {
+        let bench = Bench::new(
+            &[
+                aur_pkg("foo-app", "1.0-1", &["glibc", "libfoo>=2", "newlib"], &[]),
+                with_provides(aur_pkg("libfoo-git", "r5-1", &["glibc"], &[]), &["libfoo=2.1"]),
+            ],
+            FakeRpc {
+                // Published after the archive was made.
+                pkgs: vec![aur_pkg("newlib", "0.1-1", &["glibc"], &[])],
+                ..Default::default()
+            },
+        )
+        .await;
+        let (r, metrics) = bench.resolver();
+
+        r.begin_round(vec![]).await.unwrap();
+        let targets = strings(&["foo-app", "nowhere"]);
+        let resolved = r.resolve(Arch::X86_64, targets.clone(), vec![], vec![]).await.unwrap();
+        assert_eq!(pkgbases(&resolved), ["foo-app", "libfoo-git", "newlib"]);
+        assert_eq!(resolved.missing, ["nowhere".to_owned()].into());
+        assert!(resolved.unchecked.is_empty(), "{resolved:#?}");
+        let newlib = resolved.bases.iter().find(|b| b.pkgbase == "newlib").unwrap();
+        assert_eq!(newlib.last_modified, Some(1_700_000_000));
+        // One request for the target and one for the dependencies; the
+        // provider of libfoo comes from the archive, without a search.
+        assert_eq!(
+            bench.rpc.asked(),
+            [strings(&["nowhere"]), strings(&["libfoo", "newlib"])]
+        );
+        assert_eq!(bench.rpc.requests(), 2);
+
+        // Within the round an answer is kept.
+        let again = r
+            .resolve(Arch::X86_64, vec![], strings(&["newlib", "libfoo"]), vec![])
+            .await
+            .unwrap();
+        assert_eq!(pkgbases(&again), ["libfoo-git", "newlib"]);
+        assert_eq!(bench.rpc.requests(), 2);
+        r.end_round().await.unwrap();
+
+        // The next round remembers what the RPC didn't have, and asks again
+        // only about what it had.
+        r.begin_round(vec![]).await.unwrap();
+        let resolved = r.resolve(Arch::X86_64, targets, vec![], vec![]).await.unwrap();
+        assert_eq!(pkgbases(&resolved), ["foo-app", "libfoo-git", "newlib"]);
+        assert_eq!(resolved.missing, ["nowhere".to_owned()].into());
+        assert_eq!(bench.rpc.asked()[2..], [strings(&["newlib"])]);
+        r.end_round().await.unwrap();
+        // The copy is too new to fetch again, though it is behind.
+        assert_eq!((bench.archive.downloads(), bench.archive.not_modified()), (1, 0));
+
+        // A new process finds the copy on disk and only checks that it is current.
+        let (restarted, restarted_metrics) = bench.resolver();
+        restarted.begin_round(vec![]).await.unwrap();
+        let resolved = restarted
+            .resolve(Arch::X86_64, strings(&["libfoo-git"]), vec![], vec![])
+            .await
+            .unwrap();
+        assert_eq!(pkgbases(&resolved), ["libfoo-git"]);
+        assert_eq!((bench.archive.downloads(), bench.archive.not_modified()), (1, 1));
+        let text = metrics.encode();
+        assert!(
+            text.contains(r#"aur_operator_aur_archive_fetches_total{result="downloaded"} 1"#),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"aur_operator_aur_rpc_requests_total{kind="info",result="ok"} 3"#),
+            "{text}"
+        );
+        let text = restarted_metrics.encode();
+        assert!(
+            text.contains(r#"aur_operator_aur_archive_fetches_total{result="not_modified"} 1"#),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provides_search_goes_by_what_the_rpc_said_this_round() {
+        let libfoo_git = aur_pkg("libfoo-git", "r5-1", &["glibc"], &[]);
+        let libbar_git = aur_pkg("libbar-git", "r5-1", &["glibc"], &[]);
+        let bench = Bench::new(
+            &[
+                aur_pkg("foo-app", "1.0-1", &["libfoo", "libbar>=2"], &[]),
+                with_provides(libfoo_git.clone(), &["libfoo"]),
+                with_provides(libbar_git.clone(), &["libbar=1"]),
+            ],
+            FakeRpc {
+                // Since the archive was made, one stopped providing libfoo
+                // and the other went on to libbar 2.
+                pkgs: vec![libfoo_git, with_provides(libbar_git, &["libbar=2"])],
+                ..Default::default()
+            },
+        )
+        .await;
+        let (r, _) = bench.resolver();
+        r.begin_round(strings(&["libfoo-git", "libbar-git"])).await.unwrap();
+        let resolved = r
+            .resolve(Arch::X86_64, strings(&["foo-app"]), vec![], vec![])
+            .await
+            .unwrap();
+        assert_eq!(pkgbases(&resolved), ["foo-app", "libbar-git"]);
+        assert_eq!(resolved.missing, ["libfoo".to_owned()].into());
+        r.end_round().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_round_while_the_rpc_is_rate_limited_plans_from_the_archive() {
+        let bench = Bench::new(
+            &[
+                aur_pkg("foo-app", "1.0-1", &["glibc", "libfoo"], &[]),
+                aur_pkg("libfoo", "1.0-1", &["glibc"], &[]),
+            ],
+            FakeRpc {
+                pkgs: vec![aur_pkg("newpkg", "1-1", &[], &[])],
+                ..Default::default()
+            },
+        )
+        .await;
+        bench.rpc.rate_limited.store(true, Ordering::SeqCst);
+        let (r, metrics) = bench.resolver();
+
+        for _round in 0..2 {
+            r.begin_round(strings(&["foo-app"])).await.unwrap();
+            let targets = strings(&["foo-app", "newpkg"]);
+            let resolved = r.resolve(Arch::X86_64, targets, vec![], vec![]).await.unwrap();
+            assert_eq!(pkgbases(&resolved), ["foo-app", "libfoo"]);
+            assert!(
+                resolved.bases.iter().all(|b| b.last_modified.is_none()),
+                "{resolved:#?}"
+            );
+            assert_eq!(resolved.missing, ["newpkg".to_owned()].into());
+            assert_eq!(resolved.unchecked, ["newpkg".to_owned()].into());
+            // Another resolution, e.g. another profile's, has its own.
+            let other = r
+                .resolve(Arch::X86_64, strings(&["libfoo"]), vec![], vec![])
+                .await
+                .unwrap();
+            assert!(other.unchecked.is_empty(), "{other:#?}");
+            r.end_round().await.unwrap();
+        }
+        // The 429 of the first round's request is the only one sent.
+        assert_eq!(bench.rpc.requests(), 1);
+        let text = metrics.encode();
+        assert!(
+            text.contains(r#"aur_operator_aur_rpc_requests_total{kind="info",result="rate_limited"} 1"#),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_the_rpc_couldnt_be_asked_about_is_asked_about_in_the_next_round() {
+        let bench = Bench::new(
+            &[aur_pkg("foo-app", "1.0-1", &["glibc"], &[])],
+            FakeRpc {
+                pkgs: vec![aur_pkg("newpkg", "1-1", &[], &[])],
+                ..Default::default()
+            },
+        )
+        .await;
+        bench.rpc.fails.store(true, Ordering::SeqCst);
+        let (r, _) = bench.resolver();
+
+        r.begin_round(strings(&["foo-app"])).await.unwrap();
+        let targets = strings(&["foo-app", "newpkg"]);
+        let resolved = r.resolve(Arch::X86_64, targets.clone(), vec![], vec![]).await.unwrap();
+        assert_eq!(pkgbases(&resolved), ["foo-app"]);
+        assert_eq!(resolved.missing, ["newpkg".to_owned()].into());
+        r.end_round().await.unwrap();
+        // After a failure the RPC isn't asked again in the same round.
+        assert_eq!(bench.rpc.requests(), 1);
+
+        bench.rpc.fails.store(false, Ordering::SeqCst);
+        r.begin_round(strings(&["foo-app"])).await.unwrap();
+        let resolved = r.resolve(Arch::X86_64, targets, vec![], vec![]).await.unwrap();
+        assert_eq!(pkgbases(&resolved), ["foo-app", "newpkg"]);
+        r.end_round().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_a_copy_of_the_archive_the_rpc_answers() {
+        let foo_app = aur_pkg("foo-app", "1.0-1", &["glibc", "libfoo"], &[]);
+        let bench = Bench::new(
+            std::slice::from_ref(&foo_app),
+            FakeRpc {
+                pkgs: vec![foo_app.clone(), aur_pkg("libfoo", "1.0-1", &["glibc"], &[])],
+                ..Default::default()
+            },
+        )
+        .await;
+        bench.archive.fails.store(true, Ordering::SeqCst);
+        let (r, metrics) = bench.resolver();
+
+        r.begin_round(vec![]).await.unwrap();
+        let resolved = r
+            .resolve(Arch::X86_64, strings(&["foo-app"]), vec![], vec![])
+            .await
+            .unwrap();
+        assert_eq!(pkgbases(&resolved), ["foo-app", "libfoo"]);
+        r.end_round().await.unwrap();
+        let text = metrics.encode();
+        assert!(
+            text.contains(r#"aur_operator_aur_archive_fetches_total{result="error"} 1"#),
+            "{text}"
+        );
+
+        // With neither, the round fails.
+        bench.rpc.fails.store(true, Ordering::SeqCst);
+        r.begin_round(vec![]).await.unwrap();
+        let failed = r
+            .resolve(Arch::X86_64, strings(&["foo-app"]), vec![], vec![])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{failed:#}").contains("there is no copy of the AUR's metadata archive"),
+            "{failed:#}"
+        );
+        r.end_round().await.unwrap();
+
+        // The archive is fetched as soon as the AUR serves it again.
+        bench.archive.fails.store(false, Ordering::SeqCst);
+        r.begin_round(vec![]).await.unwrap();
+        let resolved = r
+            .resolve(Arch::X86_64, strings(&["foo-app"]), vec![], vec![])
+            .await
+            .unwrap();
+        assert_eq!(pkgbases(&resolved), ["foo-app"]);
+        assert_eq!(resolved.missing, ["libfoo".to_owned()].into());
+        r.end_round().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_an_archive_url_the_rpc_answers() {
+        let mut bench = Bench::new(
+            &[aur_pkg("foo-app", "9-1", &["glibc"], &[])],
+            FakeRpc {
+                pkgs: vec![aur_pkg("foo-app", "1.0-1", &["glibc", "libfoo"], &[])],
+                ..Default::default()
+            },
+        )
+        .await;
+        bench.with_archive = false;
+        let (r, metrics) = bench.resolver();
+        let resolved = r
+            .resolve(Arch::X86_64, strings(&["foo-app"]), vec![], vec![])
+            .await
+            .unwrap();
+        assert_eq!(resolved.missing, ["libfoo".to_owned()].into());
+        assert_eq!(bench.archive.downloads(), 0);
+        assert!(!metrics.encode().contains("aur_archive_fetches_total{"));
+    }
+
+    #[tokio::test]
+    async fn without_the_archive_a_failed_provides_search_fails_the_resolution() {
+        let bench = Bench::new(
+            &[],
+            FakeRpc {
+                pkgs: vec![aur_pkg("foo-app", "1.0-1", &["glibc", "libfoo"], &[])],
+                searches_fail: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        bench.archive.fails.store(true, Ordering::SeqCst);
+        let (r, _) = bench.resolver();
 
         let targets = r
             .resolve(Arch::X86_64, vec!["foo-app".into()], vec![], vec![])
@@ -568,5 +1102,15 @@ mod tests {
             format!("{deps:#}").contains("searching the AUR by provides for libfoo"),
             "{deps:#}"
         );
+    }
+
+    #[test]
+    fn refreshes_the_archive_daily_or_hourly_when_it_is_behind() {
+        let hours = |h: u64| Some(Duration::from_secs(h * 60 * 60));
+        assert!(archive_refresh_due(None, false));
+        assert!(!archive_refresh_due(hours(23), false));
+        assert!(archive_refresh_due(hours(24), false));
+        assert!(!archive_refresh_due(Some(Duration::from_secs(59 * 60)), true));
+        assert!(archive_refresh_due(hours(1), true));
     }
 }
