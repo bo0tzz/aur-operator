@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0](https://github.com/bo0tzz/aur-operator/compare/v0.2.0...v0.3.0) (2026-12-25)
+
+
+### Features
+
+* **controller:** builds take their job count from the CPU limit, and new profile resources restart the tries ([#46](https://github.com/bo0tzz/aur-operator/issues/46)) ([d8161ce](https://github.com/bo0tzz/aur-operator/commit/d8161ced2b41c0f92a24e3297fb58ea3cfdb2a4a))
+* **controller:** resolve from the AUR metadata archive and keep the RPC under its rate limit ([#44](https://github.com/bo0tzz/aur-operator/issues/44)) ([79a04f4](https://github.com/bo0tzz/aur-operator/commit/79a04f4d78e0d924668df862843ce11218b43620))
+
 ## [0.2.0](https://github.com/bo0tzz/aur-operator/compare/v0.1.1...v0.2.0) (2026-12-24)
 
 
