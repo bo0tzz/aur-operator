@@ -519,14 +519,14 @@ Rules for the controller:
     state directory, with its ETag. A new controller process asks whether it
     is still current, which costs a 304. After that the controller fetches it
     again once a day, or after an hour when the RPC had a name the copy
-    lacks. A failed download keeps the copy. The download isn't an RPC
+    lacks. A download that fails or isn't an archive keeps the copy. The download isn't an RPC
     request: aurweb counts requests in its RPC handler only, and the AUR
     serves the archive to an address whose RPC requests it answers with 429.
     The parsed archive takes about 100MB, so it is in memory only during a
     planning round. The binary uses jemalloc, which gives that memory back
     to the system within a minute; glibc's allocator keeps about 70MB of it.
   - **The RPC is asked two things.** Once per round, about the AUR bases
-    already planned, in one `info` request: their `LastModified` changes on
+    already planned, in one `info` request per 500 bases: their `LastModified` changes on
     every push, and the archive's can be a day old. And about names the
     archive lacks, e.g. a package published since the copy was made. A name
     the RPC doesn't have either isn't asked about again for 6 hours.
@@ -537,7 +537,9 @@ Rules for the controller:
     is in memory, so a new leader learns it from its first 429. After any
     other RPC failure the rest of the round doesn't ask it again.
   - **A round without the RPC still plans.** It resolves from the archive.
-    A name the archive lacks counts as not found for that round. Without the
+    A name the archive lacks counts as not found for that round. When that
+    would make a wanted Package unwanted (one planned from the RPC's answer
+    in an earlier round), the profile stays as it is. Without the
     archive too (no copy, and the download fails), the RPC answers everything
     as before, and a round with neither fails.
   - The controller reads a base's HEAD again (`git ls-remote`) only when its

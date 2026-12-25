@@ -134,15 +134,14 @@ impl Archive {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
 pub enum Fetched {
-    Downloaded,
+    Downloaded(Archive),
     /// The copy in the directory is still what the AUR serves.
     NotModified,
 }
 
-/// Brings the copy in `dir` up to date with `url`. A failed download leaves
-/// the copy as it was.
+/// Brings the copy in `dir` up to date with `url`. A failed download, or one
+/// that isn't an archive, leaves the copy as it was.
 pub async fn fetch(http: &reqwest::Client, url: &str, dir: &Path) -> anyhow::Result<Fetched> {
     tokio::fs::create_dir_all(dir)
         .await
@@ -174,13 +173,24 @@ pub async fn fetch(http: &reqwest::Client, url: &str, dir: &Path) -> anyhow::Res
     }
     out.flush().await?;
     drop(out);
+    let archive = std::fs::File::open(&partial)
+        .map_err(anyhow::Error::from)
+        .and_then(Archive::read)
+        .context("the download isn't a metadata archive");
+    let archive = match archive {
+        Ok(archive) => archive,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&partial).await;
+            return Err(e);
+        }
+    };
     // No ETag on disk while it could describe another file than the one there.
     let _ = tokio::fs::remove_file(&etag_file).await;
     tokio::fs::rename(&partial, &file).await?;
     if let Some(etag) = etag {
         tokio::fs::write(&etag_file, etag).await?;
     }
-    Ok(Fetched::Downloaded)
+    Ok(Fetched::Downloaded(archive))
 }
 
 /// Removes the copy in `dir`, so the next fetch downloads it again.
@@ -225,6 +235,10 @@ pub mod tests {
 
         pub fn set(&self, pkgs: &[serde_json::Value]) {
             *self.body.lock().unwrap() = gzip(pkgs);
+        }
+
+        pub fn set_body(&self, body: &[u8]) {
+            *self.body.lock().unwrap() = body.to_vec();
         }
 
         pub fn downloads(&self) -> usize {
@@ -335,26 +349,37 @@ pub mod tests {
         let dir = dir.path().join("archive");
         assert!(Archive::open(&dir).unwrap().is_none());
 
-        assert_eq!(fetch(&http, &url, &dir).await.unwrap(), Fetched::Downloaded);
+        let downloaded = |fetched| match fetched {
+            Fetched::Downloaded(archive) => Some(archive.len()),
+            Fetched::NotModified => None,
+        };
+        assert_eq!(downloaded(fetch(&http, &url, &dir).await.unwrap()), Some(1));
         assert_eq!(Archive::open(&dir).unwrap().unwrap().len(), 1);
 
-        assert_eq!(fetch(&http, &url, &dir).await.unwrap(), Fetched::NotModified);
+        assert_eq!(downloaded(fetch(&http, &url, &dir).await.unwrap()), None);
         assert_eq!((fake.downloads(), fake.not_modified()), (1, 1));
         assert_eq!(Archive::open(&dir).unwrap().unwrap().len(), 1);
 
         fake.set(&[pkg("one", &[]), pkg("two", &[])]);
-        assert_eq!(fetch(&http, &url, &dir).await.unwrap(), Fetched::Downloaded);
+        assert_eq!(downloaded(fetch(&http, &url, &dir).await.unwrap()), Some(2));
         assert_eq!(Archive::open(&dir).unwrap().unwrap().len(), 2);
+
+        // A download that isn't an archive keeps the copy and its ETag.
+        fake.set_body(b"<html>try again later</html>");
+        assert!(fetch(&http, &url, &dir).await.is_err());
+        assert_eq!(Archive::open(&dir).unwrap().unwrap().len(), 2);
+        fake.set(&[pkg("one", &[]), pkg("two", &[])]);
+        assert_eq!(downloaded(fetch(&http, &url, &dir).await.unwrap()), None);
 
         // A failed download keeps the copy.
         fake.fails.store(true, Ordering::SeqCst);
-        fetch(&http, &url, &dir).await.unwrap_err();
+        assert!(fetch(&http, &url, &dir).await.is_err());
         assert_eq!(Archive::open(&dir).unwrap().unwrap().len(), 2);
 
         // Without the file its ETag isn't sent, so the archive comes whole.
         fake.fails.store(false, Ordering::SeqCst);
         std::fs::remove_file(dir.join(FILE)).unwrap();
-        assert_eq!(fetch(&http, &url, &dir).await.unwrap(), Fetched::Downloaded);
-        assert_eq!(fake.downloads(), 3);
+        assert_eq!(downloaded(fetch(&http, &url, &dir).await.unwrap()), Some(2));
+        assert_eq!(fake.downloads(), 4);
     }
 }

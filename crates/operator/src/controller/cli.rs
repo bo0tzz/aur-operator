@@ -67,7 +67,8 @@ pub struct ControllerArgs {
         default_value = "https://aur.archlinux.org/rpc/"
     )]
     aur_rpc_url: String,
-    /// The AUR's metadata archive, which dependencies are resolved from.
+    /// The AUR's metadata archive, which dependencies are resolved from. For another
+    /// AUR than the public one, set it together with the AUR's base and RPC URLs.
     #[arg(
         long,
         env = "CONTROLLER_AUR_ARCHIVE_URL",

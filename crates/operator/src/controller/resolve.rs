@@ -67,6 +67,9 @@ pub struct Resolved {
     pub official: BTreeSet<String>,
     /// Targets and dependencies found nowhere.
     pub missing: BTreeSet<String>,
+    /// Names this round that the archive lacks and the RPC couldn't be asked
+    /// about: they count as not found, but may exist.
+    pub unchecked: BTreeSet<String>,
 }
 
 type Job = Box<dyn FnOnce(&mut State) + Send>;
@@ -148,6 +151,8 @@ struct Memo {
     not_found: HashMap<String, Instant>,
     /// The RPC had a name the archive lacks.
     archive_behind: bool,
+    /// Names the archive lacks that the RPC gave no answer about this round.
+    unchecked: BTreeSet<String>,
 }
 
 impl Aur {
@@ -157,6 +162,7 @@ impl Aur {
         memo.answers.clear();
         memo.rpc_failed = false;
         memo.search_error = None;
+        memo.unchecked.clear();
         memo.not_found.retain(|_, at| at.elapsed() < NOT_FOUND_FOR);
     }
 
@@ -236,6 +242,8 @@ impl raur::Raur for Aur {
             // With an archive, what it lacks counts as not found for this round.
             Err(e) if self.archive.is_some() => {
                 tracing::debug!(names = ?unknown, "not in the archive, and the RPC gave no answer: {e:#}");
+                let mut memo = self.memo.lock().unwrap();
+                memo.unchecked.extend(unknown.iter().map(|n| (*n).to_owned()));
             }
             Err(e) => {
                 return Err(AurError(
@@ -253,14 +261,12 @@ impl raur::Raur for Aur {
     ) -> Result<Vec<raur::Package>, AurError> {
         let query = query.as_ref();
         if let (Some(archive), raur::SearchBy::Provides) = (&self.archive, strategy) {
-            let mut found = archive.providers(query);
             let memo = self.memo.lock().unwrap();
-            for pkg in memo.answers.values() {
-                let provides = pkg.name == query || pkg.provides.iter().any(|p| dep_name(p) == query);
-                if provides && !found.iter().any(|f| f.name == pkg.name) {
-                    found.push(pkg.clone());
-                }
-            }
+            let mut found = archive.providers(query);
+            found.retain(|pkg| !memo.answers.contains_key(&pkg.name));
+            let provides =
+                |pkg: &&raur::Package| pkg.name == query || pkg.provides.iter().any(|p| dep_name(p) == query);
+            found.extend(memo.answers.values().filter(provides).cloned());
             return Ok(found);
         }
         let failed = self.memo.lock().unwrap().rpc_failed;
@@ -382,20 +388,17 @@ impl Resolver {
 impl State {
     fn begin_round(&mut self, own: &[String]) {
         self.aur.archive = None;
-        self.refresh_archive();
-        self.aur.archive = match Archive::open(&self.archive_dir) {
-            Ok(archive) => {
-                let packages = archive.as_ref().map(Archive::len);
-                tracing::debug!(packages, "read the copy of the AUR's metadata archive");
-                archive
-            }
-            Err(e) => {
+        self.aur.archive = match self.refresh_archive() {
+            Some(downloaded) => Some(downloaded),
+            None => Archive::open(&self.archive_dir).unwrap_or_else(|e| {
                 tracing::warn!("the copy of the AUR's metadata archive is unusable, dropping it: {e:#}");
                 archive::discard(&self.archive_dir);
                 self.archive_checked = None;
                 None
-            }
+            }),
         };
+        let packages = self.aur.archive.as_ref().map(Archive::len);
+        tracing::debug!(packages, "read the AUR's metadata archive");
         self.aur.begin_round();
         self.in_round = true;
         if own.is_empty() {
@@ -421,27 +424,34 @@ impl State {
         self.in_round = false;
     }
 
-    fn refresh_archive(&mut self) {
+    /// Asks the AUR for a newer archive when the copy is due for it. The
+    /// archive when one was downloaded: the copy on disk is then the same.
+    fn refresh_archive(&mut self) -> Option<Archive> {
         let behind = self.aur.memo.lock().unwrap().archive_behind;
         if !archive_refresh_due(self.archive_checked.map(|at| at.elapsed()), behind) {
-            return;
+            return None;
         }
         let fetched = self
             .rt
             .block_on(archive::fetch(&self.http, &self.aur_archive_url, &self.archive_dir));
-        match fetched {
-            Ok(fetched) => {
-                self.metrics.archive_fetch(match fetched {
-                    Fetched::Downloaded => "downloaded",
-                    Fetched::NotModified => "not_modified",
-                });
-                tracing::debug!(?fetched, "checked the AUR's metadata archive");
-                self.archive_checked = Some(Instant::now());
-                self.aur.memo.lock().unwrap().archive_behind = false;
-            }
+        let fetched = match fetched {
+            Ok(fetched) => fetched,
             Err(e) => {
                 self.metrics.archive_fetch("error");
                 tracing::warn!("fetching the AUR's metadata archive failed: {e:#}");
+                return None;
+            }
+        };
+        self.archive_checked = Some(Instant::now());
+        self.aur.memo.lock().unwrap().archive_behind = false;
+        match fetched {
+            Fetched::Downloaded(archive) => {
+                self.metrics.archive_fetch("downloaded");
+                Some(archive)
+            }
+            Fetched::NotModified => {
+                self.metrics.archive_fetch("not_modified");
+                None
             }
         }
     }
@@ -604,6 +614,7 @@ impl State {
         }
         // A missing target is reported by name; drop the ones found after all.
         out.missing.retain(|m| !out.targets.contains_key(m));
+        out.unchecked = raur.memo.lock().unwrap().unchecked.clone();
         Ok(out)
     }
 }
@@ -823,6 +834,7 @@ mod tests {
         let resolved = r.resolve(Arch::X86_64, targets.clone(), vec![], vec![]).await.unwrap();
         assert_eq!(pkgbases(&resolved), ["foo-app", "libfoo-git", "newlib"]);
         assert_eq!(resolved.missing, ["nowhere".to_owned()].into());
+        assert!(resolved.unchecked.is_empty(), "{resolved:#?}");
         let newlib = resolved.bases.iter().find(|b| b.pkgbase == "newlib").unwrap();
         assert_eq!(newlib.last_modified, Some(1_700_000_000));
         // One request for the target and one for the dependencies; the
@@ -879,6 +891,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_provides_search_goes_by_what_the_rpc_said_this_round() {
+        let libfoo_git = aur_pkg("libfoo-git", "r5-1", &["glibc"], &[]);
+        let libbar_git = aur_pkg("libbar-git", "r5-1", &["glibc"], &[]);
+        let bench = Bench::new(
+            &[
+                aur_pkg("foo-app", "1.0-1", &["libfoo", "libbar>=2"], &[]),
+                with_provides(libfoo_git.clone(), &["libfoo"]),
+                with_provides(libbar_git.clone(), &["libbar=1"]),
+            ],
+            FakeRpc {
+                // Since the archive was made, one stopped providing libfoo
+                // and the other went on to libbar 2.
+                pkgs: vec![libfoo_git, with_provides(libbar_git, &["libbar=2"])],
+                ..Default::default()
+            },
+        )
+        .await;
+        let (r, _) = bench.resolver();
+        r.begin_round(strings(&["libfoo-git", "libbar-git"])).await.unwrap();
+        let resolved = r
+            .resolve(Arch::X86_64, strings(&["foo-app"]), vec![], vec![])
+            .await
+            .unwrap();
+        assert_eq!(pkgbases(&resolved), ["foo-app", "libbar-git"]);
+        assert_eq!(resolved.missing, ["libfoo".to_owned()].into());
+        r.end_round().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_round_while_the_rpc_is_rate_limited_plans_from_the_archive() {
         let bench = Bench::new(
             &[
@@ -904,6 +945,7 @@ mod tests {
                 "{resolved:#?}"
             );
             assert_eq!(resolved.missing, ["newpkg".to_owned()].into());
+            assert_eq!(resolved.unchecked, ["newpkg".to_owned()].into());
             r.end_round().await.unwrap();
         }
         // The 429 of the first round's request is the only one sent.

@@ -307,6 +307,7 @@ impl Planner {
             .resolve(arch, targets.into_iter().collect(), Vec::new(), scanned.to_vec())
             .await?;
         let target_map = resolved.targets.clone();
+        let mut unchecked = resolved.unchecked.clone();
         let mut planned: BTreeMap<String, Planned> = BTreeMap::new();
         let mut new_bases = resolved.bases.clone();
         let mut official = BTreeSet::new();
@@ -349,6 +350,7 @@ impl Planner {
                 .resolver
                 .resolve(arch, Vec::new(), to_resolve, scanned.to_vec())
                 .await?;
+            unchecked.extend(more.unchecked);
             new_bases = more
                 .bases
                 .into_iter()
@@ -392,6 +394,25 @@ impl Planner {
                 kind: WantedByKind::Operator,
                 name: REPORTER.to_owned(),
             });
+        }
+
+        // A name the AUR couldn't be asked about counts as not found. A Package
+        // planned from such a name before must not become unwanted over that.
+        if !unchecked.is_empty() {
+            let dropped: Vec<&str> = existing
+                .iter()
+                .filter(|(_, e)| e.status.as_ref().is_some_and(|s| !s.wanted_by.is_empty()))
+                .filter(|(pkgbase, e)| {
+                    let planned = planned.contains_key(*pkgbase) && wanted.get(*pkgbase).is_some_and(|w| !w.is_empty());
+                    !planned && !kept.contains(&e.name_any())
+                })
+                .map(|(pkgbase, _)| pkgbase.as_str())
+                .collect();
+            anyhow::ensure!(
+                dropped.is_empty(),
+                "the AUR couldn't be asked about {unchecked:?}, and without them {dropped:?} would be unwanted; \
+                 leaving the profile as it is"
+            );
         }
 
         let mut names = BTreeSet::new();
