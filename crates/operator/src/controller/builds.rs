@@ -70,6 +70,22 @@ fn pod_failure(pod: &Pod) -> Option<String> {
     Some(out)
 }
 
+/// Is a failed Job's pod still without its container's exit? The Job and Pod
+/// watches are independent, so the Job's failure can arrive first, and the
+/// exit holds the reason for it.
+pub fn exit_not_seen(job: Option<&Job>, pods: &[&Pod]) -> bool {
+    let exited = |p: &Pod| {
+        p.status
+            .as_ref()
+            .and_then(|s| s.container_statuses.as_ref())
+            .is_some_and(|c| {
+                c.iter()
+                    .any(|s| s.state.as_ref().is_some_and(|s| s.terminated.is_some()))
+            })
+    };
+    job.is_some_and(|j| condition(j, "Failed").is_some()) && !newest_pod(pods).is_some_and(exited)
+}
+
 /// The message for a build whose container was killed for lack of memory,
 /// going by the container's terminated reason: the kill can leave any exit
 /// code. A container with no memory limit is killed when its node runs out.
@@ -443,6 +459,18 @@ mod tests {
         let other = pod(true, Some((137, "Killed")));
         let s = observe(&build, Some(&j), &[&other], ts(NOW)).status.unwrap();
         assert_eq!(s.failure_reason, "");
+    }
+
+    #[test]
+    fn a_failed_job_seen_before_its_pods_exit_needs_the_pods_read_again() {
+        let failed = job(&[("Failed", "BackoffLimitExceeded")], None);
+        let running = pod(true, None);
+        let exited = pod(true, Some((137, "")));
+        assert!(exit_not_seen(Some(&failed), &[&running]));
+        assert!(exit_not_seen(Some(&failed), &[]));
+        assert!(!exit_not_seen(Some(&failed), &[&exited]));
+        assert!(!exit_not_seen(Some(&job(&[], None)), &[&running]));
+        assert!(!exit_not_seen(None, &[]));
     }
 
     #[test]

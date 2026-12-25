@@ -257,9 +257,11 @@ spec:
   timeout: 3h                 # the Job's activeDeadlineSeconds
 ```
 
-**The CPU limit sets the job count.** A build runs as many parallel jobs as
-its container's CPU limit, rounded up to whole CPUs: `limits.cpu: "4"` means
-`make -j4`. Memory use grows with the job count, at very roughly 2Gi per job
+**The CPU limit sets the default job count.** By default a build runs as
+many parallel jobs as its container's CPU limit, rounded up to whole CPUs:
+`limits.cpu: "4"` means `make -j4`. It is a default the build tools read
+from the environment, so a PKGBUILD that passes its own count
+(`make -j$(nproc)`) still gets that one. Memory use grows with the job count, at very roughly 2Gi per job
 for C++ and Rust, so size the memory limit along with the CPU limit. Without
 a CPU limit the count is the node's allocatable CPUs, however little CPU the
 build requests. A profile's `makepkgConf` can still set `MAKEFLAGS` itself.
@@ -639,7 +641,9 @@ sets `failureReason: OOMKilled` and a message that names the memory limit,
 e.g. `the build ran out of memory at its 8Gi limit; raise the profile's
 memory limit`. It goes by the reason, not the exit code. A container with no
 memory limit is killed when its node runs out of memory; that gets the same
-reason, and a message that says so. The build's log is lost with the
+reason, and a message that says so. The Job can show as failed before the
+controller's pod watch has the container's exit, so the controller then
+reads the Job's pods from the API server before it records the failure. The build's log is lost with the
 container, since the builder uploads it at the end.
 
 The build's Job gets the resources in the build's
@@ -734,7 +738,9 @@ The builder passes the job count to makepkg in its environment, as
 `MAKEFLAGS=-j{N}`, `NINJAFLAGS=-j{N}` (for PKGBUILDs that call
 `ninja $NINJAFLAGS`), `CARGO_BUILD_JOBS={N}` and
 `CMAKE_BUILD_PARALLEL_LEVEL={N}`. makepkg reads `makepkg.conf` after its
-environment, so a `MAKEFLAGS` in the profile's `makepkgConf` wins. A bare
+environment, so a `MAKEFLAGS` in the profile's `makepkgConf` wins. These
+are defaults: a count on a tool's command line in the PKGBUILD
+(`make -j$(nproc)`, `cargo build -j8`) overrides them. A bare
 `ninja` or `meson compile` takes no count from the environment and still
 starts a job per CPU of the node. The CPU limit throttles those, but their
 memory use follows the node's CPU count, not the limit.
