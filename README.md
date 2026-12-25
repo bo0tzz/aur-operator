@@ -52,12 +52,13 @@ the `aur-operator` namespace with network policies.
 
 ### Upgrade
 
-`helm upgrade` does not update CRDs. Apply the new version's CRDs first, then
-upgrade the chart:
+`helm upgrade` does not update CRDs. Apply the CRDs of the version you upgrade to
+first, then upgrade the chart. `--force-conflicts` is needed because Helm owns
+the fields that change:
 
 ```sh
-helm show crds oci://ghcr.io/bo0tzz/charts/aur-operator --version <version> \
-  | kubectl apply --server-side -f -
+helm show crds oci://ghcr.io/bo0tzz/charts/aur-operator --version "$VERSION" \
+  | kubectl apply --server-side --force-conflicts -f -
 ```
 
 Flux does this for you if the HelmRelease sets `upgrade.crds: CreateReplace`.
