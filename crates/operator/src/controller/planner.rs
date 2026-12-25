@@ -855,7 +855,8 @@ fn same_set_status(a: &PackageSetStatus, b: &PackageSetStatus) -> bool {
 }
 
 /// The wanted Packages this plan leaves out that build a name the AUR couldn't
-/// be asked about: the name may exist, so they stay as they are.
+/// be asked about: the name may exist, so they stay as they are, and so do the
+/// Packages they depend on.
 fn held_for_unchecked(
     existing: &HashMap<String, &Package>,
     unchecked: &BTreeSet<String>,
@@ -864,7 +865,7 @@ fn held_for_unchecked(
     if unchecked.is_empty() {
         return BTreeSet::new();
     }
-    existing
+    let mut todo: Vec<String> = existing
         .iter()
         .filter(|(pkgbase, _)| !planned(pkgbase))
         .filter(|(pkgbase, p)| {
@@ -874,7 +875,17 @@ fn held_for_unchecked(
             unchecked.contains(*pkgbase) || status.pkgnames.iter().any(|n| unchecked.contains(n))
         })
         .map(|(_, p)| p.name_any())
-        .collect()
+        .collect();
+    let by_name: HashMap<String, &Package> = existing.values().map(|p| (p.name_any(), *p)).collect();
+    let mut held = BTreeSet::new();
+    while let Some(name) = todo.pop() {
+        if !held.insert(name.clone()) {
+            continue;
+        }
+        let deps = by_name.get(&name).and_then(|p| p.status.as_ref()).map(|s| &s.depends_on);
+        todo.extend(deps.into_iter().flatten().map(|d| d.package.clone()));
+    }
+    held
 }
 
 /// A stand-in `.SRCINFO` for a Package planned from a PKGBUILD whose
@@ -960,21 +971,35 @@ mod tests {
         split.status.as_mut().unwrap().pkgnames = vec!["split-qt".into(), "split-gtk".into()];
         let mut unwanted = package("riff-bin", Some(state("a", "1-1")), None);
         unwanted.status.as_mut().unwrap().wanted_by.clear();
+        let depending = |pkgbase: &str, deps: &[&str]| {
+            let mut p = package(pkgbase, Some(state("a", "1-1")), None);
+            p.status.as_mut().unwrap().depends_on = deps
+                .iter()
+                .map(|d| aur_operator_api::crd::Dependency {
+                    package: format!("p.{d}"),
+                    requirement: (*d).to_owned(),
+                })
+                .collect();
+            p
+        };
         let packages = [
-            package("electron45", Some(state("a", "1-1")), None),
+            depending("electron45", &["libnode"]),
+            depending("libnode", &["libuv-git"]),
+            package("libuv-git", Some(state("a", "1-1")), None),
             split,
             unwanted,
             package("lib32-ncurses-git", Some(state("a", "1-1")), None),
             package("mesa-git", Some(state("a", "1-1")), None),
         ];
         let existing: HashMap<String, &Package> = packages.iter().map(|p| (p.spec.pkgbase.clone(), p)).collect();
-        let unchecked: BTreeSet<String> = ["electron45", "split-gtk", "riff-bin", "X-ABI-XINPUT_VERSION"]
+        let unchecked: BTreeSet<String> = ["electron45", "split-gtk", "riff-bin", "mesa-git", "X-ABI-XINPUT_VERSION"]
             .into_iter()
             .map(String::from)
             .collect();
 
         let held = held_for_unchecked(&existing, &unchecked, |b| b == "mesa-git");
-        assert_eq!(held, ["p.electron45".to_owned(), "p.split".to_owned()].into());
+        let expected = ["p.electron45", "p.libnode", "p.libuv-git", "p.split"];
+        assert_eq!(held, expected.into_iter().map(String::from).collect());
         assert!(held_for_unchecked(&existing, &BTreeSet::new(), |_| false).is_empty());
     }
 
