@@ -531,8 +531,8 @@ Rules for the controller:
     resolution needs no RPC searches. The copy is a cache in the controller's
     state directory, with its ETag. A new controller process asks whether it
     is still current, which costs a 304. After that the controller fetches it
-    again once a day, or after an hour when the RPC had a name the copy
-    lacks. A download that fails or isn't an archive keeps the copy. The download isn't an RPC
+    again once a day, or after an hour when the copy lacks a name that the
+    RPC had or couldn't be asked about. A download that fails or isn't an archive keeps the copy. The download isn't an RPC
     request: aurweb counts requests in its RPC handler only, and the AUR
     serves the archive to an address whose RPC requests it answers with 429.
     The parsed archive takes about 100MB, so it is in memory only during a
@@ -550,9 +550,10 @@ Rules for the controller:
     is in memory, so a new leader learns it from its first 429. After any
     other RPC failure the rest of the round doesn't ask it again.
   - **A round without the RPC still plans.** It resolves from the archive.
-    A name the archive lacks counts as not found for that round. When that
-    would make a wanted Package unwanted (one planned from the RPC's answer
-    in an earlier round), the profile stays as it is. Without the
+    A name the archive lacks counts as not found for that round. A wanted
+    Package that builds such a name (one planned from the RPC's answer in an
+    earlier round) stays as it is, with the Packages it depends on; the rest
+    of the profile is planned as usual. Without the
     archive too (no copy, and the download fails), the RPC answers everything
     as before, and a round with neither fails. A controller pointed at
     another RPC endpoint (`CONTROLLER_AUR_RPC_URL`) reads an archive only
