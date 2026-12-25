@@ -882,7 +882,10 @@ fn held_for_unchecked(
         if !held.insert(name.clone()) {
             continue;
         }
-        let deps = by_name.get(&name).and_then(|p| p.status.as_ref()).map(|s| &s.depends_on);
+        let deps = by_name
+            .get(&name)
+            .and_then(|p| p.status.as_ref())
+            .map(|s| &s.depends_on);
         todo.extend(deps.into_iter().flatten().map(|d| d.package.clone()));
     }
     held
@@ -992,10 +995,16 @@ mod tests {
             package("mesa-git", Some(state("a", "1-1")), None),
         ];
         let existing: HashMap<String, &Package> = packages.iter().map(|p| (p.spec.pkgbase.clone(), p)).collect();
-        let unchecked: BTreeSet<String> = ["electron45", "split-gtk", "riff-bin", "mesa-git", "X-ABI-XINPUT_VERSION"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let unchecked: BTreeSet<String> = [
+            "electron45",
+            "split-gtk",
+            "riff-bin",
+            "mesa-git",
+            "X-ABI-XINPUT_VERSION",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
 
         let held = held_for_unchecked(&existing, &unchecked, |b| b == "mesa-git");
         let expected = ["p.electron45", "p.libnode", "p.libuv-git", "p.split"];
