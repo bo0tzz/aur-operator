@@ -91,10 +91,17 @@ pub struct PackageBuildStatus {
     pub log_url: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
+    /// Why a `Failed` build failed, when the cause changes what happens next:
+    /// `OOMKilled` for a build that ran out of memory. Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub failure_reason: String,
     /// `PodScheduled`, mirrored from the build pod with [`pod_scheduled_condition`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<Condition>,
 }
+
+/// `status.failureReason` of a build whose container was killed for lack of memory.
+pub const FAILURE_OOM_KILLED: &str = "OOMKilled";
 
 /// The build pod's `PodScheduled` condition as a `PackageBuild` condition.
 ///

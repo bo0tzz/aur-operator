@@ -251,9 +251,19 @@ spec:
     feature.node.kubernetes.io/cpu-cpuid.AVX512F: "true"
   tolerations: []
   priorityClassName: ""
-  resources: {}
+  resources:                  # for the build container
+    requests: {cpu: "1", memory: 8Gi}
+    limits: {cpu: "4", memory: 8Gi}   # the CPU limit is also the build's job count
   timeout: 3h                 # the Job's activeDeadlineSeconds
 ```
+
+**The CPU limit sets the job count.** A build runs as many parallel jobs as
+its container's CPU limit, rounded up to whole CPUs: `limits.cpu: "4"` means
+`make -j4`. Memory use grows with the job count, at very roughly 2Gi per job
+for C++ and Rust, so size the memory limit along with the CPU limit. Without
+a CPU limit the count is the node's allocatable CPUs, however little CPU the
+build requests. A profile's `makepkgConf` can still set `MAKEFLAGS` itself.
+See [Inputs](#inputs) for what the builder sets.
 
 **Builds run natively, with no cross-building.** makepkg has no cross-compile
 mode. Arch Linux itself is x86_64 only, and ARM is the separate Arch Linux ARM
@@ -539,6 +549,17 @@ Rules for the controller:
   Each PackageBuild carries its try number in the annotation
   `aur-operator.bo0tzz.me/attempt`; retention keeps the newest failed build,
   so the count survives.
+- A build killed for lack of memory is not retried: with the same resources
+  it would run out again, after hours of a build slot. The Package's
+  `BuildFailed` condition gets the reason `OOMKilled` (the others are
+  `Retrying` and `RetriesExhausted`), and the Package waits like one that
+  used up its tries.
+- Changing the profile's `resources` also ends that wait, for `OOMKilled` and
+  for `RetriesExhausted`: the next build is try 1 again, at once. Each
+  PackageBuild records the resources it was created with in the annotation
+  `aur-operator.bo0tzz.me/resources`, and a failed build holds its Package
+  back only while the profile's resources equal them. A failed build without
+  the annotation (from before v0.3.0) doesn't hold it back either.
 - **Who writes what.** The controller applies `Package.spec` (without
   `review`) with server-side apply. Status is shared: the controller writes
   `wantedBy`, `unwantedSince`, `pkgnames`, `dependsOn`, `upstream`, `aur`,
@@ -600,6 +621,7 @@ status:
   artifacts: []               # set by the publisher; same shape as Package.status.published.artifacts
   logURL: /api/v1/builds/znver4.paru.7/log
   message: ""
+  failureReason: ""           # OOMKilled when the build ran out of memory, else unset
   conditions: []              # PodScheduled, mirrored from the build pod
 ```
 
@@ -611,6 +633,19 @@ disappears, or when the Job completes and the publisher hasn't recorded
 `finish` a minute later. A Job the API server refuses (admission,
 validation) fails the build with the server's message. One refused for a full
 quota is retried without spending a try.
+
+When the build container's terminated reason is `OOMKilled`, the controller
+sets `failureReason: OOMKilled` and a message that names the memory limit,
+e.g. `the build ran out of memory at its 8Gi limit; raise the profile's
+memory limit`. It goes by the reason, not the exit code. A container with no
+memory limit is killed when its node runs out of memory; that gets the same
+reason, and a message that says so. The build's log is lost with the
+container, since the builder uploads it at the end.
+
+The build's Job gets the resources in the build's
+`aur-operator.bo0tzz.me/resources` annotation, so the record is what the
+build ran with even when the profile changed while the build waited for its
+Job.
 
 ### The Job
 
@@ -659,7 +694,10 @@ writes `aur-operator-profile-{profile}` for each BuildProfile: `pacman.conf`
 `makepkgConf`). The publisher writes `aur-operator-repo-key` with the repo's
 public key as `key.asc`, mounted as `/config/keys/aur-operator.asc`.
 `BUILD_UPLOAD_URL` is `{publisher}/api/v1/builds/{build}`, where
-`{publisher}` is the publisher's in-cluster URL. With a cache PVC set, the
+`{publisher}` is the publisher's in-cluster URL. `BUILD_JOBS` comes from the
+downward API: the build container's `limits.cpu` with divisor 1, which
+rounds up to whole CPUs. For a container without a CPU limit, Kubernetes
+gives the node's allocatable CPUs. With a cache PVC set, the
 Job mounts its `srcdest/{pkgbase}` and `ccache/{profile}/{pkgbase}`
 subPaths. The Job's name is the build's, or a prefix of it with a hash when
 the name is longer than a label value (63 characters).
@@ -684,12 +722,22 @@ podman run --env-file build.env -v ./config:/config:ro ghcr.io/bo0tzz/aur-operat
 | `BUILD_SOURCE_PATH` | no | directory in the repo holding the PKGBUILD (default: root) |
 | `BUILD_UPLOAD_URL` | no | per-build publisher URL, e.g. `https://publisher/api/v1/builds/znver4.paru.7`. Unset: leave the artifacts in `/out` and don't upload |
 | `BUILD_UPLOAD_TOKEN_FILE` | with upload | file holding the upload token, readable by root only (so the pod sets no `fsGroup`). The builder refuses to start if the build user can read it. In the cluster this is a projected service account token (see [Auth](#auth)), re-read before each request because kubelet rotates it |
+| `BUILD_JOBS` | no | how many parallel jobs the build runs; in the cluster, the container's CPU limit. Unset or not a positive number: the number of CPUs |
 | `/config/pacman.conf` | in the cluster | pacman config. Without it (a local run) the image's default is used, with only the official repos. It lists the aur-operator repo for this profile, so AUR dependencies install as normal repo packages. The repo's key is trusted through `/config/keys/` |
 | `/config/keys/*.asc` | no | public keys to add and locally sign in the build pod's keyring |
 | `/config/makepkg.conf` | no | appended to the image's default `makepkg.conf` (the profile's `makepkgConf`) |
 | `/cache/srcdest` | no | if mounted, used as `SRCDEST`. The controller mounts only this pkgbase's directory |
 | `/cache/ccache` | no | if mounted, ccache/sccache directory, and `ccache` is enabled in `BUILDENV`. The controller mounts only this pkgbase's and profile's directory |
 | `/out` | no | artifacts are also written here, for local runs |
+
+The builder passes the job count to makepkg in its environment, as
+`MAKEFLAGS=-j{N}`, `NINJAFLAGS=-j{N}` (for PKGBUILDs that call
+`ninja $NINJAFLAGS`), `CARGO_BUILD_JOBS={N}` and
+`CMAKE_BUILD_PARALLEL_LEVEL={N}`. makepkg reads `makepkg.conf` after its
+environment, so a `MAKEFLAGS` in the profile's `makepkgConf` wins. A bare
+`ninja` or `meson compile` takes no count from the environment and still
+starts a job per CPU of the node. The CPU limit throttles those, but their
+memory use follows the node's CPU count, not the limit.
 
 ### What it does
 
