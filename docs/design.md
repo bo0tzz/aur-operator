@@ -541,7 +541,9 @@ Rules for the controller:
     would make a wanted Package unwanted (one planned from the RPC's answer
     in an earlier round), the profile stays as it is. Without the
     archive too (no copy, and the download fails), the RPC answers everything
-    as before, and a round with neither fails.
+    as before, and a round with neither fails. A controller pointed at
+    another RPC endpoint (`CONTROLLER_AUR_RPC_URL`) reads an archive only
+    when `CONTROLLER_AUR_ARCHIVE_URL` names one.
   - The controller reads a base's HEAD again (`git ls-remote`) only when its
     `LastModified` changed or the last read is a day old. In a round where
     the RPC didn't give `LastModified`, only the age counts. The controller

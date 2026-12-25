@@ -21,6 +21,9 @@ fn parse_secs(s: &str) -> Result<Duration, std::num::ParseIntError> {
     s.parse().map(Duration::from_secs)
 }
 
+const PUBLIC_RPC: &str = "https://aur.archlinux.org/rpc/";
+const PUBLIC_ARCHIVE: &str = "https://aur.archlinux.org/packages-meta-ext-v1.json.gz";
+
 #[derive(clap::Args)]
 pub struct ControllerArgs {
     /// Address intake listens on, for the hosts' reports.
@@ -64,17 +67,13 @@ pub struct ControllerArgs {
     #[arg(
         long,
         env = "CONTROLLER_AUR_RPC_URL",
-        default_value = "https://aur.archlinux.org/rpc/"
+        default_value = PUBLIC_RPC
     )]
     aur_rpc_url: String,
-    /// The AUR's metadata archive, which dependencies are resolved from. For another
-    /// AUR than the public one, set it together with the AUR's base and RPC URLs.
-    #[arg(
-        long,
-        env = "CONTROLLER_AUR_ARCHIVE_URL",
-        default_value = "https://aur.archlinux.org/packages-meta-ext-v1.json.gz"
-    )]
-    aur_archive_url: String,
+    /// The AUR's metadata archive, which dependencies are resolved from. Unset: the public
+    /// AUR's with its RPC endpoint, and none with another, which then answers everything.
+    #[arg(long, env = "CONTROLLER_AUR_ARCHIVE_URL")]
+    aur_archive_url: Option<String>,
     /// The mirror the official sync databases come from, with `$repo` and `$arch`.
     /// It must serve `core` and `extra`, and `multilib` for x86_64.
     #[arg(
@@ -116,12 +115,15 @@ pub async fn run(args: ControllerArgs) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("creating {}", scratch.display()))?;
     let metrics = Metrics::default();
+    let aur_archive_url = args
+        .aur_archive_url
+        .or_else(|| (args.aur_rpc_url == PUBLIC_RPC).then(|| PUBLIC_ARCHIVE.to_owned()));
     let resolver = Resolver::start(
         ResolverConfig {
             db_root: args.state_dir.join("sync"),
             mirror: args.mirror,
             aur_rpc_url: args.aur_rpc_url,
-            aur_archive_url: args.aur_archive_url,
+            aur_archive_url,
             archive_dir: args.state_dir.join("aur-archive"),
             rpc_spacing: aur::SPACING,
         },

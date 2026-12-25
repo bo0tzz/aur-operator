@@ -67,8 +67,8 @@ pub struct Resolved {
     pub official: BTreeSet<String>,
     /// Targets and dependencies found nowhere.
     pub missing: BTreeSet<String>,
-    /// Names this round that the archive lacks and the RPC couldn't be asked
-    /// about: they count as not found, but may exist.
+    /// Names the archive lacks that the RPC couldn't be asked about in this
+    /// resolution: they count as not found, but may exist.
     pub unchecked: BTreeSet<String>,
 }
 
@@ -101,7 +101,8 @@ pub struct ResolverConfig {
     /// A pacman `Server` URL with `$repo` and `$arch`.
     pub mirror: String,
     pub aur_rpc_url: String,
-    pub aur_archive_url: String,
+    /// None: every question goes to the RPC.
+    pub aur_archive_url: Option<String>,
     /// Where the copy of the AUR's metadata archive is kept.
     pub archive_dir: PathBuf,
     /// The least time between two RPC requests.
@@ -111,7 +112,7 @@ pub struct ResolverConfig {
 struct State {
     db_root: PathBuf,
     mirror: String,
-    aur_archive_url: String,
+    aur_archive_url: Option<String>,
     archive_dir: PathBuf,
     /// When the AUR last served the archive or said the copy is current.
     archive_checked: Option<Instant>,
@@ -151,7 +152,8 @@ struct Memo {
     not_found: HashMap<String, Instant>,
     /// The RPC had a name the archive lacks.
     archive_behind: bool,
-    /// Names the archive lacks that the RPC gave no answer about this round.
+    /// Names the archive lacks that the RPC gave no answer about, in the
+    /// resolution that is running.
     unchecked: BTreeSet<String>,
 }
 
@@ -162,7 +164,6 @@ impl Aur {
         memo.answers.clear();
         memo.rpc_failed = false;
         memo.search_error = None;
-        memo.unchecked.clear();
         memo.not_found.retain(|_, at| at.elapsed() < NOT_FOUND_FOR);
     }
 
@@ -390,6 +391,7 @@ impl State {
         self.aur.archive = None;
         self.aur.archive = match self.refresh_archive() {
             Some(downloaded) => Some(downloaded),
+            None if self.aur_archive_url.is_none() => None,
             None => Archive::open(&self.archive_dir).unwrap_or_else(|e| {
                 tracing::warn!("the copy of the AUR's metadata archive is unusable, dropping it: {e:#}");
                 archive::discard(&self.archive_dir);
@@ -427,13 +429,12 @@ impl State {
     /// Asks the AUR for a newer archive when the copy is due for it. The
     /// archive when one was downloaded: the copy on disk is then the same.
     fn refresh_archive(&mut self) -> Option<Archive> {
+        let url = self.aur_archive_url.as_ref()?;
         let behind = self.aur.memo.lock().unwrap().archive_behind;
         if !archive_refresh_due(self.archive_checked.map(|at| at.elapsed()), behind) {
             return None;
         }
-        let fetched = self
-            .rt
-            .block_on(archive::fetch(&self.http, &self.aur_archive_url, &self.archive_dir));
+        let fetched = self.rt.block_on(archive::fetch(&self.http, url, &self.archive_dir));
         let fetched = match fetched {
             Ok(fetched) => fetched,
             Err(e) => {
@@ -523,6 +524,7 @@ impl State {
         let alpm = &self.handles[&arch].0;
         let raur = &self.aur;
         let rt = &self.rt;
+        raur.memo.lock().unwrap().unchecked.clear();
 
         let repos = || -> Vec<PkgbuildRepo<'_>> {
             sources
@@ -614,7 +616,7 @@ impl State {
         }
         // A missing target is reported by name; drop the ones found after all.
         out.missing.retain(|m| !out.targets.contains_key(m));
-        out.unchecked = raur.memo.lock().unwrap().unchecked.clone();
+        out.unchecked = std::mem::take(&mut raur.memo.lock().unwrap().unchecked);
         Ok(out)
     }
 }
@@ -660,6 +662,7 @@ mod tests {
         aur_url: String,
         mirror: tempfile::TempDir,
         state: tempfile::TempDir,
+        with_archive: bool,
     }
 
     impl Bench {
@@ -685,6 +688,7 @@ mod tests {
                 aur_url,
                 mirror,
                 state: tempfile::tempdir().unwrap(),
+                with_archive: true,
             }
         }
 
@@ -695,7 +699,9 @@ mod tests {
                 db_root: self.state.path().join("sync"),
                 mirror: format!("file://{}", self.mirror.path().display()),
                 aur_rpc_url: format!("{}/rpc/", self.aur_url),
-                aur_archive_url: format!("{}/packages-meta-ext-v1.json.gz", self.aur_url),
+                aur_archive_url: self
+                    .with_archive
+                    .then(|| format!("{}/packages-meta-ext-v1.json.gz", self.aur_url)),
                 archive_dir: self.state.path().join("aur-archive"),
                 rpc_spacing: Duration::ZERO,
             };
@@ -946,6 +952,12 @@ mod tests {
             );
             assert_eq!(resolved.missing, ["newpkg".to_owned()].into());
             assert_eq!(resolved.unchecked, ["newpkg".to_owned()].into());
+            // Another resolution, e.g. another profile's, has its own.
+            let other = r
+                .resolve(Arch::X86_64, strings(&["libfoo"]), vec![], vec![])
+                .await
+                .unwrap();
+            assert!(other.unchecked.is_empty(), "{other:#?}");
             r.end_round().await.unwrap();
         }
         // The 429 of the first round's request is the only one sent.
@@ -1036,6 +1048,27 @@ mod tests {
         assert_eq!(pkgbases(&resolved), ["foo-app"]);
         assert_eq!(resolved.missing, ["libfoo".to_owned()].into());
         r.end_round().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_an_archive_url_the_rpc_answers() {
+        let mut bench = Bench::new(
+            &[aur_pkg("foo-app", "9-1", &["glibc"], &[])],
+            FakeRpc {
+                pkgs: vec![aur_pkg("foo-app", "1.0-1", &["glibc", "libfoo"], &[])],
+                ..Default::default()
+            },
+        )
+        .await;
+        bench.with_archive = false;
+        let (r, metrics) = bench.resolver();
+        let resolved = r
+            .resolve(Arch::X86_64, strings(&["foo-app"]), vec![], vec![])
+            .await
+            .unwrap();
+        assert_eq!(resolved.missing, ["libfoo".to_owned()].into());
+        assert_eq!(bench.archive.downloads(), 0);
+        assert!(!metrics.encode().contains("aur_archive_fetches_total{"));
     }
 
     #[tokio::test]
