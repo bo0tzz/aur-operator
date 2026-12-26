@@ -71,14 +71,15 @@
           "uid": "${metrics}"
         },
         "query": {
-          "query": "label_values({__name__=~\"aur_operator_package_published_timestamp_seconds|aur_operator_package_failing\", namespace=\"$namespace\", package=\"$package\"}, profile)",
+          "query": "query_result(label_replace(label_replace(vector(1), \"package\", \"$package\", \"\", \"\"), \"profile\", \"$1\", \"package\", \"([^.]+)[.].*\"))",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
-        "definition": "label_values({__name__=~\"aur_operator_package_published_timestamp_seconds|aur_operator_package_failing\", namespace=\"$namespace\", package=\"$package\"}, profile)",
+        "definition": "query_result(label_replace(label_replace(vector(1), \"package\", \"$package\", \"\", \"\"), \"profile\", \"$1\", \"package\", \"([^.]+)[.].*\"))",
         "refresh": 2,
         "sort": 1,
         "current": {},
-        "hide": 2
+        "hide": 2,
+        "regex": "/profile=\"([^\"]+)\"/"
       },
       {
         "name": "jaeger",
