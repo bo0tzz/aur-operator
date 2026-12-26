@@ -580,6 +580,7 @@ impl State {
         // Reported names are exact pkgnames: don't swap one for a provider.
         let flags = Flags::new() & !Flags::TARGET_PROVIDES;
         let preferred: BTreeSet<String> = preferred.iter().chain(targets).cloned().collect();
+        let requested: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
 
         let mut out = Resolved::default();
         let mut seen = BTreeSet::new();
@@ -588,21 +589,21 @@ impl State {
                 out.missing.insert(m.dep.clone());
             }
             if targets_round {
-                for pkg in actions.install.iter().filter(|p| p.target) {
+                for pkg in actions.install.iter().filter(|p| requested.contains(p.pkg.name())) {
                     out.official.insert(pkg.pkg.name().to_owned());
                 }
             }
             for base in &actions.build {
                 let pkgbase = base.package_base().to_owned();
                 if targets_round {
-                    let names: Vec<(String, bool)> = match base {
-                        Base::Aur(b) => b.pkgs.iter().map(|p| (p.pkg.name.clone(), p.target)).collect(),
-                        Base::Pkgbuild(b) => b.pkgs.iter().map(|p| (p.pkg.pkgname.clone(), p.target)).collect(),
+                    let names: Vec<&str> = match base {
+                        Base::Aur(b) => b.pkgs.iter().map(|p| p.pkg.name.as_str()).collect(),
+                        Base::Pkgbuild(b) => b.pkgs.iter().map(|p| p.pkg.pkgname.as_str()).collect(),
                     };
-                    for (name, target) in names {
-                        if target {
-                            out.targets.insert(name, pkgbase.clone());
-                        }
+                    // aur-depends leaves `target` unset on a target that an
+                    // earlier target already pulled in as a provider.
+                    for name in names.into_iter().filter(|n| requested.contains(n)) {
+                        out.targets.insert(name.to_owned(), pkgbase.clone());
                     }
                 }
                 if !seen.insert(pkgbase.clone()) {
@@ -1004,6 +1005,40 @@ mod tests {
             assert_eq!(pkgbases(&resolved), ["server-patched"]);
             r.end_round().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_target_another_target_pulls_in_as_a_provider_stays_a_target() {
+        let bench = Bench::new(
+            &[
+                aur_pkg("app", "1-1", &["glibc", "java-runtime=21", "python3"], &[]),
+                with_provides(aur_pkg("jdk-21-bin", "21-1", &["glibc"], &[]), &["java-runtime=21"]),
+            ],
+            FakeRpc::default(),
+        )
+        .await;
+        let (r, _) = bench.resolver();
+
+        r.begin_round(vec![]).await.unwrap();
+        let resolved = r
+            .resolve(
+                Arch::X86_64,
+                strings(&["app", "jdk-21-bin", "python"]),
+                vec![],
+                vec![],
+                BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pkgbases(&resolved), ["app", "jdk-21-bin"]);
+        assert_eq!(resolved.targets.get("app").map(String::as_str), Some("app"));
+        assert_eq!(
+            resolved.targets.get("jdk-21-bin").map(String::as_str),
+            Some("jdk-21-bin"),
+            "{resolved:#?}"
+        );
+        assert_eq!(resolved.official, ["python".to_owned()].into());
+        r.end_round().await.unwrap();
     }
 
     #[tokio::test]
