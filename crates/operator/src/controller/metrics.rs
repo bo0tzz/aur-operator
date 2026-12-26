@@ -326,7 +326,7 @@ impl Metrics {
                 self.host_last_report.get_or_create(&l).set(at);
             }
             if let Some(n) = h.packages {
-                self.host_packages.get_or_create(&l).set(i64::from(*n));
+                self.host_packages.get_or_create(&l).set(i64::from(n));
             }
         }
     }
