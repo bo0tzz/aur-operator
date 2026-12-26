@@ -18,6 +18,7 @@ build() {
 	ninja --version
 	nasm -v
 	echo "jobs: MAKEFLAGS=$MAKEFLAGS CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS GOMAXPROCS=$GOMAXPROCS JOBS=$JOBS SCONSFLAGS=$SCONSFLAGS MAX_JOBS=$MAX_JOBS"
+	echo "lto: $LTOFLAGS"
 	echo "zstd: ${COMPRESSZST[*]}"
 	# The command line ninja runs with, as its build step sees it.
 	printf 'rule show\n  command = tr "\\0" " " </proc/$$PPID/cmdline >$out\nbuild cmdline: show\n' >build.ninja
