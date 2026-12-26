@@ -53,6 +53,20 @@ telemetry:
   logFormat: text
   otlpEndpoint: ""
 
+# The Grafana dashboards in the chart's dashboards/ directory. A GrafanaDashboard needs grafana-operator; the ConfigMap
+# is for Grafana's dashboard sidecar.
+dashboards:
+  grafanaDashboard:
+    enabled: false
+    instanceSelector: {}
+    allowCrossNamespaceImport: false
+    folder: ""
+  configMap:
+    enabled: false
+    labels:
+      grafana_dashboard: "1"
+    annotations: {}
+
 controller:
   replicas: 2
   maxConcurrentBuilds: 2

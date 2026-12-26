@@ -1,0 +1,10 @@
+dashboards:
+  grafanaDashboard:
+    enabled: true
+    instanceSelector:
+      matchLabels:
+        dashboards: grafana
+    allowCrossNamespaceImport: true
+    folder: aur-operator
+  configMap:
+    enabled: true
