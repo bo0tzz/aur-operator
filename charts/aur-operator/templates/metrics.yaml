@@ -114,7 +114,7 @@ spec:
           expr: |-
             sum(aur_operator_builds_queued{namespace="{{ $.Release.Namespace }}"}) + sum(aur_operator_builds{namespace="{{ $.Release.Namespace }}", phase="pending"}) > 0
             and
-            time() - (max(aur_operator_last_build_finished_timestamp_seconds{namespace="{{ $.Release.Namespace }}"}) or vector(0)) > 10800
+            time() - (max(max_over_time(aur_operator_last_build_finished_timestamp_seconds{namespace="{{ $.Release.Namespace }}"}[3h])) or vector(0)) > 10800
           for: 1h
           labels:
             severity: warning
