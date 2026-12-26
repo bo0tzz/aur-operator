@@ -764,7 +764,7 @@ podman run --env-file build.env -v ./config:/config:ro ghcr.io/bo0tzz/aur-operat
 | `BUILD_JOBS` | no | how many parallel jobs the build runs; in the cluster, the container's CPU limit. Unset or not a positive number: the build tools keep their own defaults |
 | `/config/pacman.conf` | in the cluster | pacman config. Without it (a local run) the image's default is used, with only the official repos. It lists the aur-operator repo for this profile, so AUR dependencies install as normal repo packages. The repo's key is trusted through `/config/keys/` |
 | `/config/keys/*.asc` | no | public keys to add and locally sign in the build pod's keyring |
-| `/config/makepkg.conf` | no | appended to the image's default `makepkg.conf` (the profile's `makepkgConf`) |
+| `/config/makepkg.conf` | no | appended to the image's default `makepkg.conf` (the profile's `makepkgConf`). The image turns off `-debug` packages; `OPTIONS+=(debug)` here turns them back on |
 | `/cache/srcdest` | no | if mounted, used as `SRCDEST`. The controller mounts only this pkgbase's directory |
 | `/cache/ccache` | no | if mounted, ccache/sccache directory, and `ccache` is enabled in `BUILDENV`. The controller mounts only this pkgbase's and profile's directory |
 | `/out` | no | artifacts are also written here, for local runs |

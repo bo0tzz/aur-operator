@@ -79,7 +79,7 @@ start_publisher "$work/hello"
 mkdir -p "$work/cache/hello/ccache" "$work/cache/hello/srcdest" "$work/config/hello"
 cat >"$work/config/hello/makepkg.conf" <<'CONF'
 PKGEXT='.pkg.tar.xz'
-OPTIONS=(strip docs !libtool !staticlibs emptydirs zipman purge debug lto)
+OPTIONS+=(debug)
 MAKEFLAGS="-j3"
 CONF
 builder \
@@ -245,6 +245,7 @@ aur() {
 		-v "$work/cache/$name/srcdest:/cache/srcdest" ||
 		fail "$name: the builder failed"
 	compgen -G "$out/$name-[0-9]*-x86_64.pkg.tar.zst" >/dev/null || fail "$name: no package in /out"
+	! compgen -G "$out/$name-debug-*" >/dev/null || fail "$name: built a debug package"
 	[[ -f $out/build.log && ! -L $out/build.log ]] || fail "$name: no build.log in /out, or it is still a symlink"
 	[[ -n $(podman unshare ls "$work/cache/$name/srcdest") ]] || fail "$name: SRCDEST stayed empty"
 	echo "ok"
