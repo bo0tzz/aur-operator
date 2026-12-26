@@ -1207,7 +1207,8 @@ and the exporter's headers and timeout. `OTEL_SDK_DISABLED=true` or
 `OTEL_TRACES_EXPORTER=none` turns export off. The chart's
 `telemetry.otlpEndpoint` sets the endpoint on both Deployments.
 
-One package update is one trace. The steps hand the trace on as a W3C
+One package update is one trace, or one branch of its report's trace when
+a report brought the package in. The steps hand the trace on as a W3C
 `traceparent`: in HTTP headers, in the annotation
 `aur-operator.bo0tzz.me/traceparent` on the objects, and in the build pod's
 environment.
@@ -1230,8 +1231,9 @@ loop serves many. A planning round or a reconciler pass covers any number of
 updates and runs on a timer, so it can't be the parent of each, and as a
 root it would hold days of unrelated builds in one trace. So the update's
 own span (`package.update`) is the root that the rest hangs from, and it
-links to the round that found it. A report that adds a package starts the
-trace one step earlier, so the trace runs from the report to the publish.
+links to the round that found it. A report that adds packages starts the
+trace one step earlier, so the trace runs from the report to the publish,
+with one `package.update` branch per package the report brought in.
 The reconciler has no span of its own: it runs every few seconds, and
 `build.schedule` and `build.job` carry what it does to a build. A retry
 stays in the update's trace; a rebuild for a stale library or on request

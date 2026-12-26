@@ -295,20 +295,9 @@ pub async fn run(
     metrics.loops_started();
     let s = stores.clone();
     let planning = tokio::spawn(async move {
-        let mut reports = HashSet::new();
         loop {
             let started = Instant::now();
             let span = tracing::info_span!("plan", otel.status_code = tracing::field::Empty);
-            let mut seen = HashSet::new();
-            for set in s.sets.state() {
-                if let Some(t) = crate::telemetry::annotation(set.as_ref()) {
-                    if !reports.contains(t) {
-                        crate::telemetry::link(&span, Some(t));
-                    }
-                    seen.insert(t.to_owned());
-                }
-            }
-            reports = seen;
             let planned = planner
                 .plan(&s.sets, &s.sources, &s.profiles, &s.packages)
                 .instrument(span.clone())
@@ -318,6 +307,7 @@ pub async fn run(
                 span.in_scope(|| tracing::error!("planning: {e:#}"));
             }
             metrics.loop_run("planner", planned.is_ok(), started.elapsed());
+            drop(span);
             tokio::select! {
                 _ = plan_now.notified() => {}
                 _ = tokio::time::sleep(settings.poll_interval) => {}

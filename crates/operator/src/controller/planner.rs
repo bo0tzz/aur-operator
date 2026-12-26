@@ -68,6 +68,8 @@ pub struct Planner {
     aur: AurGate,
     /// By repo URL.
     aur_heads: Mutex<HashMap<String, AurHead>>,
+    /// The PackageSet traceparents the last round linked to.
+    linked_reports: Mutex<HashSet<String>>,
 }
 
 /// An AUR base's HEAD as last read, and its `LastModified` then.
@@ -99,6 +101,7 @@ impl Planner {
             scans: Mutex::default(),
             aur: AurGate::git(),
             aur_heads: Mutex::default(),
+            linked_reports: Mutex::default(),
         }
     }
 
@@ -123,6 +126,15 @@ impl Planner {
         planned
     }
 
+    fn link_new_reports(&self, origins: &BTreeMap<String, String>) {
+        let mut linked = self.linked_reports.lock().unwrap();
+        let span = tracing::Span::current();
+        for t in origins.values().filter(|t| !linked.contains(*t)) {
+            telemetry::link(&span, Some(t));
+        }
+        *linked = origins.values().cloned().collect();
+    }
+
     async fn plan_round(
         &self,
         sets: &Store<PackageSet>,
@@ -137,6 +149,7 @@ impl Planner {
             .iter()
             .filter_map(|s| Some((s.name_any(), telemetry::annotation(s.as_ref())?.to_owned())))
             .collect();
+        self.link_new_reports(&origins);
         self.seed_aur(&packages);
         let now = Timestamp::now();
 

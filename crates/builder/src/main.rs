@@ -556,6 +556,7 @@ fn run() -> Result<()> {
         (result, Ok(())) => (result, message),
         (Ok(()), Err(err)) => {
             let message = format!("writing the log failed: {err:#}");
+            build.trace.fail(&message);
             (Err(anyhow::anyhow!("{message}")), message)
         }
         (Err(e), Err(err)) => {
