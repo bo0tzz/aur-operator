@@ -302,9 +302,16 @@ impl Planner {
             .map(|p| (p.spec.pkgbase.clone(), p.as_ref()))
             .collect();
 
+        let preferred = wanted_aur_pkgnames(existing.values().copied());
         let resolved = self
             .resolver
-            .resolve(arch, targets.into_iter().collect(), Vec::new(), scanned.to_vec())
+            .resolve(
+                arch,
+                targets.into_iter().collect(),
+                Vec::new(),
+                scanned.to_vec(),
+                preferred.clone(),
+            )
             .await?;
         let target_map = resolved.targets.clone();
         let mut unchecked = resolved.unchecked.clone();
@@ -348,7 +355,7 @@ impl Planner {
             unmet.extend(to_resolve.iter().cloned());
             let more = self
                 .resolver
-                .resolve(arch, Vec::new(), to_resolve, scanned.to_vec())
+                .resolve(arch, Vec::new(), to_resolve, scanned.to_vec(), preferred.clone())
                 .await?;
             unchecked.extend(more.unchecked);
             new_bases = more
@@ -764,6 +771,18 @@ fn known_head(
     (unchanged && age >= SignedDuration::ZERO && age < RECHECK).then(|| head.clone())
 }
 
+/// The pkgnames of the wanted AUR packages among `packages`, which the
+/// resolver picks over other providers of a dependency.
+fn wanted_aur_pkgnames<'a>(packages: impl IntoIterator<Item = &'a Package>) -> BTreeSet<String> {
+    packages
+        .into_iter()
+        .filter(|p| p.spec.source.kind == PackageSourceKind::Aur)
+        .filter_map(|p| p.status.as_ref())
+        .filter(|s| s.unwanted_since.is_none())
+        .flat_map(|s| s.pkgnames.iter().cloned())
+        .collect()
+}
+
 /// A name of each planned AUR base, for asking the RPC about them in one request.
 fn aur_names(packages: &[Arc<Package>]) -> Vec<String> {
     let mut names = BTreeSet::new();
@@ -1034,6 +1053,12 @@ mod tests {
         .map(Arc::new)
         .collect();
         assert_eq!(aur_names(&packages), ["foo", "split-qt", "unread"]);
+
+        let mut unwanted = with_names("old", &["old"]);
+        unwanted.status.as_mut().unwrap().unwanted_since = Some(Time(Timestamp::UNIX_EPOCH));
+        let preferred = wanted_aur_pkgnames(packages.iter().map(|p| p.as_ref()).chain([&unwanted]));
+        let expected = ["foo", "foo-debug", "foo-extra", "split-debug", "split-gtk", "split-qt"];
+        assert_eq!(preferred, expected.into_iter().map(String::from).collect());
     }
 
     #[test]
