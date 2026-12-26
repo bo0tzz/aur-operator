@@ -1,0 +1,46 @@
+{{- with .Values.dashboards.grafanaDashboard }}
+{{- if .enabled }}
+{{- range $name, $_ := $.Files.Glob "dashboards/*.json" }}
+---
+apiVersion: grafana.integreatly.org/v1beta1
+kind: GrafanaDashboard
+metadata:
+  name: {{ base $name | trimSuffix ".json" }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "aur-operator.labels" $ | nindent 4 }}
+spec:
+  instanceSelector:
+    {{- toYaml $.Values.dashboards.grafanaDashboard.instanceSelector | nindent 4 }}
+  {{- with $.Values.dashboards.grafanaDashboard.allowCrossNamespaceImport }}
+  allowCrossNamespaceImport: {{ . }}
+  {{- end }}
+  {{- with $.Values.dashboards.grafanaDashboard.folder }}
+  folder: {{ . | quote }}
+  {{- end }}
+  json: |-
+    {{- $.Files.Get $name | nindent 4 }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- with .Values.dashboards.configMap }}
+{{- if .enabled }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aur-operator-dashboards
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "aur-operator.labels" $ | nindent 4 }}
+    {{- with .labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  {{- ($.Files.Glob "dashboards/*.json").AsConfig | nindent 2 }}
+{{- end }}
+{{- end }}

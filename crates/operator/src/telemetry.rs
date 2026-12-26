@@ -55,6 +55,7 @@ where
             .with_writer(writer)
             .with_current_span(false)
             .with_span_list(false)
+            .flatten_event(true)
             .flatten_current_span_on_top_level(true)
             .with_opentelemetry_ids(true)
             .boxed(),
@@ -154,6 +155,6 @@ mod tests {
         let line: serde_json::Value = serde_json::from_slice(&buffer.0.lock().unwrap()).unwrap();
         assert_eq!(line["openTelemetry"]["traceId"], "4bf92f3577b34da6a3ce929d0e0e4736");
         assert_eq!(line["build"], "p.paru.7");
-        assert_eq!(line["fields"]["message"], "created Job");
+        assert_eq!(line["message"], "created Job");
     }
 }

@@ -1250,11 +1250,11 @@ builder doesn't pass `OTEL_*` or `TRACEPARENT` on to makepkg.
 ### Logs
 
 `LOG_FORMAT=json` (the chart's `telemetry.logFormat`) writes one JSON object
-per line instead of text, with the fields of the event and its span. When
-traces are exported, a line logged inside a span carries its trace and span
-IDs (`openTelemetry.traceId` and `openTelemetry.spanId`), so a log view can
-link to the trace. `RUST_LOG` sets the level, as before; only spans at that
-level or above are exported.
+per line instead of text, with the fields of the event and its span at the
+top level, `message` among them. When traces are exported, a line logged
+inside a span carries its trace and span IDs (`openTelemetry.traceId` and
+`openTelemetry.spanId`), so a log view can link to the trace. `RUST_LOG`
+sets the level, as before; only spans at that level or above are exported.
 
 ## Repository layout
 
