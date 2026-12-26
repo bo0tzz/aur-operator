@@ -1,7 +1,7 @@
 # Builds the checkout it sits in: the operator builds this directory at the
 # commit it scanned, so there is nothing to download.
 pkgname=aur-operator-reporter
-pkgver=0.3.0 # x-release-please-version
+pkgver=0.3.1 # x-release-please-version
 pkgrel=1
 pkgdesc="Reports this host's AUR packages to aur-operator after each pacman transaction"
 arch=(x86_64 aarch64)
