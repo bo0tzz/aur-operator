@@ -1217,7 +1217,7 @@ environment.
 | `PUT /pacman/reports/{host}` | intake | the report's `traceparent` header, if any | the PackageSet's annotation, when the report changed it |
 | `plan` | planner, one per round | none; links to the reports that changed since the round before | |
 | `package.update` | planner, when a Package is new or its upstream commit or VCS ref changed | for a new Package, the report that wants it (directly or through the Packages that need it); otherwise none. Links to its `plan` | the Package's annotation |
-| `build.schedule` | reconciler, creating a PackageBuild | `package.update` for a `new`, `update`, `vcs` or `retry` build; for a `rebuild` or `manual` one none, with a link to it | the PackageBuild's annotation |
+| `build.schedule` | reconciler, creating a PackageBuild | `package.update` for a `new`, `update` or `vcs` build; for a `rebuild` or `manual` one none, with a link to it; for a `retry`, the try before it | the PackageBuild's annotation |
 | `build.job` | reconciler, creating the Job | `build.schedule` | `TRACEPARENT` in the Job's environment |
 | `build` | builder, the whole run | `TRACEPARENT` | |
 | one span per stage, e.g. `building` | builder | `build` | `traceparent` on the uploads, `finish` and the log |

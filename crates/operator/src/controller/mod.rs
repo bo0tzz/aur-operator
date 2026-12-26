@@ -36,8 +36,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use aur_operator_api::crd::{
-    BuildProfile, BuildReason, Host, LastBuild, Package, PackageBuild, PackageSet, PackageSource, Phase, Time,
-    condition,
+    BuildProfile, Host, LastBuild, Package, PackageBuild, PackageSet, PackageSource, Phase, Time, condition,
 };
 use aur_operator_telemetry::TRACEPARENT_ANNOTATION;
 use futures_util::{Stream, StreamExt};
@@ -723,14 +722,10 @@ impl Controller {
                 ?reason,
                 attempt,
             );
-            let package_trace = crate::telemetry::annotation(&package);
-            // A retry is another try at the same update; a rebuild is its own.
-            match reason {
-                BuildReason::New | BuildReason::Update | BuildReason::Vcs | BuildReason::Retry => {
-                    crate::telemetry::set_parent(&span, package_trace)
-                }
-                BuildReason::Rebuild | BuildReason::Manual => crate::telemetry::link(&span, package_trace),
-            }
+            let previous = schedule::newest(&package.name_any(), &builds).and_then(|b| crate::telemetry::annotation(b));
+            let (parent, link) = schedule::trace_origin(reason, crate::telemetry::annotation(&package), previous);
+            crate::telemetry::set_parent(&span, parent);
+            crate::telemetry::link(&span, link);
             if let Some(t) = crate::telemetry::traceparent(&span) {
                 build
                     .metadata

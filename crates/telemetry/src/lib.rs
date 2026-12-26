@@ -53,7 +53,7 @@ pub fn init(service: &str) -> Result<Option<SdkTracerProvider>, String> {
     }
     let agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(10)))
+        .timeout_global(Some(export_timeout(|k| std::env::var(k).ok())))
         .build()
         .new_agent();
     let exporter = SpanExporter::builder()
@@ -71,6 +71,14 @@ pub fn init(service: &str) -> Result<Option<SdkTracerProvider>, String> {
         .build();
     opentelemetry::global::set_tracer_provider(provider.clone());
     Ok(Some(provider))
+}
+
+/// The exporter's timeout per request, in milliseconds as OTLP says.
+fn export_timeout(var: impl Fn(&str) -> Option<String>) -> Duration {
+    ["OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "OTEL_EXPORTER_OTLP_TIMEOUT"]
+        .iter()
+        .find_map(|k| var(k)?.trim().parse().ok())
+        .map_or(Duration::from_secs(10), Duration::from_millis)
 }
 
 /// The `traceparent` of the span in `cx`; None when it has no valid span.
@@ -125,6 +133,25 @@ mod tests {
         for bad in ["", "garbage", "00-00000000000000000000000000000000-00f067aa0ba902b7-01"] {
             assert_eq!(traceparent(&context(bad)), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_timeout_comes_from_the_traces_setting_then_the_general_one() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned())
+        };
+        assert_eq!(export_timeout(env(&[])), Duration::from_secs(10));
+        assert_eq!(
+            export_timeout(env(&[("OTEL_EXPORTER_OTLP_TIMEOUT", "2500")])),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(
+            export_timeout(env(&[
+                ("OTEL_EXPORTER_OTLP_TIMEOUT", "2500"),
+                ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "30000"),
+            ])),
+            Duration::from_secs(30)
+        );
     }
 
     #[test]

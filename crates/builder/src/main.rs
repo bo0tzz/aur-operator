@@ -578,16 +578,21 @@ fn run() -> Result<()> {
     let (succeeded, message) = match (&result, publisher.put_log(&log_path)) {
         (Ok(()), Ok(())) => (true, message),
         (Err(_), Ok(())) => (false, message),
-        (Ok(()), Err(err)) => (false, format!("uploading the log failed: {err:#}")),
+        (Ok(()), Err(err)) => {
+            let message = format!("uploading the log failed: {err:#}");
+            build.trace.fail(&message);
+            (false, message)
+        }
         (Err(_), Err(err)) => {
             eprintln!("==> aur-operator: ERROR: uploading the log failed: {err:#}");
             (false, message)
         }
     };
     let files = if succeeded { build.files.clone() } else { Vec::new() };
-    publisher
-        .finish(succeeded, &files, &message)
-        .context("the finish call failed")?;
+    if let Err(err) = publisher.finish(succeeded, &files, &message) {
+        build.trace.fail(&format!("the finish call failed: {err:#}"));
+        return Err(err.context("the finish call failed"));
+    }
     if !succeeded {
         bail!("{message}");
     }

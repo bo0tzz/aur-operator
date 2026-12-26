@@ -436,6 +436,7 @@ impl Planner {
         kept.extend(held);
 
         let providers = self.providers(arch, &existing).await?;
+        let base_of: HashMap<String, &String> = wanted.keys().map(|b| (package_name(&profile_name, b), b)).collect();
         let mut names = BTreeSet::new();
         for (pkgbase, p) in &planned {
             let Some(wanted_by) = wanted.get(pkgbase).filter(|w| !w.is_empty()) else {
@@ -458,7 +459,7 @@ impl Planner {
                 review: None,
             };
             let traceparent = package_traceparent(existing.get(pkgbase).copied(), p, &name, || {
-                origin(pkgbase, &wanted, &profile_name, origins)
+                origin(pkgbase, &wanted, &base_of, origins)
             });
             let mut obj = Package::new(&name, spec);
             obj.metadata.annotations = traceparent.map(|t| [(TRACEPARENT_ANNOTATION.to_owned(), t)].into());
@@ -791,10 +792,9 @@ fn package_traceparent<'a>(
 fn origin<'a>(
     pkgbase: &str,
     wanted: &BTreeMap<String, Vec<WantedBy>>,
-    profile: &str,
+    base_of: &HashMap<String, &String>,
     reports: &'a BTreeMap<String, String>,
 ) -> Option<&'a str> {
-    let base_of: HashMap<String, &String> = wanted.keys().map(|b| (package_name(profile, b), b)).collect();
     let mut queue = VecDeque::from([pkgbase]);
     let mut seen = HashSet::new();
     while let Some(base) = queue.pop_front() {
@@ -1154,8 +1154,9 @@ mod tests {
         ]
         .into();
         let reports = BTreeMap::from([("shiva".to_owned(), REPORT.to_owned())]);
-        assert_eq!(origin("lib", &wanted, "p", &reports), Some(REPORT));
-        assert_eq!(origin("loner", &wanted, "p", &reports), None);
+        let base_of = wanted.keys().map(|b| (package_name("p", b), b)).collect();
+        assert_eq!(origin("lib", &wanted, &base_of, &reports), Some(REPORT));
+        assert_eq!(origin("loner", &wanted, &base_of, &reports), None);
     }
 
     #[test]
