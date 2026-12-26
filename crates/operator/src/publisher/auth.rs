@@ -195,6 +195,9 @@ pub mod tests {
                 vcs_ref: String::new(),
                 pkgnames: pkgnames.iter().map(|s| s.to_string()).collect(),
                 reason: BuildReason::New,
+                pkgrel: None,
+                stale_needs: Vec::new(),
+                rebuild_request: String::new(),
                 resources: None,
             },
         );

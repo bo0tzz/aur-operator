@@ -41,6 +41,18 @@ pub struct PackageBuildSpec {
     /// The only package names the publisher accepts from this build.
     pub pkgnames: Vec<String>,
     pub reason: BuildReason,
+    /// Replaces the PKGBUILD's `pkgrel`, so that pacman sees a rebuild of a
+    /// published version as newer, e.g. `1.1` for `1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pkgrel: Option<String>,
+    /// `Package.status.staleNeeds` when the build was created. The publisher
+    /// records it in `Package.status.published`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_needs: Vec<String>,
+    /// The Package's rebuild annotation when the build was created. The
+    /// publisher records it in `Package.status.published`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rebuild_request: String,
     /// The build container's resources, copied from the profile when the
     /// build was created. Unset only on builds from before v0.3.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,6 +76,8 @@ pub enum BuildReason {
     Vcs,
     Retry,
     Manual,
+    /// A published version again: a need went stale or a rebuild was asked for.
+    Rebuild,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

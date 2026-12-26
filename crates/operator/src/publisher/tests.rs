@@ -224,6 +224,41 @@ async fn rejects_another_pkgbase_arch_or_version() {
 }
 
 #[tokio::test]
+async fn a_rebuild_publishes_its_pkgrel_and_records_the_upstream_version() {
+    let e = env();
+    let name = "znver4.paru.8";
+    let mut b = build(name, "paru", "2.0.4-1", &["paru"]);
+    b.spec.pkgrel = Some("1.1".into());
+    b.spec.stale_needs = vec!["libalpm.so=15-64".into()];
+    b.spec.rebuild_request = "again".into();
+    add_build(&e.p.cluster, b);
+    let up = e.uploader(name, &format!("{name}-a")).await;
+    e.upload(&up, "a.pkg.tar.zst", &pkginfo("paru", "paru", "2.0.4-1", "x86_64"))
+        .await;
+    let err = e.p.finish(&up, succeeded(&["a.pkg.tar.zst"])).await.unwrap_err();
+    assert!(err.to_string().contains("version is 2.0.4-1, not 2.0.4-1.1"), "{err}");
+
+    add_build(&e.p.cluster, {
+        let mut b = build("znver4.paru.9", "paru", "2.0.4-1", &["paru"]);
+        b.spec.pkgrel = Some("1.1".into());
+        b.spec.stale_needs = vec!["libalpm.so=15-64".into()];
+        b.spec.rebuild_request = "again".into();
+        b
+    });
+    let up = e.uploader("znver4.paru.9", "znver4.paru.9-a").await;
+    e.upload(&up, "a.pkg.tar.zst", &pkginfo("paru", "paru", "2.0.4-1.1", "x86_64"))
+        .await;
+    let artifacts = e.p.finish(&up, succeeded(&["a.pkg.tar.zst"])).await.unwrap();
+    assert_eq!(artifacts[0].file, "paru-2.0.4-1.1-x86_64.pkg.tar.zst");
+    let published = e.package("znver4.paru").status.unwrap().published.unwrap();
+    assert_eq!(published.state.version, "2.0.4-1");
+    assert_eq!(published.pkgrel.as_deref(), Some("1.1"));
+    assert_eq!(published.stale_needs, ["libalpm.so=15-64"]);
+    assert_eq!(published.rebuild_request, "again");
+    assert!(published.needs.is_empty(), "{:?}", published.needs);
+}
+
+#[tokio::test]
 async fn rejects_non_packages_and_missing_uploads() {
     let e = env();
     let up = e.uploader("znver4.paru.7", "znver4.paru.7-a").await;
@@ -804,6 +839,11 @@ async fn keeps_files_another_package_publishes() {
         at: Time(Timestamp::now()),
         artifacts: vec![debug],
         previous_files: None,
+        pkgrel: None,
+        needs: Vec::new(),
+        provides: Vec::new(),
+        stale_needs: Vec::new(),
+        rebuild_request: String::new(),
     });
     e.p.cluster.packages.lock().unwrap().push(other);
 

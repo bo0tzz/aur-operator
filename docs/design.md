@@ -467,17 +467,26 @@ status:
     commit: 0123abcd...
     checkedAt: "2026-12-23T12:00:00Z"
     srcinfo: "pkgbase = paru\n..."   # .SRCINFO at commit
+  staleNeeds: []              # published.needs nothing meets any more; set by the planner
   published:                  # what the repo serves now
     commit: 0123abcd...
-    version: 2.0.4-1
+    version: 2.0.4-1          # the upstream version; VCS packages: the built one
     vcsRef: ""
+    pkgrel: "1.1"             # the build's pkgrel, when it replaced the PKGBUILD's
     build: znver4.paru.7
     at: "2026-12-23T12:10:00Z"
     artifacts:                # see "Artifacts and storage"
-      - file: paru-2.0.4-1-x86_64.pkg.tar.zst
-        url: /pacman/repo/znver4/x86_64/paru-2.0.4-1-x86_64.pkg.tar.zst
+      - file: paru-2.0.4-1.1-x86_64.pkg.tar.zst
+        url: /pacman/repo/znver4/x86_64/paru-2.0.4-1.1-x86_64.pkg.tar.zst
         digest: sha256:9f86d0...
         size: 4310221
+    needs:                    # what the files link against or install into
+      - libalpm.so=16-64
+      - libc.so=6-64
+    provides: []              # sonames of the libraries in usr/lib and usr/lib32
+    staleNeeds:               # the build's staleNeeds
+      - libalpm.so=15-64
+    rebuildRequest: ""        # the build's rebuildRequest
   lastBuild:
     name: znver4.paru.7
     phase: Succeeded
@@ -510,9 +519,48 @@ Rules for the controller:
   pacman and paru see it too: `paru -Sua` compares versions only. The
   controller records the commit in `upstream`, but builds it only while
   that version isn't published yet, e.g. a PKGBUILD fix after a failed
-  build. A published file's name contains its version, so rebuilding a
-  published version would need a version bump pacman can see (`pkgrel`
-  `1` → `1.1`). That comes with the soname-rebuild item.
+  build. A published file's name contains its version, so a rebuild of a
+  published version needs a version bump that pacman can see (see
+  "Rebuilds" below).
+- **Rebuilds.** An official repo moves a library to a new soname (boost,
+  icu), or Python, Perl, Ruby or GHC to a new version, and an AUR package
+  built against the old one breaks with no new version of its own. So:
+  - At publish, the publisher records what the build's packages
+    **need** (`published.needs`). One entry is a soname from a `DT_NEEDED`
+    entry of an ELF file, in the form makepkg uses for `depends` and
+    `provides`: `libboost_filesystem.so.1.93.0` in a 64-bit file is
+    `libboost_filesystem.so=1.93.0-64`. Another is a language version from
+    an install path: `usr/lib/python3.13/` is `python=3.13`,
+    `usr/lib/perl5/5.40/` is `perl=5.40`, `usr/lib/ruby/gems/3.4.0/` is
+    `ruby=3.4`, and `usr/lib/ghc-9.6.6/` is `ghc=9.6.6`. Sonames that the
+    packages ship themselves are left out. It also records the sonames of
+    the libraries in `usr/lib` and `usr/lib32` (`published.provides`).
+  - In each planning round the planner checks the needs of each published
+    Package against the official sync databases and the `provides` of
+    the profile's published Packages. Official packages list their
+    libraries in `provides` (`boost-libs` provides
+    `libboost_filesystem.so=1.93.0-64`). A soname need is met by an entry of
+    the same name and version. A language need is met when the official
+    package of that name (`python`) has a version that starts with it
+    (`3.13.1`). A need that nothing provides under its name isn't judged:
+    glibc, for example, lists no `provides` for its libraries. The needs
+    that are no longer met go into `status.staleNeeds`. A publication
+    from before v0.4.0 has no `needs`, so its Package is checked only from
+    its next publication on; the rebuild annotation brings that forward.
+  - A **rebuild** is due when the published version is the upstream one
+    and either `staleNeeds` has an entry that the published build's
+    `staleNeeds` lacks, or the annotation `aur-operator.bo0tzz.me/rebuild`
+    has a value other than the published build's `rebuildRequest`. Each
+    build records both values as they were when it was created. So each
+    set of stale needs gets one rebuild, and
+    `kubectl annotate package znver4.paru aur-operator.bo0tzz.me/rebuild=$(date +%s) --overwrite`
+    asks for another one. A prebuilt `-bin` package that still links the old
+    library after its rebuild isn't rebuilt again for it.
+  - A rebuild's `spec.pkgrel` is the next one after the published file's:
+    `1` → `1.1`, `1.1` → `1.2` (makepkg allows `integer[.integer]`). An
+    update whose upstream version isn't newer than the published file gets
+    one too, e.g. upstream `1.1` after our own `1.1`. A VCS rebuild starts
+    from the built version, since `pkgver()` will most likely give it again.
 - **VCS packages** (paru's devel suffixes: `-git`, `-svn`, …) set their
   version in `pkgver()` at build time, and the publisher records the built
   version in `published.version`. So for them a build is due when `vcsRef`
@@ -598,7 +646,7 @@ Rules for the controller:
   v0.3.0) doesn't hold it back either.
 - **Who writes what.** The controller applies `Package.spec` (without
   `review`) with server-side apply. Status is shared: the controller writes
-  `wantedBy`, `unwantedSince`, `pkgnames`, `dependsOn`, `upstream`, `aur`,
+  `wantedBy`, `unwantedSince`, `pkgnames`, `dependsOn`, `upstream`, `aur`, `staleNeeds`,
   `lastBuild` and the `Ready`, `Building`, `BuildFailed` and `Blocked`
   conditions; the publisher writes `published` and `ArtifactMissing`. Each
   reads the object and replaces its status guarded by `resourceVersion`, so
@@ -648,7 +696,10 @@ spec:
   version: 2.0.4-1            # expected, from .SRCINFO
   vcsRef: ""                  # VCS packages: Package.status.upstream.vcsRef when created
   pkgnames: [paru, paru-debug]   # the only package names the publisher accepts
-  reason: update              # new | update | vcs | retry | manual
+  reason: update              # new | update | vcs | retry | manual | rebuild
+  pkgrel: ""                  # replaces the PKGBUILD's pkgrel, for a rebuild; unset otherwise
+  staleNeeds: []              # Package.status.staleNeeds when created
+  rebuildRequest: ""          # the Package's rebuild annotation when created
   resources:                  # the profile's resources when created; the Job runs with these
     requests: {cpu: "1", memory: 8Gi}
     limits: {cpu: "4", memory: 8Gi}
@@ -759,6 +810,7 @@ podman run --env-file build.env -v ./config:/config:ro ghcr.io/bo0tzz/aur-operat
 | `BUILD_SOURCE_PATH` | no | directory in the repo holding the PKGBUILD (default: root) |
 | `BUILD_UPLOAD_URL` | no | per-build publisher URL, e.g. `https://publisher/api/v1/builds/znver4.paru.7`. Unset: leave the artifacts in `/out` and don't upload |
 | `BUILD_UPLOAD_TOKEN_FILE` | with upload | file holding the upload token, readable by root only (so the pod sets no `fsGroup`). The builder refuses to start if the build user can read it. In the cluster this is a projected service account token (see [Auth](#auth)), re-read before each request because kubelet rotates it |
+| `BUILD_PKGREL` | no | the `pkgrel` the packages get instead of the PKGBUILD's, `integer[.integer]` |
 | `BUILD_JOBS` | no | how many parallel jobs the build runs; in the cluster, the container's CPU limit. Unset or not a positive number: the build tools keep their own defaults |
 | `/config/pacman.conf` | in the cluster | pacman config. Without it (a local run) the image's default is used, with only the official repos. It lists the aur-operator repo for this profile, so AUR dependencies install as normal repo packages. The repo's key is trusted through `/config/keys/` |
 | `/config/keys/*.asc` | no | public keys to add and locally sign in the build pod's keyring |
@@ -804,7 +856,10 @@ command line in the PKGBUILD (`make -j$(nproc)`, `cargo build -j8`,
    else from a keyserver, so makepkg can verify signed sources.
 4. As the unprivileged `builder` user (no capabilities, and `no_new_privs`
    so it can't gain any), run `makepkg --noconfirm`. There is no `-s`, because the
-   dependencies are already installed. Apart from the `.SRCINFO` step, the
+   dependencies are already installed. With `BUILD_PKGREL` set, it runs
+   `makepkg --nobuild` first, then appends `pkgrel={BUILD_PKGREL}` to the
+   PKGBUILD as the build user, then runs `makepkg --noextract`: makepkg
+   resets `pkgrel` to 1 when `pkgver()` changes the version. Apart from the `.SRCINFO` step, the
    PKGBUILD runs only here, and never as root. When makepkg exits, every
    process of the `builder` user is killed.
    makepkg runs in a login shell, as devtools runs it, so the
@@ -866,7 +921,8 @@ The publisher receives builds, checks them, signs them, and serves the repo.
 - **It checks before it signs.** On `finish` with `succeeded`, each file must
   be a package whose `.PKGINFO` has a `pkgname` from the build's `pkgnames`,
   `pkgbase` equal to the build's `pkgbase`, `arch` equal to the build's arch
-  or `any`, and the expected version. Without this check, a malicious
+  or `any`, and the expected version: the build's `version`, with its
+  `pkgrel` in place of the release when it has one. Without this check, a malicious
   PKGBUILD could upload a package named `glibc` and have it signed. VCS
   packages (`-git` and the like) set their version in `pkgver()` at build
   time, so for them the version only has to be newer than the published one.
@@ -928,8 +984,9 @@ The publisher receives builds, checks them, signs them, and serves the repo.
   per Package, including those of deleted PackageBuilds.
 - It records the result in the PackageBuild's status (`artifacts`, `phase`)
   and the Package's `published`. The Package goes first, so a build shown as
-  `Succeeded` is always published. `published.vcsRef` comes from the build's
-  `spec.vcsRef`. A rejected build gets `phase: Failed` with the reason in
+  `Succeeded` is always published. `published.vcsRef`, `pkgrel`,
+  `staleNeeds` and `rebuildRequest` come from the build's spec, and `needs`
+  and `provides` from the files (see "Rebuilds" under Package). A rejected build gets `phase: Failed` with the reason in
   `message`, and `finish` answers `422`. A failure while publishing (signing,
   `repo-add`) answers `500` and also fails the build. Files a failed publish
   moved into the repo are removed again, so a retry is not refused as an
@@ -1157,9 +1214,9 @@ them by hand before `helm upgrade`:
 
 These are tracked as separate work items:
 
-- Rebuilds on soname and language-version bumps. A later rebuild needs a
-  version bump that pacman sees as newer, e.g. `pkgrel` `1` → `1.1`. It will
-  add a field to `PackageBuild.spec`.
+- Rebuilding a published version for a new commit with the same version,
+  or for a change of the profile's `makepkgConf`. The rebuild annotation
+  covers both by hand.
 - The snapshot pin proxy for the official repos.
 - The review gate: what it guards against, and who sets
   `Package.spec.review`.

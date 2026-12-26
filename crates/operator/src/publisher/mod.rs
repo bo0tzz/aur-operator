@@ -6,6 +6,7 @@ pub mod cluster;
 pub mod http;
 pub mod lock;
 pub mod metrics;
+pub mod needs;
 pub mod pkginfo;
 pub mod signing_key;
 pub mod store;
@@ -30,10 +31,11 @@ use self::auth::Uploader;
 use self::cluster::{Cluster, WriteError};
 use self::lock::{LeaseLost, RepoLock};
 use self::metrics::PublisherMetrics;
+use self::needs::Needs;
 use self::pkginfo::{PKGEXT, PkgInfo, split_file_name};
 use self::store::{Store, remove_if_exists, safe_segment};
 use self::tools::RepoTools;
-use self::vercmp::vercmp;
+use self::vercmp::{vercmp, with_pkgrel};
 
 /// pkgbase suffixes of VCS packages, whose version is set by `pkgver()` at
 /// build time. The same list as paru's default `--develsuffixes`.
@@ -99,6 +101,7 @@ struct Publication {
     artifacts: Vec<Artifact>,
     version: String,
     previous_files: Vec<String>,
+    needs: Needs,
 }
 
 pub struct Config {
@@ -225,13 +228,9 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
                     Ok(artifacts)
                 }
                 None => match self.publish(&up, &frozen, &req.files).await {
-                    Ok(Publication {
-                        artifacts,
-                        version,
-                        previous_files,
-                    }) => {
-                        self.record_success(&up.build, &artifacts, &version, previous_files)
-                            .await?;
+                    Ok(publication) => {
+                        let artifacts = publication.artifacts.clone();
+                        self.record_success(&up.build, publication).await?;
                         Ok(artifacts)
                     }
                     // Not this build's fault: leave it and every upload for a
@@ -342,6 +341,13 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             )
             .await?;
 
+        let paths: Vec<PathBuf> = checked.iter().map(|c| c.staged.clone()).collect();
+        let needs =
+            tokio::task::spawn_blocking(move || Needs::read(&paths.iter().map(PathBuf::as_path).collect::<Vec<_>>()))
+                .await
+                .context("reading what the packages need")?
+                .map_err(|e| reject(format!("reading the packages' files: {e}")))?;
+
         let arch = spec.arch.pacman();
         let dir = self.store.repo_dir(&spec.profile, arch);
         tokio::fs::create_dir_all(&dir)
@@ -437,6 +443,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             artifacts,
             version,
             previous_files: kept,
+            needs,
         })
     }
 
@@ -503,25 +510,37 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         Ok(())
     }
 
-    async fn record_success(
-        &self,
-        build: &PackageBuild,
-        artifacts: &[Artifact],
-        version: &str,
-        previous_files: Vec<String>,
-    ) -> anyhow::Result<()> {
+    async fn record_success(&self, build: &PackageBuild, publication: Publication) -> anyhow::Result<()> {
         let name = build_name(build);
         let now = Time(Timestamp::now());
+        let Publication {
+            artifacts,
+            version,
+            previous_files,
+            needs,
+        } = publication;
+        // A non-VCS publication records the upstream version it was built
+        // for, which differs from the built one by the rebuild's pkgrel.
+        let version = if is_vcs(&build.spec.pkgbase) {
+            version
+        } else {
+            build.spec.version.clone()
+        };
         let published = Published {
             state: UpstreamState {
                 commit: build.spec.source.commit.clone(),
-                version: version.to_owned(),
+                version,
                 vcs_ref: build.spec.vcs_ref.clone(),
             },
             build: name.to_owned(),
             at: now.clone(),
-            artifacts: artifacts.to_vec(),
+            artifacts: artifacts.clone(),
             previous_files: Some(previous_files),
+            pkgrel: build.spec.pkgrel.clone(),
+            needs: needs.needs.into_iter().collect(),
+            provides: needs.provides.into_iter().collect(),
+            stale_needs: build.spec.stale_needs.clone(),
+            rebuild_request: build.spec.rebuild_request.clone(),
         };
         // The Package first: a build that shows Succeeded must be published.
         self.update_package(&build.spec.package, |s| {
@@ -530,7 +549,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         })
         .await
         .context("recording the published state")?;
-        self.record_build_success(name, build.metadata.uid.as_deref().unwrap_or_default(), artifacts)
+        self.record_build_success(name, build.metadata.uid.as_deref().unwrap_or_default(), &artifacts)
             .await
     }
 
@@ -1088,8 +1107,14 @@ fn check_package(build: &PackageBuild, published_version: Option<&str>, info: &P
                 info.pkgver
             ));
         }
-    } else if info.pkgver != spec.version {
-        return Err(format!("version is {}, not {}", info.pkgver, spec.version));
+    } else {
+        let expected = match &spec.pkgrel {
+            Some(pkgrel) => with_pkgrel(&spec.version, pkgrel),
+            None => spec.version.clone(),
+        };
+        if info.pkgver != expected {
+            return Err(format!("version is {}, not {expected}", info.pkgver));
+        }
     }
     debug_assert!(info.file_name().ends_with(PKGEXT));
     Ok(())

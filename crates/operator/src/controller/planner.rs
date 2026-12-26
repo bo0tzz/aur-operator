@@ -30,6 +30,7 @@ use super::aur::{AurGate, BackingOff};
 use super::plan::{BaseFacts, edges, source_ref, wanted_by};
 use super::resolve::{FoundBase, Origin, Resolver};
 use super::sources::{self, BUILTIN, FoundPkgbuild, ScannedSource, SourceSpec};
+use super::stale::Providers;
 use super::{FIELD_MANAGER, git};
 use crate::names::package_name;
 use crate::publisher::is_vcs;
@@ -417,6 +418,7 @@ impl Planner {
         }
         kept.extend(held);
 
+        let providers = self.providers(arch, &existing).await?;
         let mut names = BTreeSet::new();
         for (pkgbase, p) in &planned {
             let Some(wanted_by) = wanted.get(pkgbase).filter(|w| !w.is_empty()) else {
@@ -440,12 +442,12 @@ impl Planner {
             };
             let result = self
                 .write_package(
-                    &name,
                     spec,
                     wanted_by.clone(),
                     p,
                     edges.get(pkgbase).cloned().unwrap_or_default(),
                     unmet.get(pkgbase).cloned().unwrap_or_default(),
+                    &providers,
                 )
                 .await;
             if let Err(e) = result {
@@ -460,6 +462,23 @@ impl Planner {
                 .filter(|(_, b)| wanted.contains_key(b))
                 .map(|(n, b)| (n, package_name(&profile_name, &b)))
                 .collect(),
+        })
+    }
+
+    /// What meets the needs of the profile's published Packages.
+    async fn providers(
+        &self,
+        arch: aur_operator_api::Arch,
+        existing: &HashMap<String, &Package>,
+    ) -> anyhow::Result<Providers> {
+        let published = || existing.values().filter_map(|p| p.status.as_ref()?.published.as_ref());
+        let names = published()
+            .flat_map(|p| &p.needs)
+            .filter_map(|n| n.split_once('=').map(|(name, _)| name.to_owned()))
+            .collect();
+        Ok(Providers {
+            official: self.resolver.official_versions(arch, names).await?,
+            ours: published().flat_map(|p| p.provides.iter().cloned()).collect(),
         })
     }
 
@@ -625,14 +644,15 @@ impl Planner {
 
     async fn write_package(
         &self,
-        name: &str,
         spec: PackageSpec,
         wanted_by: Vec<WantedBy>,
         planned: &Planned,
         depends_on: Vec<aur_operator_api::crd::Dependency>,
         unresolved: Vec<String>,
+        providers: &Providers,
     ) -> anyhow::Result<()> {
         let api = self.packages_api();
+        let name = &package_name(&spec.profile, &spec.pkgbase);
         let mut obj = Package::new(name, spec);
         obj.metadata.namespace = Some(self.namespace.clone());
         let applied = api
@@ -643,6 +663,11 @@ impl Planner {
         let status = next.status.get_or_insert_default();
         status.wanted_by = wanted_by;
         status.unwanted_since = None;
+        status.stale_needs = status
+            .published
+            .as_ref()
+            .map(|p| providers.stale(&p.needs))
+            .unwrap_or_default();
         if let Some(f) = &planned.facts {
             status.pkgnames = f.pkgnames.clone();
             status.upstream = Some(UpstreamState {

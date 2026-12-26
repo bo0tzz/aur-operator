@@ -136,6 +136,9 @@ mod tests {
                 pkgnames: vec!["paru".into()],
                 reason: BuildReason::New,
                 resources: None,
+                pkgrel: None,
+                stale_needs: Vec::new(),
+                rebuild_request: String::new(),
             },
         );
         b.metadata.uid = Some(format!("uid-{name}"));
@@ -201,6 +204,11 @@ mod tests {
                 size: 4096,
             }],
             previous_files: None,
+            pkgrel: None,
+            needs: Vec::new(),
+            provides: Vec::new(),
+            stale_needs: Vec::new(),
+            rebuild_request: String::new(),
         });
         let mut host = Host::new("shiva", HostSpec {});
         host.status = Some(HostStatus {

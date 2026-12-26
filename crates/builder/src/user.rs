@@ -82,12 +82,21 @@ impl Builder {
 
     /// Opens a file with the builder's access rights, not root's.
     pub fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
+        self.with_access(|| File::open(path))
+    }
+
+    /// Opens a file for appending with the builder's access rights.
+    pub fn open_append(&self, path: impl AsRef<Path>) -> io::Result<File> {
+        self.with_access(|| std::fs::OpenOptions::new().append(true).open(path))
+    }
+
+    fn with_access<T>(&self, f: impl FnOnce() -> T) -> T {
         let gid = setfsgid(self.gid);
         let uid = setfsuid(self.uid);
-        let file = File::open(path);
+        let out = f();
         setfsuid(uid);
         setfsgid(gid);
-        file
+        out
     }
 
     pub fn can_read(&self, path: impl AsRef<Path>) -> bool {
