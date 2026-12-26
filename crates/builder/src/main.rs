@@ -34,6 +34,8 @@ const PKGEXT: &str = ".pkg.tar.zst";
 const STATE: &str = "/run/aur-operator";
 const SRCDEST: &str = "/cache/srcdest";
 const CCACHE: &str = "/cache/ccache";
+/// Holds the image's ninja wrapper, which passes `-j$BUILD_JOBS`.
+const NINJA_WRAPPER: &str = "/usr/lib/aur-operator/bin";
 
 struct Inputs {
     source_url: String,
@@ -100,6 +102,7 @@ impl Build {
         self.fetch_source(inputs)?;
         let info = self.read_srcinfo()?;
         self.install_dependencies(&info)?;
+        self.wrap_ninja();
         self.import_source_keys(&info)?;
 
         self.stage("building");
@@ -182,6 +185,14 @@ impl Build {
             self.user.chown(dir)?;
         }
         Ok(())
+    }
+
+    /// Only once ninja is installed: a PKGBUILD may probe for it with
+    /// `command -v ninja` and fall back to make.
+    fn wrap_ninja(&mut self) {
+        if jobs(std::env::var("BUILD_JOBS").ok().as_deref()).is_some() && Path::new("/usr/bin/ninja").exists() {
+            self.user.prepend_path(NINJA_WRAPPER);
+        }
     }
 
     fn git<I>(&self, args: I) -> duct::Expression

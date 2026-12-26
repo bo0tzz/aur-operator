@@ -11,6 +11,7 @@ build() {
 	# A process that outlives the build, holding the log pipe open.
 	sleep 3600 &
 	echo "MAKEFLAGS=$MAKEFLAGS"
+	echo "ninja: $(command -v ninja || echo none)"
 	echo "this build fails on purpose"
 	false
 }

@@ -128,6 +128,7 @@ jq -e '.result == "failed" and .files == [] and (.message | test("building"))' \
 	fail "broken: finish says $(cat "$work/broken/finish.json")"
 grep -q 'this build fails on purpose' "$work/broken/log" || fail "broken: the log is incomplete"
 grep -qx 'MAKEFLAGS=-j2' "$work/broken/log" || fail "broken: make's job count isn't BUILD_JOBS"
+grep -qx 'ninja: none' "$work/broken/log" || fail "broken: ninja is on PATH though not installed"
 [[ ! -d $work/broken/files ]] || fail "broken: uploaded files"
 echo "ok"
 

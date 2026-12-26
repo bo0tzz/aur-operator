@@ -41,6 +41,16 @@ impl Builder {
         self.env.push((name.to_owned(), value.into()));
     }
 
+    pub fn prepend_path(&mut self, dir: &str) {
+        for (name, value) in &mut self.env {
+            if name == "PATH" {
+                let mut path = OsString::from(format!("{dir}:"));
+                path.push(&*value);
+                *value = path;
+            }
+        }
+    }
+
     /// A command run as the builder, with only the builder's environment.
     /// Leaving root drops every capability, and the process-wide
     /// no_new_privs keeps the builder from getting any back.
