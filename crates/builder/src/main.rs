@@ -42,6 +42,7 @@ struct Inputs {
     source_url: String,
     commit: String,
     path: String,
+    pkgrel: Option<String>,
 }
 
 impl Inputs {
@@ -52,10 +53,17 @@ impl Inputs {
         if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             bail!("BUILD_SOURCE_COMMIT must be a full commit hash, got {commit:?}");
         }
+        let pkgrel = var("BUILD_PKGREL");
+        if let Some(rel) = &pkgrel
+            && !valid_pkgrel(rel)
+        {
+            bail!("BUILD_PKGREL must be of the form integer[.integer], got {rel:?}");
+        }
         Ok(Self {
             source_url,
             commit,
             path: var("BUILD_SOURCE_PATH").unwrap_or_default(),
+            pkgrel,
         })
     }
 }
@@ -107,9 +115,12 @@ impl Build {
         self.import_source_keys(&info)?;
 
         self.stage("building");
-        let built = self
-            .log
-            .run(self.user.makepkg(&["--noconfirm", "--nosign"]).dir(&self.dir));
+        let built = match &inputs.pkgrel {
+            None => self
+                .log
+                .run(self.user.makepkg(&["--noconfirm", "--nosign"]).dir(&self.dir)),
+            Some(rel) => self.build_with_pkgrel(rel),
+        };
         self.user.kill_all();
         built?;
 
@@ -124,6 +135,24 @@ impl Build {
             }
         }
         Ok(())
+    }
+
+    /// makepkg resets `pkgrel` to 1 when `pkgver()` changes the version, so
+    /// the override goes in after a first run has done that.
+    fn build_with_pkgrel(&mut self, rel: &str) -> Result<()> {
+        self.log.run(
+            self.user
+                .makepkg(&["--noconfirm", "--nosign", "--nobuild"])
+                .dir(&self.dir),
+        )?;
+        let mut pkgbuild = self.user.open_append(self.dir.join("PKGBUILD"))?;
+        io::Write::write_all(&mut pkgbuild, format!("\npkgrel={rel}\n").as_bytes())?;
+        self.log.line(format_args!("pkgrel set to {rel}"));
+        self.log.run(
+            self.user
+                .makepkg(&["--noconfirm", "--nosign", "--noextract"])
+                .dir(&self.dir),
+        )
     }
 
     fn setup_pacman(&mut self) -> Result<()> {
@@ -359,6 +388,13 @@ impl Build {
 /// The build's job count from `BUILD_JOBS` (in the cluster, the container's
 /// CPU limit). None when it is unset or not a positive number: the build
 /// tools then keep their own defaults.
+fn valid_pkgrel(rel: &str) -> bool {
+    let (major, minor) = rel.split_once('.').unwrap_or((rel, "0"));
+    [major, minor]
+        .iter()
+        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn jobs(var: Option<&str>) -> Option<usize> {
     var.and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0)
 }
@@ -539,6 +575,16 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pkgrels_take_makepkgs_form() {
+        assert!(valid_pkgrel("1"));
+        assert!(valid_pkgrel("1.1"));
+        assert!(valid_pkgrel("12.30"));
+        for bad in ["", "1.", ".1", "1.1.1", "1a", "1;rm", "1\npkgver=2"] {
+            assert!(!valid_pkgrel(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn jobs_come_from_build_jobs_only() {

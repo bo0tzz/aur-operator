@@ -298,6 +298,7 @@ dependencies = [
  "http-body-util",
  "k8s-openapi",
  "kube",
+ "object",
  "pgp",
  "prometheus-client",
  "rand",

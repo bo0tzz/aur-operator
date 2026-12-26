@@ -21,6 +21,25 @@ pub fn vercmp(a: &str, b: &str) -> Ordering {
         })
 }
 
+/// `version` with its release replaced by `pkgrel`.
+pub fn with_pkgrel(version: &str, pkgrel: &str) -> String {
+    let base = version.rsplit_once('-').map_or(version, |(base, _)| base);
+    format!("{base}-{pkgrel}")
+}
+
+/// The release of a `[epoch:]version-release`, `1` when it has none.
+pub fn pkgrel(version: &str) -> &str {
+    parse_evr(version).2.unwrap_or("1")
+}
+
+/// The release a rebuild of `pkgrel` gets: `1` → `1.1`, `1.1` → `1.2`.
+/// makepkg allows only `integer[.integer]`.
+pub fn next_pkgrel(pkgrel: &str) -> String {
+    let (major, minor) = pkgrel.split_once('.').unwrap_or((pkgrel, "0"));
+    let minor: u64 = minor.parse().unwrap_or(0);
+    format!("{major}.{}", minor + 1)
+}
+
 /// Splits `[epoch:]version[-release]`. The epoch is `0` when missing.
 fn parse_evr(evr: &str) -> (&str, &str, Option<&str>) {
     let digits = evr.bytes().take_while(u8::is_ascii_digit).count();

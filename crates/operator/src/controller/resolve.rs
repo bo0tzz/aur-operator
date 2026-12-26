@@ -416,6 +416,42 @@ impl Resolver {
         })
         .await
     }
+
+    /// For each need name: the versions of the official `provides` entries
+    /// and the official package with that name.
+    pub async fn official_versions(
+        &self,
+        arch: Arch,
+        names: BTreeSet<String>,
+    ) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
+        self.run(move |state| {
+            let alpm = state.alpm(arch)?;
+            let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            if names.is_empty() {
+                return Ok(out);
+            }
+            for db in alpm.syncdbs() {
+                for pkg in db.pkgs() {
+                    if names.contains(pkg.name()) {
+                        out.entry(pkg.name().to_owned())
+                            .or_default()
+                            .push(pkg.version().to_string());
+                    }
+                    for provide in pkg.provides() {
+                        if let Some(version) = provide.version()
+                            && names.contains(provide.name())
+                        {
+                            out.entry(provide.name().to_owned())
+                                .or_default()
+                                .push(version.to_string());
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
 }
 
 impl State {

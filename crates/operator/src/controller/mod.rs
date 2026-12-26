@@ -26,6 +26,7 @@ pub mod resolve;
 pub mod rpc;
 pub mod schedule;
 pub mod sources;
+pub mod stale;
 
 use std::collections::HashMap;
 use std::sync::Arc;

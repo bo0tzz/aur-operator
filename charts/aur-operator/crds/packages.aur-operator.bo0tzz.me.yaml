@@ -261,6 +261,18 @@ spec:
                     type: string
                   commit:
                     type: string
+                  needs:
+                    description: |-
+                      What the packages were built against and need at run time: sonames as
+                      makepkg writes them (`libfoo.so=1-64`), and language versions from
+                      their install paths (`python=3.13`, `perl=5.40`, `ruby=3.4`, `ghc=9.6.6`).
+                    items:
+                      type: string
+                    type: array
+                  pkgrel:
+                    description: The build's `pkgrel` in place of the PKGBUILD's, if it had one.
+                    nullable: true
+                    type: string
                   previousFiles:
                     description: |-
                       The files of the publication before, next to the artifacts, which
@@ -269,6 +281,21 @@ spec:
                     items:
                       type: string
                     nullable: true
+                    type: array
+                  provides:
+                    description: >-
+                      The sonames of the libraries in `usr/lib` and `usr/lib32`, in the form of
+                      `needs`.
+                    items:
+                      type: string
+                    type: array
+                  rebuildRequest:
+                    description: The build's `rebuildRequest`.
+                    type: string
+                  staleNeeds:
+                    description: "The build's `staleNeeds`: a rebuild for these was tried."
+                    items:
+                      type: string
                     type: array
                   vcsRef:
                     default: ""
@@ -282,6 +309,13 @@ spec:
                 - commit
                 - version
                 type: object
+              staleNeeds:
+                description: |-
+                  The entries of `published.needs` that the official repos and this
+                  profile's Packages no longer meet, as of the last planning round.
+                items:
+                  type: string
+                type: array
               unresolvedDepends:
                 description: |-
                   Requirements from `.SRCINFO` that no official repo package, Package or

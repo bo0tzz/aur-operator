@@ -3,9 +3,11 @@
 
 use std::time::Duration;
 
+use std::cmp::Ordering;
+
 use aur_operator_api::crd::{
-    BuildProfile, BuildReason, BuildSource, Condition, Package, PackageBuild, PackageBuildSpec, Phase, Time,
-    UpstreamState, condition,
+    BuildProfile, BuildReason, BuildSource, Condition, Package, PackageBuild, PackageBuildSpec, Phase, Published,
+    REBUILD_ANNOTATION, Time, UpstreamState, condition,
 };
 use k8s_openapi::api::core::v1::ResourceRequirements;
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
@@ -15,6 +17,7 @@ use kube::api::ObjectMeta;
 use super::deps::satisfied_by;
 use crate::names::{build_name, build_number};
 use crate::publisher::is_vcs;
+use crate::publisher::vercmp::{next_pkgrel, pkgrel, vercmp, with_pkgrel};
 
 /// The annotation on a PackageBuild that counts the tries for its upstream state.
 pub const ATTEMPT_ANNOTATION: &str = "aur-operator.bo0tzz.me/attempt";
@@ -105,7 +108,9 @@ pub fn newest<'a>(package: &str, builds: &[&'a PackageBuild]) -> Option<&'a Pack
 /// (the way pacman and paru see it), unless that version isn't published.
 /// VCS packages set their version at build time, so the publisher records
 /// the built one and they go by `vcsRef`, or by commit when no git source
-/// is watched.
+/// is watched. A published version is built again when one of its needs went
+/// stale that no build has tried yet, or when the rebuild annotation has a
+/// value no build has seen.
 pub fn due_reason(package: &Package) -> Option<BuildReason> {
     let status = package.status.as_ref()?;
     let up = status.upstream.as_ref()?;
@@ -113,14 +118,47 @@ pub fn due_reason(package: &Package) -> Option<BuildReason> {
         return Some(BuildReason::New);
     };
     if is_vcs(&package.spec.pkgbase) {
-        let changed = if up.vcs_ref.is_empty() {
-            published.state.commit != up.commit
-        } else {
-            published.state.vcs_ref != up.vcs_ref
-        };
-        return changed.then_some(BuildReason::Vcs);
+        if !serves_vcs_state(published, up) {
+            return Some(BuildReason::Vcs);
+        }
+    } else if published.state.version != up.version {
+        return Some(BuildReason::Update);
     }
-    (published.state.version != up.version).then_some(BuildReason::Update)
+    let new_stale = status.stale_needs.iter().any(|n| !published.stale_needs.contains(n));
+    let request = rebuild_request(package);
+    let requested = !request.is_empty() && request != published.rebuild_request;
+    (new_stale || requested).then_some(BuildReason::Rebuild)
+}
+
+fn serves_vcs_state(published: &Published, up: &UpstreamState) -> bool {
+    if up.vcs_ref.is_empty() {
+        published.state.commit == up.commit
+    } else {
+        published.state.vcs_ref == up.vcs_ref
+    }
+}
+
+fn rebuild_request(package: &Package) -> &str {
+    package.annotations().get(REBUILD_ANNOTATION).map_or("", |v| v.trim())
+}
+
+/// The pkgrel a build of the upstream state needs so that pacman sees it as
+/// newer than what the repo serves, or None when the PKGBUILD's will do.
+fn build_pkgrel(pkgbase: &str, up: &UpstreamState, published: Option<&Published>) -> Option<String> {
+    let published = published?;
+    if is_vcs(pkgbase) {
+        // pkgver() will most likely give the published version again.
+        return serves_vcs_state(published, up).then(|| next_pkgrel(pkgrel(&published.state.version)));
+    }
+    let served = match &published.pkgrel {
+        Some(rel) => with_pkgrel(&published.state.version, rel),
+        None => published.state.version.clone(),
+    };
+    if vercmp(&up.version, &served) == Ordering::Greater {
+        return None;
+    }
+    let same_pkgver = vercmp(&with_pkgrel(&up.version, "0"), &with_pkgrel(&served, "0")) == Ordering::Equal;
+    same_pkgver.then(|| next_pkgrel(pkgrel(&served)))
 }
 
 /// Is a dependency's requirement met by what the repo publishes now?
@@ -297,6 +335,9 @@ pub fn new_build(
             vcs_ref: up.vcs_ref.clone(),
             pkgnames: status.pkgnames.clone(),
             reason,
+            pkgrel: build_pkgrel(&package.spec.pkgbase, up, status.published.as_ref()),
+            stale_needs: status.stale_needs.clone(),
+            rebuild_request: rebuild_request(package).to_owned(),
             resources: Some(profile_resources(profile)),
         },
     );
@@ -568,6 +609,11 @@ pub(crate) mod tests {
                 at: Time(ts("2026-12-23T00:00:00Z")),
                 artifacts: vec![],
                 previous_files: None,
+                pkgrel: None,
+                needs: vec![],
+                provides: vec![],
+                stale_needs: vec![],
+                rebuild_request: String::new(),
             }),
             ..Default::default()
         });
@@ -663,6 +709,107 @@ pub(crate) mod tests {
         // No watched git source: a new commit counts.
         let p = package("foo-git", Some(state("b", "r1-1")), Some(state("a", "r9-1")));
         assert!(matches!(decide_simple(&p, &[]), Decision::Due { .. }));
+    }
+
+    fn published_mut(p: &mut Package) -> &mut Published {
+        p.status.as_mut().unwrap().published.as_mut().unwrap()
+    }
+
+    fn rebuild_of(p: &Package) -> PackageBuild {
+        new_build(p, 2, &profile(None), BuildReason::Rebuild, 1).unwrap()
+    }
+
+    #[test]
+    fn a_stale_need_rebuilds_once_with_the_next_pkgrel() {
+        let mut p = package("foo", Some(state("a", "1-1")), Some(state("a", "1-1")));
+        p.status.as_mut().unwrap().stale_needs = vec!["libboost_filesystem.so=1.86.0-64".into()];
+        assert_eq!(
+            decide_simple(&p, &[]),
+            Decision::Due {
+                reason: BuildReason::Rebuild,
+                attempt: 1
+            }
+        );
+        let b = rebuild_of(&p);
+        assert_eq!(b.spec.pkgrel.as_deref(), Some("1.1"));
+        assert_eq!(b.spec.version, "1-1");
+        assert_eq!(b.spec.stale_needs, p.status.as_ref().unwrap().stale_needs);
+
+        // Published by that build: the same stale need isn't rebuilt again.
+        let published = published_mut(&mut p);
+        published.pkgrel = Some("1.1".into());
+        published.stale_needs = b.spec.stale_needs.clone();
+        assert_eq!(decide_simple(&p, &[]), Decision::UpToDate);
+
+        // Another one is, one pkgrel further.
+        p.status.as_mut().unwrap().stale_needs.push("python=3.13".into());
+        assert!(matches!(
+            decide_simple(&p, &[]),
+            Decision::Due {
+                reason: BuildReason::Rebuild,
+                ..
+            }
+        ));
+        assert_eq!(rebuild_of(&p).spec.pkgrel.as_deref(), Some("1.2"));
+    }
+
+    #[test]
+    fn the_rebuild_annotation_asks_for_one_rebuild_per_value() {
+        let mut p = package("foo", Some(state("a", "1-1")), Some(state("a", "1-1")));
+        assert_eq!(decide_simple(&p, &[]), Decision::UpToDate);
+        p.metadata.annotations = Some([(REBUILD_ANNOTATION.to_owned(), "1".to_owned())].into());
+        assert!(matches!(
+            decide_simple(&p, &[]),
+            Decision::Due {
+                reason: BuildReason::Rebuild,
+                ..
+            }
+        ));
+        let b = rebuild_of(&p);
+        assert_eq!(b.spec.rebuild_request, "1");
+        published_mut(&mut p).rebuild_request = b.spec.rebuild_request;
+        assert_eq!(decide_simple(&p, &[]), Decision::UpToDate);
+    }
+
+    #[test]
+    fn an_update_gets_a_pkgrel_only_when_its_version_isnt_newer_than_the_published_file() {
+        let mut p = package("foo", Some(state("b", "2-1")), Some(state("a", "1-1")));
+        published_mut(&mut p).pkgrel = Some("1.1".into());
+        assert_eq!(rebuild_of(&p).spec.pkgrel, None);
+
+        // Upstream bumped to 1-1.1 after our own 1-1.1.
+        let mut p = package("foo", Some(state("b", "1-1.1")), Some(state("a", "1-1")));
+        published_mut(&mut p).pkgrel = Some("1.1".into());
+        assert_eq!(
+            decide_simple(&p, &[]),
+            Decision::Due {
+                reason: BuildReason::Update,
+                attempt: 1
+            }
+        );
+        assert_eq!(rebuild_of(&p).spec.pkgrel.as_deref(), Some("1.2"));
+    }
+
+    #[test]
+    fn a_vcs_rebuild_bumps_the_built_version() {
+        let mut up = state("a", "r1-1");
+        up.vcs_ref = "1".repeat(40);
+        let mut published = state("a", "r9.gabc-1");
+        published.vcs_ref = "1".repeat(40);
+        let mut p = package("foo-git", Some(up.clone()), Some(published));
+        p.status.as_mut().unwrap().stale_needs = vec!["libfoo.so=1-64".into()];
+        assert!(matches!(
+            decide_simple(&p, &[]),
+            Decision::Due {
+                reason: BuildReason::Rebuild,
+                ..
+            }
+        ));
+        assert_eq!(rebuild_of(&p).spec.pkgrel.as_deref(), Some("1.1"));
+
+        // A new upstream ref builds a new version without one.
+        p.status.as_mut().unwrap().upstream.as_mut().unwrap().vcs_ref = "2".repeat(40);
+        assert_eq!(rebuild_of(&p).spec.pkgrel, None);
     }
 
     #[test]

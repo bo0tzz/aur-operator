@@ -56,6 +56,12 @@ spec:
                 items:
                   type: string
                 type: array
+              pkgrel:
+                description: |-
+                  Replaces the PKGBUILD's `pkgrel`, so that pacman sees a rebuild of a
+                  published version as newer, e.g. `1.1` for `1`.
+                nullable: true
+                type: string
               profile:
                 type: string
               reason:
@@ -65,6 +71,12 @@ spec:
                 - vcs
                 - retry
                 - manual
+                - rebuild
+                type: string
+              rebuildRequest:
+                description: |-
+                  The Package's rebuild annotation when the build was created. The
+                  publisher records it in `Package.status.published`.
                 type: string
               resources:
                 description: |-
@@ -198,6 +210,13 @@ spec:
                 - commit
                 - url
                 type: object
+              staleNeeds:
+                description: |-
+                  `Package.status.staleNeeds` when the build was created. The publisher
+                  records it in `Package.status.published`.
+                items:
+                  type: string
+                type: array
               vcsRef:
                 description: |-
                   For VCS packages: the upstream ref (`git ls-remote`) this build is for,

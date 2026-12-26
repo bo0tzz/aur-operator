@@ -77,6 +77,9 @@ pub fn build_job(build: &PackageBuild, profile: &BuildProfile, config: &JobConfi
     if !build.spec.source.path.is_empty() {
         envs.push(env("BUILD_SOURCE_PATH", &build.spec.source.path));
     }
+    if let Some(pkgrel) = &build.spec.pkgrel {
+        envs.push(env("BUILD_PKGREL", pkgrel));
+    }
 
     let mount = |name: &str, path: &str, sub: Option<String>, read_only: bool| VolumeMount {
         name: name.to_owned(),
