@@ -326,6 +326,12 @@ impl Metrics {
                     .get_or_create(&labels([("profile", profile), ("phase", phase)]))
                     .set(n);
             }
+            // Present at 0 before the first build, so that increase() counts it.
+            for result in ["succeeded", "failed"] {
+                self.builds_finished
+                    .get_or_create(&labels([("profile", profile), ("result", result)]))
+                    .inc_by(0);
+            }
             let l = labels([("profile", profile)]);
             self.packages.get_or_create(&l).set(p.packages);
             self.published_packages.get_or_create(&l).set(p.published_packages);
@@ -469,6 +475,7 @@ mod tests {
             r#"aur_operator_builds{profile="znver4",phase="running"} 1"#,
             r#"aur_operator_builds{profile="znver4",phase="pending"} 0"#,
             r#"aur_operator_packages{profile="znver4"} 5"#,
+            r#"aur_operator_builds_finished_total{profile="znver4",result="failed"} 0"#,
             r#"aur_operator_packages_published{profile="znver4"} 4"#,
             r#"aur_operator_published_bytes{profile="znver4"} 1000"#,
             r#"aur_operator_host_packages{host="shiva"} 12"#,

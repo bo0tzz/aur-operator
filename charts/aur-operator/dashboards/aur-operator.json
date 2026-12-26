@@ -1551,8 +1551,7 @@
           "mode": "multi",
           "sort": "desc"
         }
-      },
-      "description": "AurOperatorPlannerFailing fires when the planner hasn't run cleanly for half an hour."
+      }
     },
     {
       "id": 24,
