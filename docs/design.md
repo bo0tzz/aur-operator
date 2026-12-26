@@ -781,8 +781,9 @@ pipe jobserver, which ninja can't join). The builder also sets
 (PyTorch extensions). The image's `makepkg.conf` replaces zstd's `-T0`
 with `-T{N}`. makepkg reads `makepkg.conf` after its environment, so a
 `MAKEFLAGS` in the profile's `makepkgConf` wins, and replaces the
-jobserver along with the count; GCC's `-flto=auto` then becomes
-`-flto={N}`. These are defaults: a count on a tool's
+jobserver along with the count: the profile then takes over job control,
+and GCC's `-flto=auto` only shares make's own jobserver. These are
+defaults: a count on a tool's
 command line in the PKGBUILD (`make -j$(nproc)`, `cargo build -j8`,
 `ninja -j20`) overrides them.
 

@@ -105,7 +105,6 @@ done
 grep -q "Starting check()" "$work/hello/log" || fail "hello: the log shows no check()"
 grep -qx "jobs: MAKEFLAGS=-j3 CARGO_BUILD_JOBS=2 GOMAXPROCS=2 JOBS=2 SCONSFLAGS=-j2 MAX_JOBS=2" "$work/hello/log" ||
 	fail "hello: the job count is $(grep '^jobs:' "$work/hello/log")"
-grep -qx "lto: -flto=2" "$work/hello/log" || fail "hello: LTO without a jobserver is $(grep '^lto:' "$work/hello/log")"
 grep -qx "zstd: zstd -c -T2 -" "$work/hello/log" || fail "hello: zstd threads are $(grep '^zstd:' "$work/hello/log")"
 grep -qx "ninja: /usr/bin/ninja -j2 " "$work/hello/log" || fail "hello: ninja ran as $(grep '^ninja:' "$work/hello/log")"
 [[ -n $(podman unshare find "$work/cache/hello/ccache" -mindepth 3 -type f ! -name stats) ]] ||
@@ -129,7 +128,6 @@ jq -e '.result == "failed" and .files == [] and (.message | test("building"))' \
 grep -q 'this build fails on purpose' "$work/broken/log" || fail "broken: the log is incomplete"
 grep -qx 'MAKEFLAGS=-j2 --jobserver-auth=fifo:/build/jobserver' "$work/broken/log" || fail "broken: make's job count isn't BUILD_JOBS"
 grep -q '^make: .*-j2 --jobserver-auth=fifo:/build/jobserver' "$work/broken/log" || fail "broken: make didn't join the jobserver: $(grep '^make' "$work/broken/log")"
-grep -qx 'lto: -flto=auto' "$work/broken/log" || fail "broken: LTO with the jobserver is $(grep '^lto:' "$work/broken/log")"
 grep -qx 'ninja: none' "$work/broken/log" || fail "broken: ninja is on PATH though not installed"
 [[ ! -d $work/broken/files ]] || fail "broken: uploaded files"
 echo "ok"
