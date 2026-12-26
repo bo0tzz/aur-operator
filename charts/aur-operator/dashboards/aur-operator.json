@@ -390,7 +390,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum(increase(aur_operator_builds_finished_total{namespace=\"$namespace\", profile=~\"$profile\", result=\"succeeded\"}[24h])) / sum(increase(aur_operator_builds_finished_total{namespace=\"$namespace\", profile=~\"$profile\"}[24h]))",
+          "expr": "(sum(increase(aur_operator_builds_finished_total{namespace=\"$namespace\", profile=~\"$profile\", result=\"succeeded\"}[24h])) or vector(0)) / (sum(increase(aur_operator_builds_finished_total{namespace=\"$namespace\", profile=~\"$profile\"}[24h])) > 0)",
           "legendFormat": "",
           "range": false,
           "instant": true

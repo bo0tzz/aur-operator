@@ -1262,9 +1262,11 @@ Two Grafana dashboards are in `charts/aur-operator/dashboards/`, as plain
 dashboard JSON:
 
 - `aur-operator` (`aur-operator-overview`): builds, build slots and
-  durations, every package with its state and when it was last published,
-  hosts and their reports, the repository's size, the controller's loops
-  and AUR requests, and the publisher. A package links to its dashboard.
+  durations, every published or failing package with its state and when it
+  was last published, hosts and their reports, the repository's size, the
+  controller's loops and AUR requests, and the publisher. A package links
+  to its dashboard; the package picker also takes a name typed in, for a
+  package that is neither yet.
 - `aur-operator: package` (`aur-operator-package`): one package's build
   state and last publish, its profile's builds, and its traces and logs.
 
@@ -1282,8 +1284,9 @@ datasource variables:
 The traces are those with a span whose `package` attribute is the package,
 from the service `aur-operator-controller` (the hidden `service` variable).
 The logs are the controller's and publisher's JSON lines with that
-`package` field, and the output of the package's build pods, whose names
-start with `{package}.`.
+`package` field, and the output of the package's build pods, named
+`{package}.{n}-{suffix}`. A build whose name is over 63 characters has a
+shortened Job name, and its pods' output isn't matched.
 
 The chart's `dashboards` values ship them as a `GrafanaDashboard` per
 dashboard (grafana-operator) or one ConfigMap with the `grafana_dashboard`

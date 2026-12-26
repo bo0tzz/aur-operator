@@ -59,7 +59,8 @@
         "refresh": 2,
         "sort": 1,
         "current": {},
-        "hide": 0
+        "hide": 0,
+        "allowCustomValue": true
       },
       {
         "name": "profile",
@@ -669,7 +670,7 @@
                 "type": "victoriametrics-logs-datasource",
                 "uid": "${victorialogs}"
               },
-              "expr": "kubernetes.pod_namespace:=\"$namespace\" (log.package:=\"$package\" or kubernetes.pod_name:\"$package.\"*) | copy log.level as level",
+              "expr": "kubernetes.pod_namespace:=\"$namespace\" (log.package:=\"$package\" or kubernetes.pod_name:~`^${package:regex}\\.[0-9]+-[a-z0-9]+$`) | copy log.level as level",
               "queryType": "instant",
               "maxLines": 1000
             }
