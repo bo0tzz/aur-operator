@@ -741,8 +741,11 @@ the name is longer than a label value (63 characters).
 ## 3. Builder image
 
 The builder image builds one pkgbase at one commit, for one profile. It knows
-nothing about the CRDs. Everything it needs comes from env vars and files, so
-these two do the same thing:
+nothing about the CRDs. Its environment is what devtools gives a build: Arch's
+`multilib-devel` image (so `base-devel` and the 32-bit toolchain), the
+`en_US.UTF-8` and `de_DE.UTF-8` locales, and a machine ID made at start.
+Everything it needs comes from env vars and files, so these two do the same
+thing:
 
 ```sh
 kubectl create job ...        # what the controller does
@@ -794,6 +797,9 @@ memory use follows the node's CPU count, not the limit.
    dependencies are already installed. Apart from the `.SRCINFO` step, the
    PKGBUILD runs only here, and never as root. When makepkg exits, every
    process of the `builder` user is killed.
+   makepkg runs in a login shell, as devtools runs it, so the
+   `/etc/profile.d` scripts of installed packages set up the build's
+   environment (perl's `core_perl` tools, a JDK's `bin` on `PATH`).
 5. Upload the result (below). Root copies the packages with the build
    user's read access into a root-only directory and uploads from there, so
    a symlink the build leaves behind can't make root read another file.
