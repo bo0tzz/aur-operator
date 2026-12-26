@@ -28,6 +28,8 @@ struct Entry {
     version: Box<str>,
     last_modified: i64,
     #[serde(default)]
+    num_votes: u32,
+    #[serde(default)]
     depends: Box<[Box<str>]>,
     #[serde(default)]
     make_depends: Box<[Box<str>]>,
@@ -49,6 +51,7 @@ impl Entry {
             package_base: self.package_base.to_string(),
             version: self.version.to_string(),
             last_modified: self.last_modified,
+            num_votes: self.num_votes,
             depends: strings(&self.depends),
             make_depends: strings(&self.make_depends),
             check_depends: strings(&self.check_depends),

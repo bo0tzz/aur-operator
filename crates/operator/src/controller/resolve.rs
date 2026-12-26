@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use alpm::{Alpm, SigLevel};
@@ -120,6 +120,8 @@ struct State {
     metrics: Metrics,
     handles: HashMap<Arch, (Alpm, Instant)>,
     aur: Aur,
+    /// The names of the AUR packages already planned, from [`Resolver::begin_round`].
+    own: BTreeSet<String>,
     in_round: bool,
     rt: tokio::runtime::Runtime,
 }
@@ -133,8 +135,8 @@ struct AurError(anyhow::Error);
 struct Aur {
     rpc: AurRpc,
     /// Parsed for a round, and dropped after it.
-    archive: Option<Archive>,
-    memo: std::sync::Mutex<Memo>,
+    archive: Option<Arc<Archive>>,
+    memo: Arc<Mutex<Memo>>,
 }
 
 #[derive(Default)]
@@ -177,6 +179,22 @@ impl Aur {
 
     fn last_modified(&self, pkgbase: &str) -> Option<i64> {
         self.memo.lock().unwrap().fresh.get(pkgbase).copied()
+    }
+
+    /// aur-depends' choice between AUR packages that provide a dependency.
+    /// Without one it takes whichever its hash set yields first, which can
+    /// differ from round to round.
+    fn provider_choice(&self, preferred: BTreeSet<String>) -> impl Fn(&str, &[&str]) -> usize + 'static {
+        let archive = self.archive.clone();
+        let memo = self.memo.clone();
+        move |_, pkgs| {
+            let memo = memo.lock().unwrap();
+            let votes = |name: &str| match memo.answers.get(name) {
+                Some(pkg) => pkg.num_votes,
+                None => archive.as_ref().and_then(|a| a.info(name)).map_or(0, |p| p.num_votes),
+            };
+            pick_provider(pkgs, &preferred, votes)
+        }
     }
 
     /// Asks the RPC about `names` and keeps what it says for the round.
@@ -287,6 +305,18 @@ impl raur::Raur for Aur {
     }
 }
 
+/// The first of `pkgs` that is `preferred`, else the one with the most votes,
+/// else the first.
+fn pick_provider(pkgs: &[&str], preferred: &BTreeSet<String>, votes: impl Fn(&str) -> u32) -> usize {
+    if let Some(i) = pkgs.iter().position(|p| preferred.contains(*p)) {
+        return i;
+    }
+    pkgs.iter()
+        .enumerate()
+        .min_by_key(|(_, p)| std::cmp::Reverse(votes(p)))
+        .map_or(0, |(i, _)| i)
+}
+
 fn archive_refresh_due(age: Option<Duration>, behind: bool) -> bool {
     match age {
         None => true,
@@ -319,6 +349,7 @@ impl Resolver {
                     archive: None,
                     memo: Default::default(),
                 },
+                own: BTreeSet::new(),
                 in_round: false,
                 rt,
             };
@@ -400,11 +431,13 @@ impl State {
                 self.archive_checked = None;
                 None
             }),
-        };
-        let packages = self.aur.archive.as_ref().map(Archive::len);
+        }
+        .map(Arc::new);
+        let packages = self.aur.archive.as_deref().map(Archive::len);
         tracing::debug!(packages, "read the AUR's metadata archive");
         self.aur.begin_round();
         self.in_round = true;
+        self.own = own.iter().cloned().collect();
         if own.is_empty() {
             return;
         }
@@ -547,6 +580,7 @@ impl State {
             .collect();
         // Reported names are exact pkgnames: don't swap one for a provider.
         let flags = Flags::new() & !Flags::TARGET_PROVIDES;
+        let preferred: BTreeSet<String> = self.own.iter().chain(targets).cloned().collect();
 
         let mut out = Resolved::default();
         let mut seen = BTreeSet::new();
@@ -599,7 +633,9 @@ impl State {
 
         if !targets.is_empty() {
             let mut cache = raur::Cache::new();
-            let resolver = aur_depends::Resolver::new(alpm, &mut cache, raur, flags).pkgbuild_repos(repos());
+            let resolver = aur_depends::Resolver::new(alpm, &mut cache, raur, flags)
+                .pkgbuild_repos(repos())
+                .provider_callback(raur.provider_choice(preferred.clone()));
             let actions = rt
                 .block_on(resolver.resolve_targets(targets))
                 .context("resolving the reported packages")?;
@@ -608,7 +644,9 @@ impl State {
         }
         if !deps.is_empty() {
             let mut cache = raur::Cache::new();
-            let resolver = aur_depends::Resolver::new(alpm, &mut cache, raur, flags).pkgbuild_repos(repos());
+            let resolver = aur_depends::Resolver::new(alpm, &mut cache, raur, flags)
+                .pkgbuild_repos(repos())
+                .provider_callback(raur.provider_choice(preferred.clone()));
             let none: &[String] = &[];
             let actions = rt
                 .block_on(resolver.resolve_depends(deps, none))
@@ -896,6 +934,51 @@ mod tests {
             text.contains(r#"aur_operator_aur_archive_fetches_total{result="not_modified"} 1"#),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn of_several_providers_one_already_wanted_is_picked_else_the_most_voted() {
+        let server = |name: &str, abi: &str, votes: u32| {
+            let mut pkg = with_provides(aur_pkg(name, "21-1", &["glibc"], &[]), &[abi]);
+            pkg["NumVotes"] = votes.into();
+            pkg
+        };
+        let bench = Bench::new(
+            &[
+                aur_pkg("driver-git", "1-1", &["glibc"], &["X-ABI=24.4"]),
+                server("server-patched", "X-ABI=24.4", 2),
+                server("server-git", "X-ABI=24.4", 50),
+                server("server-tearfree", "X-ABI=24.4", 1),
+                server("server-new", "X-ABI=26.0", 900),
+            ],
+            FakeRpc::default(),
+        )
+        .await;
+        let (r, _) = bench.resolver();
+
+        for _ in 0..5 {
+            r.begin_round(vec![]).await.unwrap();
+            let resolved = r
+                .resolve(Arch::X86_64, strings(&["driver-git"]), vec![], vec![])
+                .await
+                .unwrap();
+            assert_eq!(pkgbases(&resolved), ["driver-git", "server-git"]);
+
+            let resolved = r
+                .resolve(Arch::X86_64, strings(&["driver-git", "server-tearfree"]), vec![], vec![])
+                .await
+                .unwrap();
+            assert_eq!(pkgbases(&resolved), ["driver-git", "server-tearfree"]);
+            r.end_round().await.unwrap();
+
+            r.begin_round(strings(&["driver-git", "server-patched"])).await.unwrap();
+            let resolved = r
+                .resolve(Arch::X86_64, vec![], strings(&["X-ABI=24.4"]), vec![])
+                .await
+                .unwrap();
+            assert_eq!(pkgbases(&resolved), ["server-patched"]);
+            r.end_round().await.unwrap();
+        }
     }
 
     #[tokio::test]
