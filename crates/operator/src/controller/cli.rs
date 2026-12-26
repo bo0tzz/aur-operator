@@ -60,6 +60,9 @@ pub struct ControllerArgs {
     /// Seconds an unwanted Package is kept before it is deleted.
     #[arg(long, env = "CONTROLLER_UNWANTED_GRACE", default_value = "1209600", value_parser = parse_secs)]
     unwanted_grace: Duration,
+    /// Seconds an unwanted Package that has nothing published is kept before it is deleted.
+    #[arg(long, env = "CONTROLLER_UNPUBLISHED_UNWANTED_GRACE", default_value = "86400", value_parser = parse_secs)]
+    unpublished_unwanted_grace: Duration,
     /// The AUR's base URL; packages are cloned from `{aur_url}/{pkgbase}.git`.
     #[arg(long, env = "CONTROLLER_AUR_URL", default_value = "https://aur.archlinux.org")]
     aur_url: String,
@@ -148,6 +151,7 @@ pub async fn run(args: ControllerArgs) -> anyhow::Result<()> {
             aur_url: args.aur_url,
             builtin,
             unwanted_grace: args.unwanted_grace,
+            unpublished_unwanted_grace: args.unpublished_unwanted_grace,
             scratch,
         },
     );

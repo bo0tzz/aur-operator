@@ -49,6 +49,7 @@ pub struct PlannerConfig {
     pub aur_url: String,
     pub builtin: Option<SourceSpec>,
     pub unwanted_grace: Duration,
+    pub unpublished_unwanted_grace: Duration,
     pub scratch: PathBuf,
 }
 
@@ -668,7 +669,6 @@ impl Planner {
         let api = self.packages_api();
         let since = package.status.as_ref().and_then(|s| s.unwanted_since.clone());
         if let Some(since) = &since {
-            let grace = SignedDuration::try_from(self.config.unwanted_grace).unwrap_or(SignedDuration::MAX);
             let published = package.status.as_ref().is_some_and(|s| s.published.is_some());
             let finalized = package.finalizers().iter().any(|f| f == PUBLISHER_FINALIZER);
             // Without the publisher's finalizer, deleting a published Package
@@ -678,7 +678,7 @@ impl Planner {
                     package = name,
                     "unwanted but published without the publisher's finalizer: kept"
                 );
-            } else if since.0.checked_add(grace).is_ok_and(|end| end <= now) {
+            } else if grace_over(&self.config, published, since.0, now) {
                 tracing::info!(package = name, "deleting: unwanted since {}", since.0);
                 api.delete(&name, &DeleteParams::default()).await?;
                 return Ok(());
@@ -705,6 +705,19 @@ impl Planner {
             .await?;
         Ok(())
     }
+}
+
+/// Whether the grace period of a Package unwanted since `since` is over.
+fn grace_over(config: &PlannerConfig, published: bool, since: Timestamp, now: Timestamp) -> bool {
+    // With nothing published there is no build to keep; the short grace only
+    // keeps the build logs and attempts through a plan that flaps briefly.
+    let grace = if published {
+        config.unwanted_grace
+    } else {
+        config.unpublished_unwanted_grace
+    };
+    let grace = SignedDuration::try_from(grace).unwrap_or(SignedDuration::MAX);
+    since.checked_add(grace).is_ok_and(|end| end <= now)
 }
 
 struct ProfileResult {
@@ -954,6 +967,25 @@ mod tests {
         p.status.as_mut().unwrap().upstream = None;
         assert!(srcinfo_from_package(&p).is_none());
     }
+
+    #[test]
+    fn deletes_an_unpublished_package_after_the_short_grace() {
+        let config = PlannerConfig {
+            aur_url: String::new(),
+            builtin: None,
+            unwanted_grace: Duration::from_secs(14 * 86400),
+            unpublished_unwanted_grace: Duration::from_secs(86400),
+            scratch: PathBuf::new(),
+        };
+        let since = Timestamp::now();
+        let after = |days: i64| since + SignedDuration::from_hours(24 * days);
+        assert!(!grace_over(&config, false, since, since));
+        assert!(grace_over(&config, false, since, after(1)));
+        assert!(!grace_over(&config, true, since, after(1)));
+        assert!(!grace_over(&config, true, since, after(13)));
+        assert!(grace_over(&config, true, since, after(14)));
+    }
+
     #[test]
     fn trusts_a_known_head_while_last_modified_holds() {
         let now = Timestamp::now();

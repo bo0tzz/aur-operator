@@ -491,7 +491,8 @@ Rules for the controller:
   paru's crates (`aur-depends`, `raur`, `alpm`, `srcinfo`). Official repo
   packages are not Packages.
 - When `wantedBy` becomes empty, the controller sets `unwantedSince`. After a
-  grace period (default 14 days) it deletes the Package. A published Package
+  grace period it deletes the Package: 14 days by default, or 1 day if it has
+  nothing published, since then there is no build to keep. A published Package
   is deleted only once it has the publisher's finalizer, which drops its
   files from the repo first (see "Publisher"). If it is wanted
   again before then, the controller clears `unwantedSince`. An unwanted
