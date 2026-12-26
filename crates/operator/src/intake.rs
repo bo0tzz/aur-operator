@@ -31,6 +31,7 @@ use kube::{Client, Resource, ResourceExt};
 use serde::Deserialize;
 
 use crate::controller::Stores;
+use crate::controller::metrics::Metrics;
 use crate::controller::owned_by;
 use crate::controller::schedule::condition_true;
 use crate::names;
@@ -51,11 +52,11 @@ pub trait Backend: Send + Sync + 'static {
     fn package(&self, name: &str) -> impl Future<Output = anyhow::Result<Option<Package>>> + Send;
 }
 
-pub fn router<B: Backend>(backend: Arc<B>) -> Router {
+pub fn router<B: Backend>(backend: Arc<B>, metrics: Metrics) -> Router {
     Router::new()
         .route(&format!("{}/{{host}}", paths::REPORTS), put(report::<B>))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
-        .with_state(backend)
+        .with_state((backend, metrics))
 }
 
 #[derive(Deserialize)]
@@ -73,19 +74,27 @@ fn text(status: StatusCode, body: impl Into<String>) -> Response {
 }
 
 async fn report<B: Backend>(
-    State(backend): State<Arc<B>>,
+    State((backend, metrics)): State<(Arc<B>, Metrics)>,
     Path(host): Path<String>,
     Query(query): Query<ReportQuery>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    match handle(backend.as_ref(), &host, &query, &headers, &body).await {
+    let response = match handle(backend.as_ref(), &host, &query, &headers, &body).await {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(host, "report: {e:#}");
             text(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
         }
-    }
+    };
+    let (authenticated, result) = match response.status() {
+        StatusCode::OK => (true, "accepted"),
+        StatusCode::BAD_REQUEST => (true, "rejected"),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => (false, "unauthorized"),
+        _ => (false, "error"),
+    };
+    metrics.report(if authenticated { &host } else { "" }, result);
+    response
 }
 
 /// Why a report from an authenticated host was refused: a `ReportRejected` reason and the message.
@@ -458,11 +467,21 @@ mod tests {
     }
 
     async fn put(fake: &Arc<Fake>, uri: &str, token: Option<&str>, body: &str) -> (StatusCode, String) {
+        put_counted(fake, &Metrics::default(), uri, token, body).await
+    }
+
+    async fn put_counted(
+        fake: &Arc<Fake>,
+        metrics: &Metrics,
+        uri: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> (StatusCode, String) {
         let mut req = Request::put(uri);
         if let Some(t) = token {
             req = req.header("authorization", format!("Bearer {t}"));
         }
-        let resp = router(fake.clone())
+        let resp = router(fake.clone(), metrics.clone())
             .oneshot(req.body(Body::from(body.to_owned())).unwrap())
             .await
             .unwrap();
@@ -473,6 +492,30 @@ mod tests {
 
     const URI: &str = "/pacman/reports/shiva?arch=x86_64&profile=znver4";
     const BODY: &str = "paru 2.0.4-1\nfoo 1.2-1\n";
+
+    #[tokio::test]
+    async fn counts_reports_by_host_only_once_authenticated() {
+        let fake = Arc::new(Fake::default());
+        let metrics = Metrics::default();
+        put_counted(&fake, &metrics, URI, Some("shiva-token"), BODY).await;
+        put_counted(&fake, &metrics, URI, Some("nope"), BODY).await;
+        put_counted(
+            &fake,
+            &metrics,
+            "/pacman/reports/shiva?arch=x86_64&profile=nope",
+            Some("shiva-token"),
+            BODY,
+        )
+        .await;
+        let text = metrics.encode();
+        for line in [
+            r#"aur_operator_reports_total{host="shiva",result="accepted"} 1"#,
+            r#"aur_operator_reports_total{host="",result="unauthorized"} 1"#,
+            r#"aur_operator_reports_total{host="shiva",result="rejected"} 1"#,
+        ] {
+            assert!(text.contains(line), "{text}");
+        }
+    }
 
     #[tokio::test]
     async fn stores_reports_and_skips_repeats() {

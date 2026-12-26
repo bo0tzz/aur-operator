@@ -33,6 +33,20 @@ buildCache:
   size: 50Gi
   storageClassName: ""
 
+# The ServiceMonitor, VMServiceScrape and PrometheusRule need the prometheus-operator or VictoriaMetrics operator CRDs.
+metrics:
+  interval: ""
+  serviceMonitor:
+    enabled: false
+    labels: {}
+  vmServiceScrape:
+    enabled: false
+    labels: {}
+  prometheusRule:
+    enabled: false
+    labels: {}
+    hostSilentDays: 7
+
 controller:
   replicas: 2
   maxConcurrentBuilds: 2

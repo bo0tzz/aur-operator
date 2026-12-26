@@ -137,6 +137,7 @@ impl Planner {
         let mut desired_names = BTreeSet::new();
         let mut set_status: BTreeMap<String, PackageSetStatus> = BTreeMap::new();
         let mut planned_profiles = BTreeSet::new();
+        let mut failed_profiles = Vec::new();
         for profile in &profiles {
             let name = profile.name_any();
             let arch = profile.spec.arch;
@@ -172,7 +173,10 @@ impl Planner {
                         }
                     }
                 }
-                Err(e) => tracing::error!(profile = name, "planning failed: {e:#}"),
+                Err(e) => {
+                    tracing::error!(profile = name, "planning failed: {e:#}");
+                    failed_profiles.push(name.clone());
+                }
             }
         }
         for set in &sets {
@@ -206,6 +210,9 @@ impl Planner {
             {
                 tracing::warn!(set = set.name_any(), "writing status: {e:#}");
             }
+        }
+        if !failed_profiles.is_empty() {
+            anyhow::bail!("planning failed for profiles {}", failed_profiles.join(", "));
         }
         Ok(())
     }

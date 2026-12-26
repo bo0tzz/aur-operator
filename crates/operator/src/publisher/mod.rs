@@ -5,6 +5,7 @@ pub mod auth;
 pub mod cluster;
 pub mod http;
 pub mod lock;
+pub mod metrics;
 pub mod needs;
 pub mod pkginfo;
 pub mod signing_key;
@@ -29,6 +30,7 @@ use tokio::io::AsyncWriteExt;
 use self::auth::Uploader;
 use self::cluster::{Cluster, WriteError};
 use self::lock::{LeaseLost, RepoLock};
+use self::metrics::PublisherMetrics;
 use self::needs::Needs;
 use self::pkginfo::{PKGEXT, PkgInfo, split_file_name};
 use self::store::{Store, remove_if_exists, safe_segment};
@@ -116,6 +118,7 @@ pub struct Publisher<C, T> {
     pub tools: T,
     pub store: Store,
     pub config: Config,
+    pub metrics: PublisherMetrics,
     lock: RepoLock,
 }
 
@@ -135,6 +138,7 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             tools,
             store,
             config,
+            metrics: PublisherMetrics::default(),
             lock,
         }
     }
@@ -185,6 +189,20 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
     /// Handles `finish`: publishes a succeeded build, or records a failed one.
     /// Either way the staged files are dropped.
     pub async fn finish(&self, up: &Uploader, req: FinishRequest) -> Result<Vec<Artifact>, PublishError> {
+        let build_failed = matches!(req.result, BuildResult::Failed);
+        let result = self.finish_build(up, req).await;
+        let label = match &result {
+            Ok(_) if build_failed => "failed",
+            Ok(_) => "published",
+            Err(PublishError::Rejected(_)) => "rejected",
+            Err(PublishError::Forbidden(_) | PublishError::Unavailable(_) | PublishError::LeaseLost(_)) => "retry",
+            Err(PublishError::Internal(_)) => "error",
+        };
+        self.metrics.finish(&up.build.spec.profile, label);
+        result
+    }
+
+    async fn finish_build(&self, up: &Uploader, req: FinishRequest) -> Result<Vec<Artifact>, PublishError> {
         let build = build_name(&up.build).to_owned();
         tracing::info!(build, pod = up.pod_name, result = ?req.result, files = ?req.files, "finish");
         // One finish at a time, and only for a build that is still Running
@@ -315,38 +333,13 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         } else if !tokio::fs::try_exists(frozen).await.unwrap_or(false) {
             return Err(reject("nothing was uploaded"));
         }
-        let mut checked = Vec::new();
-        let mut seen = HashSet::new();
-        for name in files {
-            if !safe_segment(name) || !seen.insert(name) {
-                return Err(reject(format!("invalid or repeated file name {name:?}")));
-            }
-            let staged = staging.join(name);
-            if !tokio::fs::try_exists(&staged).await.unwrap_or(false) {
-                return Err(reject(format!("{name} was not uploaded")));
-            }
-            let path = staged.clone();
-            let info = tokio::task::spawn_blocking(move || PkgInfo::read(&path))
-                .await
-                .context("reading .PKGINFO")?
-                .map_err(|e| reject(format!("{name}: {e}")))?;
-            check_package(&up.build, published_version.as_deref(), &info)
-                .map_err(|e| reject(format!("{name}: {e}")))?;
-            let (digest, size) = self.store.digest(&staged).await.context("hashing upload")?;
-            checked.push(Checked {
-                file: info.file_name(),
-                staged,
-                info,
-                digest,
-                size,
-            });
-        }
-        let mut pkgnames = HashSet::new();
-        for c in &checked {
-            if !pkgnames.insert(c.info.pkgname.as_str()) {
-                return Err(reject(format!("more than one package named {}", c.info.pkgname)));
-            }
-        }
+        let checked = self
+            .metrics
+            .timed(
+                "check",
+                self.check_uploads(up, staging, files, published_version.as_deref()),
+            )
+            .await?;
 
         let paths: Vec<PathBuf> = checked.iter().map(|c| c.staged.clone()).collect();
         let needs =
@@ -385,8 +378,11 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             // changed since finish was authorized.
             self.reauthorize(up).await?;
             self.lock.check()?;
-            self.tools
-                .repo_add(&self.store.db_path(&spec.profile, arch), &targets)
+            self.metrics
+                .timed(
+                    "repo_add",
+                    self.tools.repo_add(&self.store.db_path(&spec.profile, arch), &targets),
+                )
                 .await
                 .context("updating the repo database")?;
             Ok(())
@@ -451,6 +447,47 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
         })
     }
 
+    async fn check_uploads(
+        &self,
+        up: &Uploader,
+        staging: &Path,
+        files: &[String],
+        published_version: Option<&str>,
+    ) -> Result<Vec<Checked>, PublishError> {
+        let mut checked = Vec::new();
+        let mut seen = HashSet::new();
+        for name in files {
+            if !safe_segment(name) || !seen.insert(name) {
+                return Err(reject(format!("invalid or repeated file name {name:?}")));
+            }
+            let staged = staging.join(name);
+            if !tokio::fs::try_exists(&staged).await.unwrap_or(false) {
+                return Err(reject(format!("{name} was not uploaded")));
+            }
+            let path = staged.clone();
+            let info = tokio::task::spawn_blocking(move || PkgInfo::read(&path))
+                .await
+                .context("reading .PKGINFO")?
+                .map_err(|e| reject(format!("{name}: {e}")))?;
+            check_package(&up.build, published_version, &info).map_err(|e| reject(format!("{name}: {e}")))?;
+            let (digest, size) = self.store.digest(&staged).await.context("hashing upload")?;
+            checked.push(Checked {
+                file: info.file_name(),
+                staged,
+                info,
+                digest,
+                size,
+            });
+        }
+        let mut pkgnames = HashSet::new();
+        for c in &checked {
+            if !pkgnames.insert(c.info.pkgname.as_str()) {
+                return Err(reject(format!("more than one package named {}", c.info.pkgname)));
+            }
+        }
+        Ok(checked)
+    }
+
     /// Moves new files into the repo and signs any without a signature.
     async fn install(&self, checked: &[Checked], targets: &[PathBuf], is_new: &[bool]) -> Result<(), PublishError> {
         for ((c, target), new) in checked.iter().zip(targets).zip(is_new) {
@@ -464,8 +501,8 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             }
             if *new || !tokio::fs::try_exists(sig_path(target)).await.unwrap_or(false) {
                 self.lock.check()?;
-                self.tools
-                    .sign(target)
+                self.metrics
+                    .timed("sign", self.tools.sign(target))
                     .await
                     .with_context(|| format!("signing {}", c.file))?;
             }

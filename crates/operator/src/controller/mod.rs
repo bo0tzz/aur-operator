@@ -20,6 +20,7 @@ pub mod git;
 pub mod hosts;
 pub mod job;
 pub mod metrics;
+pub mod observe;
 pub mod plan;
 pub mod planner;
 pub mod resolve;
@@ -28,9 +29,10 @@ pub mod schedule;
 pub mod sources;
 pub mod stale;
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use aur_operator_api::crd::{
@@ -148,6 +150,10 @@ pub struct Controller {
     settings: Settings,
     recorder: Recorder,
     metrics: Metrics,
+    /// The uids of the finished builds already counted in the metrics; unset before the first pass.
+    finished: Mutex<Option<HashSet<String>>>,
+    /// API calls on single objects that failed in this pass; the pass carries on past them.
+    failures: AtomicUsize,
 }
 
 /// Starts the watches, waits for the Lease, then runs both loops. Returns
@@ -257,6 +263,7 @@ pub async fn run(
     tracing::info!("watches ready");
     let _ = stores_tx.send(Some(stores.clone()));
 
+    metrics.set_max_concurrent_builds(settings.max_concurrent_builds);
     let identity = crate::lease::identity("aur-operator");
     let elector = Elector::new(client.clone(), &namespace, CONTROLLER_LEASE, identity);
     let renewed = tokio::select! {
@@ -278,15 +285,21 @@ pub async fn run(
         client,
         namespace,
         settings: settings.clone(),
-        metrics,
+        metrics: metrics.clone(),
+        finished: Mutex::new(None),
+        failures: AtomicUsize::new(0),
     });
 
+    metrics.loops_started();
     let s = stores.clone();
     let planning = tokio::spawn(async move {
         loop {
-            if let Err(e) = planner.plan(&s.sets, &s.sources, &s.profiles, &s.packages).await {
+            let started = Instant::now();
+            let planned = planner.plan(&s.sets, &s.sources, &s.profiles, &s.packages).await;
+            if let Err(e) = &planned {
                 tracing::error!("planning: {e:#}");
             }
+            metrics.loop_run("planner", planned.is_ok(), started.elapsed());
             tokio::select! {
                 _ = plan_now.notified() => {}
                 _ = tokio::time::sleep(settings.poll_interval) => {}
@@ -329,21 +342,34 @@ const QUOTA_RETRY: Duration = Duration::from_secs(60);
 impl Controller {
     /// One reconciler pass. Returns when to run again at the latest.
     async fn reconcile(&self, s: &Stores) -> Duration {
+        let started = Instant::now();
+        self.failures.store(0, Ordering::Relaxed);
+        let mut ok = true;
         let mut next = RESYNC;
         if let Err(e) = self.profile_configs(s).await {
+            ok = false;
             tracing::warn!("writing profile ConfigMaps: {e:#}");
         }
         self.host_tokens(s).await;
         match self.sync_builds(s).await {
             Ok(Some(d)) => next = next.min(d),
             Ok(None) => {}
-            Err(e) => tracing::warn!("syncing builds: {e:#}"),
+            Err(e) => {
+                ok = false;
+                tracing::warn!("syncing builds: {e:#}");
+            }
         }
         match self.sync_packages(s).await {
             Ok(Some(d)) => next = next.min(d),
             Ok(None) => {}
-            Err(e) => tracing::warn!("syncing packages: {e:#}"),
+            Err(e) => {
+                ok = false;
+                tracing::warn!("syncing packages: {e:#}");
+            }
         }
+        self.observe(s);
+        let ok = ok && self.failures.load(Ordering::Relaxed) == 0;
+        self.metrics.loop_run("reconciler", ok, started.elapsed());
         next
     }
 
@@ -385,6 +411,7 @@ impl Controller {
                 match jobs_api.get_opt(&job_name).await {
                     Ok(j) => fetched = j.filter(|j| owned_by(j, build.as_ref())),
                     Err(e) => {
+                        self.failed();
                         tracing::warn!(build = build.name_any(), "getting Job {job_name}: {e:#}");
                         requeue = Some(requeue.map_or(RETRY, |r: Duration| r.min(RETRY)));
                         continue;
@@ -409,6 +436,7 @@ impl Controller {
                 let current = match packages_api.get_opt(&build.spec.package).await {
                     Ok(p) => p,
                     Err(e) => {
+                        self.failed();
                         tracing::warn!(build = build.name_any(), "reading its Package: {e:#}");
                         continue;
                     }
@@ -425,6 +453,7 @@ impl Controller {
                         Ok(Some(j)) if !owned_by(&j, build.as_ref()) => {}
                         Ok(Some(_)) => continue,
                         Err(e) => {
+                            self.failed();
                             tracing::warn!(build = build.name_any(), "getting Job {job_name}: {e:#}");
                             continue;
                         }
@@ -433,7 +462,10 @@ impl Controller {
                     match builds_api.delete(&build.name_any(), &DeleteParams::default()).await {
                         Ok(_) => {}
                         Err(kube::Error::Api(e)) if e.code == 404 => {}
-                        Err(e) => tracing::warn!(build = build.name_any(), "deleting: {e}"),
+                        Err(e) => {
+                            self.failed();
+                            tracing::warn!(build = build.name_any(), "deleting: {e}");
+                        }
                     }
                     continue;
                 }
@@ -472,6 +504,7 @@ impl Controller {
                         }
                         Ok(None) => continue,
                         Err(e) => {
+                            self.failed();
                             tracing::warn!(build = build.name_any(), "getting Job {job_name}: {e:#}");
                             continue;
                         }
@@ -493,6 +526,7 @@ impl Controller {
                         continue;
                     }
                     Err(e) => {
+                        self.failed();
                         tracing::warn!(build = build.name_any(), "creating the Job: {e}");
                         requeue = Some(requeue.map_or(RETRY, |r: Duration| r.min(RETRY)));
                         continue;
@@ -530,7 +564,10 @@ impl Controller {
             Ok(_) => {}
             // Someone else (the publisher) wrote first; the next pass sees it.
             Err(kube::Error::Api(e)) if e.code == 409 => {}
-            Err(e) => tracing::warn!(build = build.name_any(), "writing status: {e}"),
+            Err(e) => {
+                self.failed();
+                tracing::warn!(build = build.name_any(), "writing status: {e}");
+            }
         }
     }
 
@@ -593,7 +630,10 @@ impl Controller {
                 match packages_api.replace_status(&name, &PostParams::default(), &obj).await {
                     Ok(_) => {}
                     Err(kube::Error::Api(e)) if e.code == 409 => {}
-                    Err(e) => tracing::warn!(package = name, "writing status: {e}"),
+                    Err(e) => {
+                        self.failed();
+                        tracing::warn!(package = name, "writing status: {e}");
+                    }
                 }
             }
 
@@ -605,7 +645,10 @@ impl Controller {
                 match builds_api.delete(&gone, &dp).await {
                     Ok(_) => tracing::info!(build = gone, "deleted an old build"),
                     Err(kube::Error::Api(e)) if e.code == 404 => {}
-                    Err(e) => tracing::warn!(build = gone, "deleting: {e}"),
+                    Err(e) => {
+                        self.failed();
+                        tracing::warn!(build = gone, "deleting: {e}");
+                    }
                 }
             }
         }
@@ -614,9 +657,11 @@ impl Controller {
         // Oldest first. A Package whose dependencies aren't published isn't
         // due, so dependencies always go before what needs them.
         due.sort_by_key(|p| (p.metadata.creation_timestamp.as_ref().map(|t| t.0), p.name_any()));
+        let mut queued: BTreeMap<String, i64> = BTreeMap::new();
         for package in due {
             if running >= self.settings.max_concurrent_builds {
-                break;
+                *queued.entry(package.spec.profile.clone()).or_default() += 1;
+                continue;
             }
             let Some(profile) = profiles.iter().find(|p| p.name_any() == package.spec.profile) else {
                 continue;
@@ -628,6 +673,7 @@ impl Controller {
                 Ok(Some(p)) => p,
                 Ok(None) => continue,
                 Err(e) => {
+                    self.failed();
                     tracing::warn!(package = package.name_any(), "rereading before a build: {e}");
                     continue;
                 }
@@ -652,10 +698,36 @@ impl Controller {
                     running += 1;
                     tracing::info!(build = build.name_any(), ?reason, attempt, "started a build");
                 }
-                Err(e) => tracing::warn!(build = build.name_any(), "creating: {e}"),
+                Err(e) => {
+                    self.failed();
+                    tracing::warn!(build = build.name_any(), "creating: {e}");
+                }
             }
         }
+        self.metrics.set_queued(
+            profiles.iter().map(|p| p.metadata.name.as_deref().unwrap_or_default()),
+            &queued,
+        );
         Ok(next)
+    }
+
+    fn failed(&self) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn observe(&self, s: &Stores) {
+        let builds = s.builds.state();
+        let finished = observe::newly_finished(&mut self.finished.lock().unwrap(), &builds);
+        for f in finished {
+            self.metrics.build_finished(&f.profile, f.result, f.took);
+        }
+        let snapshot = observe::snapshot(
+            &usable_profiles(&s.profiles),
+            &s.packages.state(),
+            &builds,
+            &s.hosts.state(),
+        );
+        self.metrics.set_snapshot(&snapshot);
     }
 
     /// A Kubernetes Event when a Package starts failing or fails anew.

@@ -24,6 +24,10 @@ pub fn router<C: Cluster, T: RepoTools>(publisher: Arc<Publisher<C, T>>) -> Rout
         .route("/api/v1/builds/{build}/files/{file}", put(put_file::<C, T>))
         .route("/api/v1/builds/{build}/log", put(put_log::<C, T>).get(get_log::<C, T>))
         .route("/api/v1/builds/{build}/finish", post(finish::<C, T>))
+        .route_layer(axum::middleware::from_fn_with_state(
+            publisher.metrics.clone(),
+            super::metrics::track,
+        ))
         .route(paths::SETUP, get(setup::<C, T>))
         .route("/healthz", get(|| async { "ok" }))
         .nest_service(paths::REPO, repo)

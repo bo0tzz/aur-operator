@@ -729,6 +729,20 @@ async fn http_flow() {
         "{body}"
     );
     assert!(body.contains("sudo aur-operator-report setup"), "{body}");
+
+    let metrics = p.metrics.encode();
+    for line in [
+        r#"aur_operator_publisher_requests_total{route="file",method="PUT",code="401"} 2"#,
+        r#"aur_operator_publisher_requests_total{route="file",method="PUT",code="204"} 1"#,
+        r#"aur_operator_publisher_requests_total{route="finish",method="POST",code="200"} 1"#,
+        r#"aur_operator_publisher_finishes_total{profile="znver4",result="published"} 1"#,
+        r#"aur_operator_publisher_step_duration_seconds_count{step="check"} 1"#,
+        r#"aur_operator_publisher_step_duration_seconds_count{step="sign"} 1"#,
+        r#"aur_operator_publisher_step_duration_seconds_count{step="repo_add"} 1"#,
+    ] {
+        assert!(metrics.contains(line), "{metrics}");
+    }
+    assert!(!metrics.contains("/pacman"), "{metrics}");
 }
 
 async fn publish_paru(e: &Env) {

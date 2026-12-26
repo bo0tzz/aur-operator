@@ -48,6 +48,9 @@ struct PublisherArgs {
     /// Address to listen on.
     #[arg(long, env = "PUBLISHER_LISTEN", default_value = "0.0.0.0:8080")]
     listen: SocketAddr,
+    /// Address `/metrics` is served on.
+    #[arg(long, env = "PUBLISHER_METRICS_LISTEN", default_value = "0.0.0.0:9090")]
+    metrics_listen: SocketAddr,
     /// The store: a volume shared by all publisher replicas.
     #[arg(long, env = "PUBLISHER_DATA_DIR", default_value = "/data")]
     data_dir: PathBuf,
@@ -160,6 +163,16 @@ async fn run_publisher(args: PublisherArgs) -> anyhow::Result<()> {
             if let Err(e) = p.drop_deleted().await {
                 tracing::error!("dropping deleted Packages from the repo: {e:#}");
             }
+        }
+    });
+
+    let metrics = publisher.metrics.clone();
+    let metrics_app =
+        axum::Router::new().route("/metrics", axum::routing::get(move || async move { metrics.encode() }));
+    let metrics_listener = tokio::net::TcpListener::bind(args.metrics_listen).await?;
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(metrics_listener, metrics_app).await {
+            tracing::error!("serving metrics: {e}");
         }
     });
 
