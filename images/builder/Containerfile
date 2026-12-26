@@ -1,5 +1,5 @@
 # Build context: the repository root.
-FROM docker.io/archlinux/archlinux:base-devel@sha256:1df16287618214a4c886e3a8c37b495e0fabd0f1d2403f8f284be962af0eb058 AS base
+FROM docker.io/archlinux/archlinux:multilib-devel@sha256:e72aee2bfe7e5749dd1469ef0931c481c80a72e9a202f42bead6a90c7ffe645d AS base
 
 FROM base AS build
 RUN pacman -Syu --noconfirm --needed rustup
@@ -11,7 +11,12 @@ COPY crates crates
 RUN cargo build --release --locked -p aur-operator-builder
 
 FROM base
-RUN pacman -Syu --noconfirm --needed ccache git \
+# The image drops most locale data, which locale-gen needs.
+RUN sed -i "/^NoExtract/d" /etc/pacman.conf \
+ && pacman -Syu --noconfirm --needed ccache git \
+ && pacman -S --noconfirm glibc \
+ && printf "%s.UTF-8 UTF-8\n" en_US de_DE > /etc/locale.gen \
+ && locale-gen \
  && pacman -Scc --noconfirm \
  && rm -rf /var/lib/pacman/sync/* /etc/pacman.d/gnupg
 RUN useradd --create-home --uid 1000 --user-group builder \

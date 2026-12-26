@@ -109,7 +109,7 @@ impl Build {
         self.stage("building");
         let built = self
             .log
-            .run(self.user.cmd("makepkg", ["--noconfirm", "--nosign"]).dir(&self.dir));
+            .run(self.user.makepkg(&["--noconfirm", "--nosign"]).dir(&self.dir));
         self.user.kill_all();
         built?;
 
@@ -134,6 +134,8 @@ impl Build {
             self.log
                 .line("no /config/pacman.conf, using the image's default (official repos only)");
         }
+        // Code that talks to D-Bus fails without one; the image leaves it out.
+        self.log.run(cmd!("systemd-machine-id-setup"))?;
         self.log.run(cmd!("pacman-key", "--init"))?;
         self.log.run(cmd!("pacman-key", "--populate", "archlinux"))?;
 
@@ -264,7 +266,7 @@ impl Build {
                 // hold a pipe open forever.
                 let generated = Path::new(STATE).join(".SRCINFO");
                 let printed = self.log.run_to(
-                    self.user.cmd("makepkg", ["--printsrcinfo"]).dir(&self.dir),
+                    self.user.makepkg(&["--printsrcinfo"]).dir(&self.dir),
                     File::create(&generated)?,
                 );
                 self.user.kill_all();
