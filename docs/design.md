@@ -1256,43 +1256,6 @@ inside a span carries its trace and span IDs (`openTelemetry.traceId` and
 `openTelemetry.spanId`), so a log view can link to the trace. `RUST_LOG`
 sets the level, as before; only spans at that level or above are exported.
 
-### Dashboards
-
-Two Grafana dashboards are in `charts/aur-operator/dashboards/`, as plain
-dashboard JSON:
-
-- `aur-operator` (`aur-operator-overview`): builds, build slots and
-  durations, every published or failing package with its state and when it
-  was last published, hosts and their reports, the repository's size, the
-  controller's loops and AUR requests, and the publisher. A package links
-  to its dashboard; the package picker also takes a name typed in, for a
-  package that is neither yet.
-- `aur-operator: package` (`aur-operator-package`): one package's build
-  state and last publish, its profile's builds, and its traces and logs.
-
-Datasources are template variables, never fixed UIDs, and the queries are
-PromQL, so the dashboards run on Prometheus and VictoriaMetrics with only
-the datasources picked. Traces and logs need a query language per backend,
-so the package dashboard has a collapsed row for each pair, with its own
-datasource variables:
-
-| Row | Traces | Logs |
-|---|---|---|
-| VictoriaTraces and VictoriaLogs | a `jaeger` datasource, e.g. VictoriaTraces' `/select/jaeger` | the VictoriaLogs plugin, with the fields the victoria-logs-single chart's Vector writes (`kubernetes.pod_namespace`, `kubernetes.pod_name`, `log.package`) |
-| Tempo and Loki | a `tempo` datasource (VictoriaTraces' `/select/tempo` works too) | `loki`, with `namespace` and `pod` labels |
-
-The traces are those with a span whose `package` attribute is the package,
-from the service `aur-operator-controller` (the hidden `service` variable).
-The logs are the controller's and publisher's JSON lines with that
-`package` field, and the output of the package's build pods, named
-`{package}.{n}-{suffix}`. A build whose name is over 63 characters has a
-shortened Job name, and its pods' output isn't matched.
-
-The chart's `dashboards` values ship them as a `GrafanaDashboard` per
-dashboard (grafana-operator) or one ConfigMap with the `grafana_dashboard`
-label for Grafana's sidecar. Both are off by default. Importing the JSON by
-hand works too.
-
 ## Repository layout
 
 ```
