@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use alpm::{Alpm, SigLevel};
@@ -133,8 +133,8 @@ struct AurError(anyhow::Error);
 struct Aur {
     rpc: AurRpc,
     /// Parsed for a round, and dropped after it.
-    archive: Option<Archive>,
-    memo: std::sync::Mutex<Memo>,
+    archive: Option<Arc<Archive>>,
+    memo: Arc<Mutex<Memo>>,
 }
 
 #[derive(Default)]
@@ -177,6 +177,22 @@ impl Aur {
 
     fn last_modified(&self, pkgbase: &str) -> Option<i64> {
         self.memo.lock().unwrap().fresh.get(pkgbase).copied()
+    }
+
+    /// aur-depends' choice between AUR packages that provide a dependency.
+    /// Without one it takes whichever its hash set yields first, which can
+    /// differ from round to round.
+    fn provider_choice(&self, preferred: BTreeSet<String>) -> impl Fn(&str, &[&str]) -> usize + 'static {
+        let archive = self.archive.clone();
+        let memo = self.memo.clone();
+        move |_, pkgs| {
+            let memo = memo.lock().unwrap();
+            let votes = |name: &str| match memo.answers.get(name) {
+                Some(pkg) => pkg.num_votes,
+                None => archive.as_ref().and_then(|a| a.info(name)).map_or(0, |p| p.num_votes),
+            };
+            pick_provider(pkgs, &preferred, votes)
+        }
     }
 
     /// Asks the RPC about `names` and keeps what it says for the round.
@@ -287,6 +303,18 @@ impl raur::Raur for Aur {
     }
 }
 
+/// The first of `pkgs` that is `preferred`, else the one with the most votes,
+/// else the first.
+fn pick_provider(pkgs: &[&str], preferred: &BTreeSet<String>, votes: impl Fn(&str) -> u32) -> usize {
+    if let Some(i) = pkgs.iter().position(|p| preferred.contains(*p)) {
+        return i;
+    }
+    pkgs.iter()
+        .enumerate()
+        .min_by_key(|(_, p)| std::cmp::Reverse(votes(p)))
+        .map_or(0, |(i, _)| i)
+}
+
 fn archive_refresh_due(age: Option<Duration>, behind: bool) -> bool {
     match age {
         None => true,
@@ -365,15 +393,17 @@ impl Resolver {
 
     /// Resolves `targets` (reported pkgnames) and `deps` (dependency
     /// strings), with the PKGBUILD repos taking priority over the AUR in
-    /// the order given.
+    /// the order given. Where several AUR packages provide a dependency, one
+    /// in `preferred` or `targets` is picked over the others.
     pub async fn resolve(
         &self,
         arch: Arch,
         targets: Vec<String>,
         deps: Vec<String>,
         sources: Vec<ScannedSource>,
+        preferred: BTreeSet<String>,
     ) -> anyhow::Result<Resolved> {
-        self.run(move |state| state.resolve(arch, &targets, &deps, &sources))
+        self.run(move |state| state.resolve(arch, &targets, &deps, &sources, &preferred))
             .await
     }
 
@@ -400,8 +430,9 @@ impl State {
                 self.archive_checked = None;
                 None
             }),
-        };
-        let packages = self.aur.archive.as_ref().map(Archive::len);
+        }
+        .map(Arc::new);
+        let packages = self.aur.archive.as_deref().map(Archive::len);
         tracing::debug!(packages, "read the AUR's metadata archive");
         self.aur.begin_round();
         self.in_round = true;
@@ -517,6 +548,7 @@ impl State {
         targets: &[String],
         deps: &[String],
         sources: &[ScannedSource],
+        preferred: &BTreeSet<String>,
     ) -> anyhow::Result<Resolved> {
         if !self.in_round {
             self.begin_round(&[]);
@@ -547,6 +579,7 @@ impl State {
             .collect();
         // Reported names are exact pkgnames: don't swap one for a provider.
         let flags = Flags::new() & !Flags::TARGET_PROVIDES;
+        let preferred: BTreeSet<String> = preferred.iter().chain(targets).cloned().collect();
 
         let mut out = Resolved::default();
         let mut seen = BTreeSet::new();
@@ -599,7 +632,9 @@ impl State {
 
         if !targets.is_empty() {
             let mut cache = raur::Cache::new();
-            let resolver = aur_depends::Resolver::new(alpm, &mut cache, raur, flags).pkgbuild_repos(repos());
+            let resolver = aur_depends::Resolver::new(alpm, &mut cache, raur, flags)
+                .pkgbuild_repos(repos())
+                .provider_callback(raur.provider_choice(preferred.clone()));
             let actions = rt
                 .block_on(resolver.resolve_targets(targets))
                 .context("resolving the reported packages")?;
@@ -608,7 +643,9 @@ impl State {
         }
         if !deps.is_empty() {
             let mut cache = raur::Cache::new();
-            let resolver = aur_depends::Resolver::new(alpm, &mut cache, raur, flags).pkgbuild_repos(repos());
+            let resolver = aur_depends::Resolver::new(alpm, &mut cache, raur, flags)
+                .pkgbuild_repos(repos())
+                .provider_callback(raur.provider_choice(preferred.clone()));
             let none: &[String] = &[];
             let actions = rt
                 .block_on(resolver.resolve_depends(deps, none))
@@ -772,7 +809,10 @@ mod tests {
         };
         r.begin_round(strings(&["foo-app"])).await.unwrap();
         let targets = strings(&["foo-app", "bar", "pacman", "nowhere"]);
-        let resolved = r.resolve(Arch::X86_64, targets, vec![], vec![source]).await.unwrap();
+        let resolved = r
+            .resolve(Arch::X86_64, targets, vec![], vec![source], BTreeSet::new())
+            .await
+            .unwrap();
         let bases: BTreeMap<&str, &Origin> = resolved.bases.iter().map(|b| (b.pkgbase.as_str(), &b.origin)).collect();
         assert_eq!(bases.len(), 3, "{resolved:#?}");
         assert_eq!(bases["foo-app"], &Origin::Aur);
@@ -812,7 +852,13 @@ mod tests {
 
         // Dependency strings resolve too, e.g. a split package's own needs.
         let deps = r
-            .resolve(Arch::X86_64, vec![], strings(&["libfoo>=2", "glibc"]), vec![])
+            .resolve(
+                Arch::X86_64,
+                vec![],
+                strings(&["libfoo>=2", "glibc"]),
+                vec![],
+                BTreeSet::new(),
+            )
             .await
             .unwrap();
         // Without the source only the AUR's libfoo 1 exists, which doesn't fit.
@@ -839,7 +885,10 @@ mod tests {
 
         r.begin_round(vec![]).await.unwrap();
         let targets = strings(&["foo-app", "nowhere"]);
-        let resolved = r.resolve(Arch::X86_64, targets.clone(), vec![], vec![]).await.unwrap();
+        let resolved = r
+            .resolve(Arch::X86_64, targets.clone(), vec![], vec![], BTreeSet::new())
+            .await
+            .unwrap();
         assert_eq!(pkgbases(&resolved), ["foo-app", "libfoo-git", "newlib"]);
         assert_eq!(resolved.missing, ["nowhere".to_owned()].into());
         assert!(resolved.unchecked.is_empty(), "{resolved:#?}");
@@ -855,7 +904,13 @@ mod tests {
 
         // Within the round an answer is kept.
         let again = r
-            .resolve(Arch::X86_64, vec![], strings(&["newlib", "libfoo"]), vec![])
+            .resolve(
+                Arch::X86_64,
+                vec![],
+                strings(&["newlib", "libfoo"]),
+                vec![],
+                BTreeSet::new(),
+            )
             .await
             .unwrap();
         assert_eq!(pkgbases(&again), ["libfoo-git", "newlib"]);
@@ -865,7 +920,10 @@ mod tests {
         // The next round remembers what the RPC didn't have, and asks again
         // only about what it had.
         r.begin_round(vec![]).await.unwrap();
-        let resolved = r.resolve(Arch::X86_64, targets, vec![], vec![]).await.unwrap();
+        let resolved = r
+            .resolve(Arch::X86_64, targets, vec![], vec![], BTreeSet::new())
+            .await
+            .unwrap();
         assert_eq!(pkgbases(&resolved), ["foo-app", "libfoo-git", "newlib"]);
         assert_eq!(resolved.missing, ["nowhere".to_owned()].into());
         assert_eq!(bench.rpc.asked()[2..], [strings(&["newlib"])]);
@@ -877,7 +935,7 @@ mod tests {
         let (restarted, restarted_metrics) = bench.resolver();
         restarted.begin_round(vec![]).await.unwrap();
         let resolved = restarted
-            .resolve(Arch::X86_64, strings(&["libfoo-git"]), vec![], vec![])
+            .resolve(Arch::X86_64, strings(&["libfoo-git"]), vec![], vec![], BTreeSet::new())
             .await
             .unwrap();
         assert_eq!(pkgbases(&resolved), ["libfoo-git"]);
@@ -896,6 +954,56 @@ mod tests {
             text.contains(r#"aur_operator_aur_archive_fetches_total{result="not_modified"} 1"#),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn of_several_providers_one_already_wanted_is_picked_else_the_most_voted() {
+        let server = |name: &str, abi: &str, votes: u32| {
+            let mut pkg = with_provides(aur_pkg(name, "21-1", &["glibc"], &[]), &[abi]);
+            pkg["NumVotes"] = votes.into();
+            pkg
+        };
+        let bench = Bench::new(
+            &[
+                aur_pkg("driver-git", "1-1", &["glibc"], &["X-ABI=24.4"]),
+                server("server-patched", "X-ABI=24.4", 2),
+                server("server-git", "X-ABI=24.4", 50),
+                server("server-tearfree", "X-ABI=24.4", 1),
+                server("server-new", "X-ABI=26.0", 900),
+            ],
+            FakeRpc::default(),
+        )
+        .await;
+        let (r, _) = bench.resolver();
+
+        for _ in 0..5 {
+            r.begin_round(vec![]).await.unwrap();
+            let resolved = r
+                .resolve(Arch::X86_64, strings(&["driver-git"]), vec![], vec![], BTreeSet::new())
+                .await
+                .unwrap();
+            assert_eq!(pkgbases(&resolved), ["driver-git", "server-git"]);
+
+            let resolved = r
+                .resolve(
+                    Arch::X86_64,
+                    strings(&["driver-git", "server-tearfree"]),
+                    vec![],
+                    vec![],
+                    BTreeSet::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(pkgbases(&resolved), ["driver-git", "server-tearfree"]);
+
+            let preferred = ["server-patched".to_owned()].into();
+            let resolved = r
+                .resolve(Arch::X86_64, vec![], strings(&["X-ABI=24.4"]), vec![], preferred)
+                .await
+                .unwrap();
+            assert_eq!(pkgbases(&resolved), ["server-patched"]);
+            r.end_round().await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -919,7 +1027,7 @@ mod tests {
         let (r, _) = bench.resolver();
         r.begin_round(strings(&["libfoo-git", "libbar-git"])).await.unwrap();
         let resolved = r
-            .resolve(Arch::X86_64, strings(&["foo-app"]), vec![], vec![])
+            .resolve(Arch::X86_64, strings(&["foo-app"]), vec![], vec![], BTreeSet::new())
             .await
             .unwrap();
         assert_eq!(pkgbases(&resolved), ["foo-app", "libbar-git"]);
@@ -946,7 +1054,10 @@ mod tests {
         for _round in 0..2 {
             r.begin_round(strings(&["foo-app"])).await.unwrap();
             let targets = strings(&["foo-app", "newpkg"]);
-            let resolved = r.resolve(Arch::X86_64, targets, vec![], vec![]).await.unwrap();
+            let resolved = r
+                .resolve(Arch::X86_64, targets, vec![], vec![], BTreeSet::new())
+                .await
+                .unwrap();
             assert_eq!(pkgbases(&resolved), ["foo-app", "libfoo"]);
             assert!(
                 resolved.bases.iter().all(|b| b.last_modified.is_none()),
@@ -956,7 +1067,7 @@ mod tests {
             assert_eq!(resolved.unchecked, ["newpkg".to_owned()].into());
             // Another resolution, e.g. another profile's, has its own.
             let other = r
-                .resolve(Arch::X86_64, strings(&["libfoo"]), vec![], vec![])
+                .resolve(Arch::X86_64, strings(&["libfoo"]), vec![], vec![], BTreeSet::new())
                 .await
                 .unwrap();
             assert!(other.unchecked.is_empty(), "{other:#?}");
@@ -986,7 +1097,10 @@ mod tests {
 
         r.begin_round(strings(&["xf86-input-foo-git"])).await.unwrap();
         let targets = strings(&["xf86-input-foo-git", "paru-debug"]);
-        let resolved = r.resolve(Arch::X86_64, targets, vec![], vec![]).await.unwrap();
+        let resolved = r
+            .resolve(Arch::X86_64, targets, vec![], vec![], BTreeSet::new())
+            .await
+            .unwrap();
         assert_eq!(pkgbases(&resolved), ["libfoo", "xf86-input-foo-git"]);
         assert_eq!(resolved.targets["xf86-input-foo-git"], "xf86-input-foo-git");
         let lacking = strings(&["X-ABI-XINPUT_VERSION", "libwpe-1.0.so", "paru-debug"]);
@@ -1010,7 +1124,10 @@ mod tests {
 
         r.begin_round(strings(&["foo-app"])).await.unwrap();
         let targets = strings(&["foo-app", "newpkg"]);
-        let resolved = r.resolve(Arch::X86_64, targets.clone(), vec![], vec![]).await.unwrap();
+        let resolved = r
+            .resolve(Arch::X86_64, targets.clone(), vec![], vec![], BTreeSet::new())
+            .await
+            .unwrap();
         assert_eq!(pkgbases(&resolved), ["foo-app"]);
         assert_eq!(resolved.missing, ["newpkg".to_owned()].into());
         r.end_round().await.unwrap();
@@ -1019,7 +1136,10 @@ mod tests {
 
         bench.rpc.fails.store(false, Ordering::SeqCst);
         r.begin_round(strings(&["foo-app"])).await.unwrap();
-        let resolved = r.resolve(Arch::X86_64, targets, vec![], vec![]).await.unwrap();
+        let resolved = r
+            .resolve(Arch::X86_64, targets, vec![], vec![], BTreeSet::new())
+            .await
+            .unwrap();
         assert_eq!(pkgbases(&resolved), ["foo-app", "newpkg"]);
         r.end_round().await.unwrap();
     }
@@ -1040,7 +1160,7 @@ mod tests {
 
         r.begin_round(vec![]).await.unwrap();
         let resolved = r
-            .resolve(Arch::X86_64, strings(&["foo-app"]), vec![], vec![])
+            .resolve(Arch::X86_64, strings(&["foo-app"]), vec![], vec![], BTreeSet::new())
             .await
             .unwrap();
         assert_eq!(pkgbases(&resolved), ["foo-app", "libfoo"]);
@@ -1055,7 +1175,7 @@ mod tests {
         bench.rpc.fails.store(true, Ordering::SeqCst);
         r.begin_round(vec![]).await.unwrap();
         let failed = r
-            .resolve(Arch::X86_64, strings(&["foo-app"]), vec![], vec![])
+            .resolve(Arch::X86_64, strings(&["foo-app"]), vec![], vec![], BTreeSet::new())
             .await
             .unwrap_err();
         assert!(
@@ -1068,7 +1188,7 @@ mod tests {
         bench.archive.fails.store(false, Ordering::SeqCst);
         r.begin_round(vec![]).await.unwrap();
         let resolved = r
-            .resolve(Arch::X86_64, strings(&["foo-app"]), vec![], vec![])
+            .resolve(Arch::X86_64, strings(&["foo-app"]), vec![], vec![], BTreeSet::new())
             .await
             .unwrap();
         assert_eq!(pkgbases(&resolved), ["foo-app"]);
@@ -1089,7 +1209,7 @@ mod tests {
         bench.with_archive = false;
         let (r, metrics) = bench.resolver();
         let resolved = r
-            .resolve(Arch::X86_64, strings(&["foo-app"]), vec![], vec![])
+            .resolve(Arch::X86_64, strings(&["foo-app"]), vec![], vec![], BTreeSet::new())
             .await
             .unwrap();
         assert_eq!(resolved.missing, ["libfoo".to_owned()].into());
@@ -1112,7 +1232,7 @@ mod tests {
         let (r, _) = bench.resolver();
 
         let targets = r
-            .resolve(Arch::X86_64, vec!["foo-app".into()], vec![], vec![])
+            .resolve(Arch::X86_64, vec!["foo-app".into()], vec![], vec![], BTreeSet::new())
             .await
             .unwrap_err();
         assert!(
@@ -1121,7 +1241,7 @@ mod tests {
         );
 
         let deps = r
-            .resolve(Arch::X86_64, vec![], vec!["libfoo".into()], vec![])
+            .resolve(Arch::X86_64, vec![], vec!["libfoo".into()], vec![], BTreeSet::new())
             .await
             .unwrap_err();
         assert!(
