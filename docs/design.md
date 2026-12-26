@@ -775,7 +775,9 @@ slots, a fifo at `/build/jobserver`, and passes it to makepkg in its
 environment as `MAKEFLAGS=-j{N} --jobserver-auth=fifo:/build/jobserver`.
 make, ninja, cargo and GCC's `-flto=auto` all take their jobs from it, so
 a make that runs ninja, or a link that runs LTO jobs, shares the `{N}`
-slots rather than starting its own. ninja reads no count from the
+slots rather than starting its own. As in make's protocol, each tool the
+PKGBUILD starts itself runs one job without a token, so tools it runs in
+parallel can go past `{N}` by one each. ninja reads no count from the
 environment, so once ninja is installed the image's `ninja` wrapper goes
 first in `PATH`. It joins the jobserver, or passes `-j{N}` when there is
 none (when the profile sets its own `MAKEFLAGS`, or make runs it with a
