@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.4.0](https://github.com/bo0tzz/aur-operator/compare/v0.3.1...v0.4.0) (2026-12-26)
+
+
+### Features
+
+* **builder:** no -debug packages by default ([#53](https://github.com/bo0tzz/aur-operator/issues/53)) ([86c77bf](https://github.com/bo0tzz/aur-operator/commit/86c77bf0cd31b2c66a39cd8032dcf86792231b88))
+* **builder:** share a default build jobserver and cap more build tools ([#56](https://github.com/bo0tzz/aur-operator/issues/56)) ([69debe1](https://github.com/bo0tzz/aur-operator/commit/69debe1c7d25344eb8483a6127dbc96ee376ca53))
+* metrics for builds, loops, hosts and the publisher, with scrape objects and alerts in the chart ([#59](https://github.com/bo0tzz/aur-operator/issues/59)) ([327cf2f](https://github.com/bo0tzz/aur-operator/commit/327cf2f15e8f1897248cf5ce551e0d42ff2b2111))
+* rebuild packages whose libraries or language version moved on ([#57](https://github.com/bo0tzz/aur-operator/issues/57)) ([7009035](https://github.com/bo0tzz/aur-operator/commit/70090359e1f6a2ab2ae6f4baa9402d052a890360))
+* traces from report to publish over OTLP, and JSON logs with trace IDs ([#60](https://github.com/bo0tzz/aur-operator/issues/60)) ([1c07e80](https://github.com/bo0tzz/aur-operator/commit/1c07e8040546ce3a42cc5a71f47c12447f55f997))
+
+
+### Bug Fixes
+
+* **builder:** build in the environment devtools gives: multilib-devel, a login shell, locales and a machine ID ([#52](https://github.com/bo0tzz/aur-operator/issues/52)) ([b07fab8](https://github.com/bo0tzz/aur-operator/commit/b07fab8c28acffb5ef5709828b6859216288c3cf))
+* **controller:** a reported package another target pulls in as a provider stays a target ([#51](https://github.com/bo0tzz/aur-operator/issues/51)) ([50855df](https://github.com/bo0tzz/aur-operator/commit/50855df93ad7e80b4c2dff1b6fc1319c61ea7adc))
+* **controller:** unwanted Packages with nothing published are deleted after a day ([#54](https://github.com/bo0tzz/aur-operator/issues/54)) ([530712d](https://github.com/bo0tzz/aur-operator/commit/530712d33c0ad8a4c98607599b21773256fedd31))
+* **deps:** update docker.io/archlinux/archlinux:base-devel docker digest to 0de304f ([#42](https://github.com/bo0tzz/aur-operator/issues/42)) ([58b1936](https://github.com/bo0tzz/aur-operator/commit/58b1936b48fe215ab27b86fd00dc51f045e8f989))
+* **deps:** update rust crate serde-saphyr to v3.2.0 ([#49](https://github.com/bo0tzz/aur-operator/issues/49)) ([d4a8dbc](https://github.com/bo0tzz/aur-operator/commit/d4a8dbc4b366833862bdb59a4d1434b25fa4a94e))
+
 ## [0.3.1](https://github.com/bo0tzz/aur-operator/compare/v0.3.0...v0.3.1) (2026-12-26)
 
 
