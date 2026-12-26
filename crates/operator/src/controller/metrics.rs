@@ -460,6 +460,7 @@ mod tests {
                 packages: Some(12),
             },
         );
+        s.last_build_finished = Some(1_800_000_000.0);
         s.published_at
             .push(("znver4.paru".into(), "znver4".into(), 1_800_000_000.0));
         m.set_snapshot(&s);
