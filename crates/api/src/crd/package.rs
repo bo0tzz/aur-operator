@@ -8,6 +8,10 @@ use super::{Artifact, Condition, Phase, Time};
 /// drops them from the repo before the Package goes.
 pub const PUBLISHER_FINALIZER: &str = "aur-operator.bo0tzz.me/publisher";
 
+/// Setting this annotation on a Package to a new value asks for one rebuild
+/// of its published version.
+pub const REBUILD_ANNOTATION: &str = "aur-operator.bo0tzz.me/rebuild";
+
 /// One pkgbase built for one profile, derived by the controller. Named
 /// `{profile}.{pkgbase}`, sanitized when the pkgbase isn't a valid object name.
 #[derive(CustomResource, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -103,6 +107,10 @@ pub struct PackageStatus {
     /// needn't read it again after a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aur: Option<AurRead>,
+    /// The entries of `published.needs` that the official repos and this
+    /// profile's Packages no longer meet, as of the last planning round.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_needs: Vec<String>,
     /// What the repo serves now. Cleared when its files go missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published: Option<Published>,
@@ -178,6 +186,23 @@ pub struct Published {
     /// publication recorded before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_files: Option<Vec<String>>,
+    /// The build's `pkgrel` in place of the PKGBUILD's, if it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pkgrel: Option<String>,
+    /// What the packages were built against and need at run time: sonames as
+    /// makepkg writes them (`libfoo.so=1-64`), and language versions from
+    /// their install paths (`python=3.13`, `perl=5.40`, `ruby=3.4`, `ghc=9.6.6`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
+    /// The sonames of the libraries in `usr/lib` and `usr/lib32`, in the form of `needs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provides: Vec<String>,
+    /// The build's `staleNeeds`: a rebuild for these was tried.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_needs: Vec<String>,
+    /// The build's `rebuildRequest`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rebuild_request: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
