@@ -1,0 +1,10 @@
+metrics:
+  interval: 30s
+  serviceMonitor:
+    enabled: true
+  vmServiceScrape:
+    enabled: true
+  prometheusRule:
+    enabled: true
+    labels:
+      release: prometheus

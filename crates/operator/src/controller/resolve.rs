@@ -467,11 +467,12 @@ impl State {
         if !archive_refresh_due(self.archive_checked.map(|at| at.elapsed()), behind) {
             return None;
         }
+        let started = Instant::now();
         let fetched = self.rt.block_on(archive::fetch(&self.http, url, &self.archive_dir));
         let fetched = match fetched {
             Ok(fetched) => fetched,
             Err(e) => {
-                self.metrics.archive_fetch("error");
+                self.metrics.archive_fetch("error", started.elapsed());
                 tracing::warn!("fetching the AUR's metadata archive failed: {e:#}");
                 return None;
             }
@@ -480,11 +481,11 @@ impl State {
         self.aur.memo.lock().unwrap().archive_behind = false;
         match fetched {
             Fetched::Downloaded(archive) => {
-                self.metrics.archive_fetch("downloaded");
+                self.metrics.archive_fetch("downloaded", started.elapsed());
                 Some(archive)
             }
             Fetched::NotModified => {
-                self.metrics.archive_fetch("not_modified");
+                self.metrics.archive_fetch("not_modified", started.elapsed());
                 None
             }
         }

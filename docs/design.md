@@ -569,11 +569,8 @@ Rules for the controller:
     doesn't ask again for 5 minutes, doubling with each failure in a row up
     to an hour. A profile with bases left unread by such a pause stays as it
     is until a later round.
-  - `/metrics` counts the RPC requests
-    (`aur_operator_aur_rpc_requests_total{kind,result}`, with `kind` `info`
-    or `search` and `result` `ok`, `rate_limited` or `error`) and the fetches
-    of the archive (`aur_operator_aur_archive_fetches_total{result}`:
-    `downloaded`, `not_modified` or `error`).
+  - `/metrics` counts the RPC requests and the fetches of the archive (see
+    [Metrics](#metrics)).
 - A requirement on one of the dependency's pkgnames is checked against its
   published version. One met through `provides` only needs the dependency to
   be published, since the provides of the published files aren't recorded.
@@ -1057,6 +1054,78 @@ build user (UID 1000 in the pod) at start, so a new directory needs no setup.
 Build pods don't use `fsGroup` for that. With `fsGroup` set, kubelet makes
 the projected upload token group-readable (`0640`) for that group, and the
 PKGBUILD could read it.
+
+## Observability
+
+### Metrics
+
+The controller and the publisher serve `/metrics` in Prometheus' text format
+on port 9090, named `metrics` in their Services. Every name starts with
+`aur_operator_`. Only the Lease holder runs the controller's loops, so the
+other replicas export no loop, build, package or host series. Aggregate with
+`max` or `sum` across pods.
+
+Controller:
+
+| Metric | Labels | What |
+|---|---|---|
+| `package_failing` | `package`, `profile` | 1 while the Package's `BuildFailed` is `True` |
+| `package_published_timestamp_seconds` | `package`, `profile` | `status.published.at` |
+| `packages` | `profile` | Packages |
+| `packages_published` | `profile` | Packages with something published |
+| `published_bytes` | `profile` | size of the published files |
+| `builds` | `profile`, `phase` | unfinished PackageBuilds: `pending` or `running` |
+| `builds_queued` | `profile` | due Packages waiting for a build slot |
+| `max_concurrent_builds` | | the limit |
+| `builds_finished_total` | `profile`, `result` | builds that ended: `succeeded` or `failed` |
+| `build_duration_seconds` | `profile`, `result` | histogram, `startedAt` to `finishedAt` |
+| `loop_runs_total` | `loop`, `result` | runs of the `planner` and `reconciler`: `ok` or `error` |
+| `loop_duration_seconds` | `loop` | histogram |
+| `loop_last_success_timestamp_seconds` | `loop` | the last run without an error |
+| `aur_rpc_requests_total` | `kind`, `result` | `info` or `search`; `ok`, `rate_limited` or `error` |
+| `aur_rpc_request_duration_seconds` | `kind` | histogram |
+| `aur_archive_fetches_total` | `result` | `downloaded`, `not_modified` or `error` |
+| `aur_archive_fetch_duration_seconds` | `result` | histogram |
+| `reports_total` | `host`, `result` | reports intake answered: `accepted`, `rejected`, `unauthorized` or `error` |
+| `host_last_report_timestamp_seconds` | `host` | the Host's `status.lastReportAt` |
+| `host_packages` | `host` | the Host's `status.packages` |
+
+`reports_total` carries the host only once its token matched, so a client
+can't make up label values. An `unauthorized` report has `host=""`. A build
+is counted when the controller first sees it finished. Builds that finished
+before the Lease holder's first pass aren't counted, so a failover counts
+none twice.
+
+Publisher (`aur_operator_publisher_`):
+
+| Metric | Labels | What |
+|---|---|---|
+| `finishes_total` | `profile`, `result` | `finish` calls: `published`, `failed` (the build failed), `rejected`, `error`, or `retry` (authorization or the Lease, the builder retries) |
+| `step_duration_seconds` | `step` | histogram of `check`, `sign` and `repo_add` |
+| `step_failures_total` | `step` | |
+| `requests_total` | `route`, `method`, `code` | the builders' API: `file`, `log` and `finish` |
+| `request_duration_seconds` | `route`, `method` | histogram; for `file`, the upload |
+
+Per-package labels appear only on `package_failing` and
+`package_published_timestamp_seconds`. Everything else is per profile or
+host, which an admin creates.
+
+### Scraping and alerts
+
+The chart's `metrics` values turn on a `ServiceMonitor`
+(prometheus-operator, and VictoriaMetrics' operator converts it by default),
+a `VMServiceScrape` for VictoriaMetrics with that conversion off, and a
+`PrometheusRule` (vmalert reads it after conversion). All are off by default.
+The alerts are plain PromQL, so they run on Prometheus and VictoriaMetrics.
+They match on the `namespace` label that both operators add.
+
+| Alert | Fires when |
+|---|---|
+| `AurOperatorPackageFailing` | a Package has been failing for an hour. That covers the default retries. |
+| `AurOperatorHostSilent` | a Host hasn't reported for `hostSilentDays` (default 7) |
+| `AurOperatorPlannerFailing` | the planner hasn't run cleanly for an hour |
+| `AurOperatorAurUnreachable` | every AUR RPC request failed for an hour |
+| `AurOperatorBuildsStuck` | builds are queued or pending and none finished in 3 hours |
 
 ## Repository layout
 

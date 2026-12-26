@@ -1,7 +1,7 @@
 //! The AUR RPC, behind an [`AurGate`]: requests are spaced out, and after a
 //! 429 none are sent for hours.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
@@ -61,13 +61,14 @@ impl AurRpc {
 
     async fn request(&self, kind: &str, params: &[(&str, &str)]) -> anyhow::Result<Vec<raur::Package>> {
         let counted = async {
+            let started = Instant::now();
             let result = self.send(params).await;
             let outcome = match &result {
                 Ok(_) => "ok",
                 Err(e) if e.is::<RateLimited>() => "rate_limited",
                 Err(_) => "error",
             };
-            self.metrics.rpc_request(kind, outcome);
+            self.metrics.rpc_request(kind, outcome, started.elapsed());
             result
         };
         self.gate

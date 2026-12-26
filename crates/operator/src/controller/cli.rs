@@ -175,7 +175,7 @@ pub async fn run(args: ControllerArgs) -> anyhow::Result<()> {
         namespace: namespace.clone(),
         stores: stores_rx.clone(),
     });
-    let intake_app = intake::router(backend).layer(tower_http::trace::TraceLayer::new_for_http());
+    let intake_app = intake::router(backend, metrics.clone()).layer(tower_http::trace::TraceLayer::new_for_http());
     let intake_listener = tokio::net::TcpListener::bind(args.listen).await?;
     tracing::info!(listen = %args.listen, namespace, "intake listening");
     let m = metrics.clone();
