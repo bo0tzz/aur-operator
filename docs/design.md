@@ -1183,7 +1183,7 @@ They match on the `namespace` label that both operators add.
 | `AurOperatorHostSilent` | a Host hasn't reported for `hostSilentDays` (default 7), counted from its creation if it never has |
 | `AurOperatorPlannerFailing` | every planner run failed for an hour, or none succeeded for 90 minutes |
 | `AurOperatorAurUnreachable` | every AUR RPC request failed for an hour |
-| `AurOperatorBuildsStuck` | builds are queued or pending and none finished in 3 hours |
+| `AurOperatorBuildsStuck` | for an hour, builds were queued or pending and none had finished in the 3 hours before |
 
 ## Repository layout
 
