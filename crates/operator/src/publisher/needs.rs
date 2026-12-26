@@ -7,14 +7,16 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use object::elf::{DT_NEEDED, DT_NULL, DT_SONAME, FileHeader32, FileHeader64};
+use object::elf::{DT_NEEDED, DT_NULL, DT_SONAME, FileHeader32, FileHeader64, SHT_DYNAMIC};
 use object::read::elf::{Dyn, FileHeader, SectionHeader};
 use object::read::{ReadCache, StringTable};
 use object::{Endianness, FileKind};
 
-/// A larger `.dynstr` than this isn't read, so a crafted file can't make the
-/// publisher hold much of it in memory.
-const MAX_DYNSTR: u64 = 64 << 20;
+// Bounds on what a crafted package can make the publisher hold in memory.
+const MAX_SECTION: u64 = 16 << 20;
+const MAX_NAME: usize = 255;
+const MAX_NAMES_PER_FILE: usize = 1024;
+const MAX_NAMES: usize = 16384;
 
 /// What the files of one or more packages need and provide.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -67,6 +69,9 @@ impl Scan {
             std::io::Write::write_all(scratch, &magic)?;
             std::io::copy(&mut entry, scratch)?;
             let Some(elf) = read_elf(scratch) else { continue };
+            if self.needed.len() + self.own.len() > MAX_NAMES {
+                continue;
+            }
             for lib in &elf.needed {
                 if let Some(need) = soname_dep(lib, elf.bits) {
                     self.needed.insert(need);
@@ -76,7 +81,7 @@ impl Scan {
             let file_name = name.rsplit('/').next().and_then(|base| soname_dep(base, elf.bits));
             self.own.extend(file_name);
             if let Some(provide) = elf.soname.and_then(|s| soname_dep(&s, elf.bits)) {
-                if name.starts_with("usr/lib/") || name.starts_with("usr/lib32/") {
+                if in_library_path(&name) {
                     self.provides.insert(provide.clone());
                 }
                 self.own.insert(provide);
@@ -117,9 +122,13 @@ fn dynamic<H: FileHeader<Endian = Endianness>>(data: &ReadCache<&File>, bits: u8
     let header = H::parse(data).ok()?;
     let endian = header.endian().ok()?;
     let sections = header.sections(endian, data).ok()?;
-    let (dyns, link) = sections.dynamic(endian, data).ok()??;
+    let section = sections.iter().find(|s| s.sh_type(endian) == SHT_DYNAMIC)?;
+    if section.sh_size(endian).into() > MAX_SECTION {
+        return None;
+    }
+    let (dyns, link) = section.dynamic(endian, data).ok()??;
     let strtab = sections.section(link).ok()?;
-    if strtab.sh_size(endian).into() > MAX_DYNSTR {
+    if strtab.sh_size(endian).into() > MAX_SECTION {
         return None;
     }
     let bytes = strtab.data(endian, data).ok()?;
@@ -131,18 +140,32 @@ fn dynamic<H: FileHeader<Endian = Endianness>>(data: &ReadCache<&File>, bits: u8
     };
     for d in dyns {
         let tag = d.tag32(endian);
-        if tag == Some(DT_NULL as i32) {
+        let needed = tag == Some(DT_NEEDED as i32);
+        if tag == Some(DT_NULL as i32) || elf.needed.len() >= MAX_NAMES_PER_FILE {
             break;
         }
+        if !needed && tag != Some(DT_SONAME as i32) {
+            continue;
+        }
         let Ok(s) = d.string(endian, strings) else { continue };
+        if s.len() > MAX_NAME {
+            continue;
+        }
         let s = String::from_utf8_lossy(s).into_owned();
-        match tag {
-            Some(t) if t == DT_NEEDED as i32 => elf.needed.push(s),
-            Some(t) if t == DT_SONAME as i32 => elf.soname = Some(s),
-            _ => {}
+        if needed {
+            elf.needed.push(s);
+        } else {
+            elf.soname = Some(s);
         }
     }
     Some(elf)
+}
+
+/// Is the file directly in a directory the dynamic loader searches?
+fn in_library_path(path: &str) -> bool {
+    ["usr/lib/", "usr/lib32/"]
+        .iter()
+        .any(|dir| path.strip_prefix(dir).is_some_and(|f| !f.contains('/')))
 }
 
 /// A soname the way makepkg writes it into `depends` and `provides`:
@@ -293,6 +316,10 @@ mod tests {
         let b = package(dir.path(), "b.pkg.tar.zst", &[("usr/lib/ld-linux-x86-64.so.2", &libc)]);
         let needs = Needs::read(&[&a, &b]).unwrap();
         assert!(needs.provides.contains("libc.so=6-64"), "{needs:?}");
+
+        let private = package(dir.path(), "c.pkg.tar.zst", &[("usr/lib/app/libc.so.6", &libc)]);
+        let needs = Needs::read(&[&private]).unwrap();
+        assert!(needs.provides.is_empty(), "{needs:?}");
         assert!(!needs.needs.contains("ld-linux-x86-64.so=2-64"), "{needs:?}");
     }
 }

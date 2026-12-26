@@ -544,7 +544,9 @@ Rules for the controller:
     package of that name (`python`) has a version that starts with it
     (`3.13.1`). A need that nothing provides under its name isn't judged:
     glibc, for example, lists no `provides` for its libraries. The needs
-    that are no longer met go into `status.staleNeeds`.
+    that are no longer met go into `status.staleNeeds`. A publication
+    from before v0.4.0 has no `needs`, so its Package is checked only from
+    its next publication on; the rebuild annotation brings that forward.
   - A **rebuild** is due when the published version is the upstream one
     and either `staleNeeds` has an entry that the published build's
     `staleNeeds` lacks, or the annotation `aur-operator.bo0tzz.me/rebuild`

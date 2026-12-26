@@ -142,6 +142,14 @@ fn rebuild_request(package: &Package) -> &str {
     package.annotations().get(REBUILD_ANNOTATION).map_or("", |v| v.trim())
 }
 
+/// The version of the published files: `state.version` with the build's pkgrel.
+fn served_version(published: &Published) -> String {
+    match &published.pkgrel {
+        Some(rel) if !published.state.version.is_empty() => with_pkgrel(&published.state.version, rel),
+        _ => published.state.version.clone(),
+    }
+}
+
 /// The pkgrel a build of the upstream state needs so that pacman sees it as
 /// newer than what the repo serves, or None when the PKGBUILD's will do.
 fn build_pkgrel(pkgbase: &str, up: &UpstreamState, published: Option<&Published>) -> Option<String> {
@@ -150,10 +158,7 @@ fn build_pkgrel(pkgbase: &str, up: &UpstreamState, published: Option<&Published>
         // pkgver() will most likely give the published version again.
         return serves_vcs_state(published, up).then(|| next_pkgrel(pkgrel(&published.state.version)));
     }
-    let served = match &published.pkgrel {
-        Some(rel) => with_pkgrel(&published.state.version, rel),
-        None => published.state.version.clone(),
-    };
+    let served = served_version(published);
     if vercmp(&up.version, &served) == Ordering::Greater {
         return None;
     }
@@ -174,7 +179,7 @@ fn requirement_met(requirement: &str, dep: &Package) -> bool {
     let name = super::deps::Dep::parse(requirement).name;
     if status.pkgnames.iter().any(|p| p == name) {
         let none: &[&str] = &[];
-        satisfied_by(requirement, name, &published.state.version, none)
+        satisfied_by(requirement, name, &served_version(published), none)
     } else {
         true
     }
@@ -247,6 +252,8 @@ pub fn decide<'a>(
         && builds_state(last, up)
         && phase(last) == Phase::Failed
         && last.spec.resources.as_ref() == Some(&profile_resources(profile))
+        && last.spec.stale_needs == status.stale_needs
+        && last.spec.rebuild_request == rebuild_request(package)
     {
         let tries = attempt(last);
         if tries >= retries.max_attempts {
@@ -769,6 +776,34 @@ pub(crate) mod tests {
         assert_eq!(b.spec.rebuild_request, "1");
         published_mut(&mut p).rebuild_request = b.spec.rebuild_request;
         assert_eq!(decide_simple(&p, &[]), Decision::UpToDate);
+    }
+
+    #[test]
+    fn a_dependency_pin_is_checked_against_the_rebuilt_release() {
+        let mut dep = package("dep", Some(state("a", "2.0-1")), Some(state("a", "2.0-1")));
+        published_mut(&mut dep).pkgrel = Some("1.1".into());
+        assert!(requirement_met("dep>=2.0-1.1", &dep));
+        assert!(!requirement_met("dep=2.0-1", &dep));
+    }
+
+    #[test]
+    fn a_new_rebuild_request_gets_its_own_tries() {
+        let mut p = package("foo", Some(state("a", "1-1")), Some(state("a", "1-1")));
+        p.metadata.annotations = Some([(REBUILD_ANNOTATION.to_owned(), "1".to_owned())].into());
+        let mut b = new_build(&p, 2, &profile(None), BuildReason::Rebuild, 3).unwrap();
+        b.status = Some(PackageBuildStatus {
+            phase: Phase::Failed,
+            ..Default::default()
+        });
+        assert!(matches!(decide_simple(&p, &[&b]), Decision::GaveUp { .. }));
+        p.metadata.annotations = Some([(REBUILD_ANNOTATION.to_owned(), "2".to_owned())].into());
+        assert_eq!(
+            decide_simple(&p, &[&b]),
+            Decision::Due {
+                reason: BuildReason::Rebuild,
+                attempt: 1
+            }
+        );
     }
 
     #[test]
