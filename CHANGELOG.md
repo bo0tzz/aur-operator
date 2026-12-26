@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.1](https://github.com/bo0tzz/aur-operator/compare/v0.3.0...v0.3.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **controller:** names the AUR couldn't be asked about no longer stop planning ([#47](https://github.com/bo0tzz/aur-operator/issues/47)) ([e4bd785](https://github.com/bo0tzz/aur-operator/commit/e4bd7856e3f3bcc47e30d9ee256a4d59844a2117))
+* **controller:** of several AUR providers, pick one already wanted, else the most voted ([#50](https://github.com/bo0tzz/aur-operator/issues/50)) ([5a9cdd8](https://github.com/bo0tzz/aur-operator/commit/5a9cdd8b2745963367cd85075297bbd2ed197196))
+
 ## [0.3.0](https://github.com/bo0tzz/aur-operator/compare/v0.2.0...v0.3.0) (2026-12-25)
 
 
