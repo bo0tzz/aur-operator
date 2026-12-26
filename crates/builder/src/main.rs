@@ -11,7 +11,7 @@ mod user;
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -34,6 +34,9 @@ const PKGEXT: &str = ".pkg.tar.zst";
 const STATE: &str = "/run/aur-operator";
 const SRCDEST: &str = "/cache/srcdest";
 const CCACHE: &str = "/cache/ccache";
+/// Holds the image's ninja wrapper.
+const NINJA_WRAPPER: &str = "/usr/lib/aur-operator/bin";
+const JOBSERVER: &str = "/build/jobserver";
 
 struct Inputs {
     source_url: String,
@@ -96,10 +99,11 @@ impl Build {
         }
 
         self.setup_pacman()?;
-        self.setup_makepkg()?;
+        let _jobserver = self.setup_makepkg()?;
         self.fetch_source(inputs)?;
         let info = self.read_srcinfo()?;
         self.install_dependencies(&info)?;
+        self.wrap_ninja();
         self.import_source_keys(&info)?;
 
         self.stage("building");
@@ -153,15 +157,18 @@ impl Build {
         Ok(())
     }
 
-    fn setup_makepkg(&mut self) -> Result<()> {
+    /// Returns the jobserver, which must stay open until the build is done.
+    fn setup_makepkg(&mut self) -> Result<Option<File>> {
         if Path::new("/config/makepkg.conf").exists() {
             fs::copy("/config/makepkg.conf", "/etc/makepkg.conf.d/50-profile.conf")?;
         }
         self.user.set_env("PKGDEST", PKGDEST);
         self.user.set_env("PKGEXT", PKGEXT);
+        let mut jobserver_fifo = None;
         if let Some(jobs) = jobs(std::env::var("BUILD_JOBS").ok().as_deref()) {
             self.log.line(format_args!("building with {jobs} jobs"));
-            for (name, value) in jobs_env(jobs) {
+            jobserver_fifo = Some(jobserver(&self.user, jobs).context("creating the jobserver")?);
+            for (name, value) in jobs_env(jobs, JOBSERVER) {
                 self.user.set_env(name, value);
             }
         }
@@ -183,7 +190,15 @@ impl Build {
             fs::create_dir_all(dir)?;
             self.user.chown(dir)?;
         }
-        Ok(())
+        Ok(jobserver_fifo)
+    }
+
+    /// Only once ninja is installed: a PKGBUILD may probe for it with
+    /// `command -v ninja` and fall back to make.
+    fn wrap_ninja(&mut self) {
+        if jobs(std::env::var("BUILD_JOBS").ok().as_deref()).is_some() && Path::new("/usr/bin/ninja").exists() {
+            self.user.prepend_path(NINJA_WRAPPER);
+        }
     }
 
     fn git<I>(&self, args: I) -> duct::Expression
@@ -348,15 +363,34 @@ fn jobs(var: Option<&str>) -> Option<usize> {
     var.and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0)
 }
 
+/// A GNU make jobserver with `jobs` slots, which make, ninja, cargo and GCC's
+/// LTO all take their jobs from. A fifo drops its tokens once nothing holds
+/// it open, so the build keeps the returned file until it is done.
+fn jobserver(user: &Builder, jobs: usize) -> Result<File> {
+    nix::unistd::mkfifo(JOBSERVER, nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR)?;
+    user.chown(JOBSERVER)?;
+    let mut fifo = fs::OpenOptions::new().read(true).write(true).open(JOBSERVER)?;
+    // The first client to run holds one slot without taking a token.
+    fifo.write_all(&vec![b'+'; jobs - 1])?;
+    Ok(fifo)
+}
+
 /// The job count for the build tools that take one from the environment.
 /// makepkg.conf is sourced after the environment, so a profile's MAKEFLAGS
-/// replaces this one.
-fn jobs_env(jobs: usize) -> [(&'static str, String); 4] {
+/// replaces this one, jobserver and all. The image's ninja wrapper and
+/// makepkg.conf read `BUILD_JOBS` itself.
+fn jobs_env(jobs: usize, jobserver: &str) -> [(&'static str, String); 7] {
     [
-        ("MAKEFLAGS", format!("-j{jobs}")),
-        ("NINJAFLAGS", format!("-j{jobs}")),
+        ("BUILD_JOBS", jobs.to_string()),
+        ("MAKEFLAGS", format!("-j{jobs} --jobserver-auth=fifo:{jobserver}")),
         ("CARGO_BUILD_JOBS", jobs.to_string()),
-        ("CMAKE_BUILD_PARALLEL_LEVEL", jobs.to_string()),
+        // go build's -p defaults to GOMAXPROCS.
+        ("GOMAXPROCS", jobs.to_string()),
+        // node-gyp and waf.
+        ("JOBS", jobs.to_string()),
+        ("SCONSFLAGS", format!("-j{jobs}")),
+        // PyTorch's setup.py and torch.utils.cpp_extension.
+        ("MAX_JOBS", jobs.to_string()),
     ]
 }
 
@@ -516,14 +550,17 @@ mod tests {
     }
 
     #[test]
-    fn the_job_count_reaches_make_ninja_cargo_and_cmake() {
+    fn the_job_count_reaches_every_build_tool_that_reads_one() {
         assert_eq!(
-            jobs_env(4),
+            jobs_env(4, "/build/jobserver"),
             [
-                ("MAKEFLAGS", "-j4".to_owned()),
-                ("NINJAFLAGS", "-j4".to_owned()),
+                ("BUILD_JOBS", "4".to_owned()),
+                ("MAKEFLAGS", "-j4 --jobserver-auth=fifo:/build/jobserver".to_owned()),
                 ("CARGO_BUILD_JOBS", "4".to_owned()),
-                ("CMAKE_BUILD_PARALLEL_LEVEL", "4".to_owned()),
+                ("GOMAXPROCS", "4".to_owned()),
+                ("JOBS", "4".to_owned()),
+                ("SCONSFLAGS", "-j4".to_owned()),
+                ("MAX_JOBS", "4".to_owned()),
             ]
         );
     }

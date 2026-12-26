@@ -17,7 +17,12 @@ sha256sums=('305cae8d3d98dfc1c29adbaa48a61b91bf122a7b3bbda2ef172e626e4c5eeb14')
 build() {
 	ninja --version
 	nasm -v
-	echo "jobs: MAKEFLAGS=$MAKEFLAGS NINJAFLAGS=$NINJAFLAGS CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS CMAKE_BUILD_PARALLEL_LEVEL=$CMAKE_BUILD_PARALLEL_LEVEL"
+	echo "jobs: MAKEFLAGS=$MAKEFLAGS CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS GOMAXPROCS=$GOMAXPROCS JOBS=$JOBS SCONSFLAGS=$SCONSFLAGS MAX_JOBS=$MAX_JOBS"
+	echo "zstd: ${COMPRESSZST[*]}"
+	# The command line ninja runs with, as its build step sees it.
+	printf 'rule show\n  command = tr "\\0" " " </proc/$$PPID/cmdline >$out\nbuild cmdline: show\n' >build.ninja
+	ninja >/dev/null
+	echo "ninja: $(cat cmdline)"
 	# Compile and link separately: ccache only caches compiles.
 	cc $CFLAGS -c hello.c
 	cc $LDFLAGS -o hello hello.o -lz
