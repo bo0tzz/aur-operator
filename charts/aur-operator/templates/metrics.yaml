@@ -69,24 +69,38 @@ spec:
             summary: "{{`{{ $labels.package }}`}} fails to build"
             description: "The builds of {{`{{ $labels.package }}`}} fail for its current upstream state. kubectl -n {{ $.Release.Namespace }} describe package {{`{{ $labels.package }}`}} says why."
         - alert: AurOperatorHostSilent
-          expr: time() - max by (host) (aur_operator_host_last_report_timestamp_seconds{namespace="{{ $.Release.Namespace }}"}) > {{ mul .hostSilentDays 86400 }}
+          expr: |-
+            time() - (
+              max by (host) (aur_operator_host_last_report_timestamp_seconds{namespace="{{ $.Release.Namespace }}"})
+              or
+              max by (host) (aur_operator_host_created_timestamp_seconds{namespace="{{ $.Release.Namespace }}"})
+            ) > {{ mul .hostSilentDays 86400 }}
           labels:
             severity: info
           annotations:
             summary: "{{`{{ $labels.host }}`}} hasn't reported for {{ .hostSilentDays }} days"
             description: "The host's packages are still built, but nothing has updated its list. Delete its Host if it's gone."
         - alert: AurOperatorPlannerFailing
-          expr: time() - max(aur_operator_loop_last_success_timestamp_seconds{namespace="{{ $.Release.Namespace }}", loop="planner"}) > 3600
+          expr: |-
+            time() - max(aur_operator_loop_last_success_timestamp_seconds{namespace="{{ $.Release.Namespace }}", loop="planner"}) > 1800
+            or
+            (
+              sum(increase(aur_operator_loop_runs_total{namespace="{{ $.Release.Namespace }}", loop="planner", result="error"}[1h])) > 0
+              and
+              (sum(increase(aur_operator_loop_runs_total{namespace="{{ $.Release.Namespace }}", loop="planner", result="ok"}[1h])) or vector(0)) == 0
+            )
+          for: 1h
           labels:
             severity: warning
           annotations:
-            summary: aur-operator hasn't checked for updates for an hour
-            description: "The planner, which reads the AUR and the PKGBUILD repos, has failed for an hour. The controller's logs say why."
+            summary: aur-operator hasn't planned cleanly for an hour
+            description: "The planner, which reads the AUR and the PKGBUILD repos, has failed or not run for an hour. The controller's logs say why."
         - alert: AurOperatorAurUnreachable
           expr: |-
             sum(increase(aur_operator_aur_rpc_requests_total{namespace="{{ $.Release.Namespace }}", result!="ok"}[1h])) > 0
             and
             (sum(increase(aur_operator_aur_rpc_requests_total{namespace="{{ $.Release.Namespace }}", result="ok"}[1h])) or vector(0)) == 0
+          for: 1h
           labels:
             severity: warning
           annotations:
@@ -97,6 +111,7 @@ spec:
             sum(aur_operator_builds_queued{namespace="{{ $.Release.Namespace }}"}) + sum(aur_operator_builds{namespace="{{ $.Release.Namespace }}", phase="pending"}) > 0
             and
             (sum(increase(aur_operator_builds_finished_total{namespace="{{ $.Release.Namespace }}"}[3h])) or vector(0)) == 0
+          for: 1h
           labels:
             severity: warning
           annotations:

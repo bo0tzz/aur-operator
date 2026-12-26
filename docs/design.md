@@ -1144,6 +1144,7 @@ Controller:
 | `aur_archive_fetches_total` | `result` | `downloaded`, `not_modified` or `error` |
 | `aur_archive_fetch_duration_seconds` | `result` | histogram |
 | `reports_total` | `host`, `result` | reports intake answered: `accepted`, `rejected`, `unauthorized` or `error` |
+| `host_created_timestamp_seconds` | `host` | the Host's creation |
 | `host_last_report_timestamp_seconds` | `host` | the Host's `status.lastReportAt` |
 | `host_packages` | `host` | the Host's `status.packages` |
 
@@ -1179,8 +1180,8 @@ They match on the `namespace` label that both operators add.
 | Alert | Fires when |
 |---|---|
 | `AurOperatorPackageFailing` | a Package has been failing for an hour. That covers the default retries. |
-| `AurOperatorHostSilent` | a Host hasn't reported for `hostSilentDays` (default 7) |
-| `AurOperatorPlannerFailing` | the planner hasn't run cleanly for an hour |
+| `AurOperatorHostSilent` | a Host hasn't reported for `hostSilentDays` (default 7), counted from its creation if it never has |
+| `AurOperatorPlannerFailing` | every planner run failed for an hour, or none succeeded for 90 minutes |
 | `AurOperatorAurUnreachable` | every AUR RPC request failed for an hour |
 | `AurOperatorBuildsStuck` | builds are queued or pending and none finished in 3 hours |
 

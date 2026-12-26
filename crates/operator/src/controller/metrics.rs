@@ -44,10 +44,17 @@ pub fn unix_seconds(t: SystemTime) -> f64 {
 #[derive(Debug, Default)]
 pub struct Snapshot {
     pub profiles: BTreeMap<String, ProfileState>,
-    /// By host: the last accepted report, as Unix seconds, and its package count.
-    pub hosts: BTreeMap<String, (Option<f64>, Option<u32>)>,
+    pub hosts: BTreeMap<String, HostState>,
     /// `(package, profile)` and when it was last published, as Unix seconds.
     pub published_at: Vec<(String, String, f64)>,
+}
+
+/// Times are Unix seconds.
+#[derive(Debug, Default, PartialEq)]
+pub struct HostState {
+    pub created: Option<f64>,
+    pub last_report: Option<f64>,
+    pub packages: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -80,6 +87,7 @@ pub struct Metrics {
     published_bytes: Family<Labels, Gauge>,
     package_published: Family<Labels, FloatGauge>,
     reports: Family<Labels, Counter>,
+    host_created: Family<Labels, FloatGauge>,
     host_last_report: Family<Labels, FloatGauge>,
     host_packages: Family<Labels, Gauge>,
 }
@@ -107,6 +115,7 @@ impl Default for Metrics {
             published_bytes: Family::default(),
             package_published: Family::default(),
             reports: Family::default(),
+            host_created: Family::default(),
             host_last_report: Family::default(),
             host_packages: Family::default(),
         };
@@ -195,6 +204,11 @@ impl Default for Metrics {
             "reports",
             "Reports intake received, by host and result",
             m.reports.clone(),
+        );
+        r.register(
+            "host_created_timestamp_seconds",
+            "When a Host was created",
+            m.host_created.clone(),
         );
         r.register(
             "host_last_report_timestamp_seconds",
@@ -300,14 +314,18 @@ impl Metrics {
                 .get_or_create(&labels([("package", package), ("profile", profile)]))
                 .set(*at);
         }
+        self.host_created.clear();
         self.host_last_report.clear();
         self.host_packages.clear();
-        for (host, (at, packages)) in &s.hosts {
+        for (host, h) in &s.hosts {
             let l = labels([("host", host)]);
-            if let Some(at) = at {
-                self.host_last_report.get_or_create(&l).set(*at);
+            if let Some(at) = h.created {
+                self.host_created.get_or_create(&l).set(at);
             }
-            if let Some(n) = packages {
+            if let Some(at) = h.last_report {
+                self.host_last_report.get_or_create(&l).set(at);
+            }
+            if let Some(n) = h.packages {
                 self.host_packages.get_or_create(&l).set(i64::from(*n));
             }
         }
@@ -405,7 +423,14 @@ mod tests {
                 ..Default::default()
             },
         );
-        s.hosts.insert("shiva".into(), (Some(1_800_000_000.0), Some(12)));
+        s.hosts.insert(
+            "shiva".into(),
+            HostState {
+                created: Some(1_700_000_000.0),
+                last_report: Some(1_800_000_000.0),
+                packages: Some(12),
+            },
+        );
         s.published_at
             .push(("znver4.paru".into(), "znver4".into(), 1_800_000_000.0));
         m.set_snapshot(&s);
@@ -417,6 +442,7 @@ mod tests {
             r#"aur_operator_packages_published{profile="znver4"} 4"#,
             r#"aur_operator_published_bytes{profile="znver4"} 1000"#,
             r#"aur_operator_host_packages{host="shiva"} 12"#,
+            r#"aur_operator_host_created_timestamp_seconds{host="shiva"} 1700000000.0"#,
             r#"aur_operator_host_last_report_timestamp_seconds{host="shiva"} 1800000000.0"#,
             r#"aur_operator_package_published_timestamp_seconds{package="znver4.paru",profile="znver4"} 1800000000.0"#,
         ] {

@@ -7,7 +7,7 @@ use std::time::Duration;
 use aur_operator_api::crd::{BuildProfile, Host, Package, PackageBuild, Phase, Time};
 use kube::ResourceExt;
 
-use super::metrics::{ProfileState, Snapshot};
+use super::metrics::{HostState, ProfileState, Snapshot};
 use super::schedule::{is_terminal, phase};
 
 fn unix_seconds(t: &Time) -> f64 {
@@ -54,10 +54,15 @@ pub fn snapshot(
         let st = h.status.as_ref();
         s.hosts.insert(
             h.name_any(),
-            (
-                st.and_then(|st| st.last_report_at.as_ref()).map(unix_seconds),
-                st.and_then(|st| st.packages),
-            ),
+            HostState {
+                created: h
+                    .metadata
+                    .creation_timestamp
+                    .as_ref()
+                    .map(|t| t.0.as_millisecond() as f64 / 1000.0),
+                last_report: st.and_then(|st| st.last_report_at.as_ref()).map(unix_seconds),
+                packages: st.and_then(|st| st.packages),
+            },
         );
     }
     s
@@ -239,6 +244,13 @@ mod tests {
             s.published_at,
             vec![("znver4.paru".to_owned(), "znver4".to_owned(), 1_800_000_000.0)]
         );
-        assert_eq!(s.hosts["shiva"], (Some(1_800_000_000.0), Some(3)));
+        assert_eq!(
+            s.hosts["shiva"],
+            HostState {
+                created: None,
+                last_report: Some(1_800_000_000.0),
+                packages: Some(3),
+            }
+        );
     }
 }
