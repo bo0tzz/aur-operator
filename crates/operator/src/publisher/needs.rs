@@ -316,10 +316,10 @@ mod tests {
         let b = package(dir.path(), "b.pkg.tar.zst", &[("usr/lib/ld-linux-x86-64.so.2", &libc)]);
         let needs = Needs::read(&[&a, &b]).unwrap();
         assert!(needs.provides.contains("libc.so=6-64"), "{needs:?}");
+        assert!(!needs.needs.contains("ld-linux-x86-64.so=2-64"), "{needs:?}");
 
         let private = package(dir.path(), "c.pkg.tar.zst", &[("usr/lib/app/libc.so.6", &libc)]);
         let needs = Needs::read(&[&private]).unwrap();
         assert!(needs.provides.is_empty(), "{needs:?}");
-        assert!(!needs.needs.contains("ld-linux-x86-64.so=2-64"), "{needs:?}");
     }
 }
