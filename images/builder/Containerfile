@@ -18,5 +18,6 @@ RUN useradd --create-home --uid 1000 --user-group builder \
  && install -d -o builder -g builder /build \
  && install -d /out
 COPY images/builder/makepkg.conf /etc/makepkg.conf.d/10-aur-operator.conf
+COPY --chmod=755 images/builder/ninja /usr/local/bin/ninja
 COPY --from=build /src/target/release/aur-operator-build /usr/local/bin/aur-operator-build
 ENTRYPOINT ["/usr/local/bin/aur-operator-build"]

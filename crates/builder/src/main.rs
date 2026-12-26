@@ -348,13 +348,22 @@ fn jobs(var: Option<&str>) -> Option<usize> {
 
 /// The job count for the build tools that take one from the environment.
 /// makepkg.conf is sourced after the environment, so a profile's MAKEFLAGS
-/// replaces this one.
-fn jobs_env(jobs: usize) -> [(&'static str, String); 4] {
+/// replaces this one. The image's ninja wrapper and makepkg.conf read
+/// `BUILD_JOBS` itself.
+fn jobs_env(jobs: usize) -> [(&'static str, String); 9] {
     [
+        ("BUILD_JOBS", jobs.to_string()),
         ("MAKEFLAGS", format!("-j{jobs}")),
         ("NINJAFLAGS", format!("-j{jobs}")),
         ("CARGO_BUILD_JOBS", jobs.to_string()),
         ("CMAKE_BUILD_PARALLEL_LEVEL", jobs.to_string()),
+        // go build's -p defaults to GOMAXPROCS.
+        ("GOMAXPROCS", jobs.to_string()),
+        // node-gyp and waf.
+        ("JOBS", jobs.to_string()),
+        ("SCONSFLAGS", format!("-j{jobs}")),
+        // PyTorch's setup.py and torch.utils.cpp_extension.
+        ("MAX_JOBS", jobs.to_string()),
     ]
 }
 
@@ -514,14 +523,19 @@ mod tests {
     }
 
     #[test]
-    fn the_job_count_reaches_make_ninja_cargo_and_cmake() {
+    fn the_job_count_reaches_every_build_tool_that_reads_one() {
         assert_eq!(
             jobs_env(4),
             [
+                ("BUILD_JOBS", "4".to_owned()),
                 ("MAKEFLAGS", "-j4".to_owned()),
                 ("NINJAFLAGS", "-j4".to_owned()),
                 ("CARGO_BUILD_JOBS", "4".to_owned()),
                 ("CMAKE_BUILD_PARALLEL_LEVEL", "4".to_owned()),
+                ("GOMAXPROCS", "4".to_owned()),
+                ("JOBS", "4".to_owned()),
+                ("SCONSFLAGS", "-j4".to_owned()),
+                ("MAX_JOBS", "4".to_owned()),
             ]
         );
     }

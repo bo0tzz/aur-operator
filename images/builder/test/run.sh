@@ -103,8 +103,11 @@ done
 [[ $(jq -r '.files | sort | join(" ")' "$work/hello/finish.json") == "$(find "$work/hello/files" -type f -printf "%f\n" | sort | paste -sd" ")" ]] ||
 	fail "hello: finish's files don't match the uploads"
 grep -q "Starting check()" "$work/hello/log" || fail "hello: the log shows no check()"
-grep -qx "jobs: MAKEFLAGS=-j3 NINJAFLAGS=-j2 CARGO_BUILD_JOBS=2 CMAKE_BUILD_PARALLEL_LEVEL=2" "$work/hello/log" ||
+grep -qx "jobs: MAKEFLAGS=-j3 NINJAFLAGS=-j2 CARGO_BUILD_JOBS=2 CMAKE_BUILD_PARALLEL_LEVEL=2 GOMAXPROCS=2 JOBS=2 SCONSFLAGS=-j2 MAX_JOBS=2" "$work/hello/log" ||
 	fail "hello: the job count is $(grep '^jobs:' "$work/hello/log")"
+grep -qx "lto: -flto=2" "$work/hello/log" || fail "hello: LTO jobs are $(grep '^lto:' "$work/hello/log")"
+grep -qx "zstd: zstd -c -T2 -" "$work/hello/log" || fail "hello: zstd threads are $(grep '^zstd:' "$work/hello/log")"
+grep -qx "ninja: /usr/bin/ninja -j2 " "$work/hello/log" || fail "hello: ninja ran as $(grep '^ninja:' "$work/hello/log")"
 [[ -n $(podman unshare find "$work/cache/hello/ccache" -mindepth 3 -type f ! -name stats) ]] ||
 	fail "hello: ccache stored nothing: $(podman unshare find "$work/cache/hello/ccache")"
 echo "ok"

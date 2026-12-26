@@ -1,0 +1,3 @@
+#!/bin/sh
+# ninja reads no job count from the environment; a -j given by the caller comes later and wins.
+exec /usr/bin/ninja ${BUILD_JOBS:+-j"$BUILD_JOBS"} "$@"

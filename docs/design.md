@@ -767,15 +767,19 @@ podman run --env-file build.env -v ./config:/config:ro ghcr.io/bo0tzz/aur-operat
 | `/out` | no | artifacts are also written here, for local runs |
 
 With `BUILD_JOBS` set, the builder passes the job count to makepkg in its environment, as
-`MAKEFLAGS=-j{N}`, `NINJAFLAGS=-j{N}` (for PKGBUILDs that call
-`ninja $NINJAFLAGS`), `CARGO_BUILD_JOBS={N}` and
-`CMAKE_BUILD_PARALLEL_LEVEL={N}`. makepkg reads `makepkg.conf` after its
-environment, so a `MAKEFLAGS` in the profile's `makepkgConf` wins. These
-are defaults: a count on a tool's command line in the PKGBUILD
-(`make -j$(nproc)`, `cargo build -j8`) overrides them. A bare
-`ninja` or `meson compile` takes no count from the environment and still
-starts a job per CPU of the node. The CPU limit throttles those, but their
-memory use follows the node's CPU count, not the limit.
+`BUILD_JOBS={N}`, `MAKEFLAGS=-j{N}`, `NINJAFLAGS=-j{N}` (for PKGBUILDs that call
+`ninja $NINJAFLAGS`), `CARGO_BUILD_JOBS={N}`,
+`CMAKE_BUILD_PARALLEL_LEVEL={N}`, `GOMAXPROCS={N}` (go build's `-p`),
+`JOBS={N}` (node-gyp, waf), `SCONSFLAGS=-j{N}` and `MAX_JOBS={N}`
+(PyTorch extensions). ninja reads no count from the environment, so the
+image puts a `ninja` wrapper first in `PATH` that passes `-j{N}`; this
+covers `meson compile` and `cmake --build` too. The image's `makepkg.conf`
+replaces `-flto=auto` in `LTOFLAGS` with `-flto={N}` and zstd's `-T0` with
+`-T{N}`: without a jobserver both would start one job per CPU of the node.
+makepkg reads `makepkg.conf` after its environment, so a `MAKEFLAGS` or
+`LTOFLAGS` in the profile's `makepkgConf` wins. These are defaults: a count
+on a tool's command line in the PKGBUILD (`make -j$(nproc)`,
+`cargo build -j8`, `ninja -j20`) overrides them.
 
 ### What it does
 
