@@ -965,7 +965,12 @@ mod tests {
             assert_eq!(pkgbases(&resolved), ["driver-git", "server-git"]);
 
             let resolved = r
-                .resolve(Arch::X86_64, strings(&["driver-git", "server-tearfree"]), vec![], vec![])
+                .resolve(
+                    Arch::X86_64,
+                    strings(&["driver-git", "server-tearfree"]),
+                    vec![],
+                    vec![],
+                )
                 .await
                 .unwrap();
             assert_eq!(pkgbases(&resolved), ["driver-git", "server-tearfree"]);
