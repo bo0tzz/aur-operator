@@ -766,20 +766,24 @@ podman run --env-file build.env -v ./config:/config:ro ghcr.io/bo0tzz/aur-operat
 | `/cache/ccache` | no | if mounted, ccache/sccache directory, and `ccache` is enabled in `BUILDENV`. The controller mounts only this pkgbase's and profile's directory |
 | `/out` | no | artifacts are also written here, for local runs |
 
-With `BUILD_JOBS` set, the builder passes the job count to makepkg in its environment, as
-`BUILD_JOBS={N}`, `MAKEFLAGS=-j{N}`, `NINJAFLAGS=-j{N}` (for PKGBUILDs that call
-`ninja $NINJAFLAGS`), `CARGO_BUILD_JOBS={N}`,
-`CMAKE_BUILD_PARALLEL_LEVEL={N}`, `GOMAXPROCS={N}` (go build's `-p`),
-`JOBS={N}` (node-gyp, waf), `SCONSFLAGS=-j{N}` and `MAX_JOBS={N}`
-(PyTorch extensions). ninja reads no count from the environment, so the
-image puts a `ninja` wrapper first in `PATH` that passes `-j{N}`; this
-covers `meson compile` and `cmake --build` too. The image's `makepkg.conf`
-replaces `-flto=auto` in `LTOFLAGS` with `-flto={N}` and zstd's `-T0` with
-`-T{N}`: without a jobserver both would start one job per CPU of the node.
-makepkg reads `makepkg.conf` after its environment, so a `MAKEFLAGS` or
-`LTOFLAGS` in the profile's `makepkgConf` wins. These are defaults: a count
-on a tool's command line in the PKGBUILD (`make -j$(nproc)`,
-`cargo build -j8`, `ninja -j20`) overrides them.
+With `BUILD_JOBS` set, the builder creates a GNU make jobserver with `{N}`
+slots, a fifo at `/build/jobserver`, and passes it to makepkg in its
+environment as `MAKEFLAGS=-j{N} --jobserver-auth=fifo:/build/jobserver`.
+make, ninja, cargo and GCC's `-flto=auto` all take their jobs from it, so
+a make that runs ninja, or a link that runs LTO jobs, shares the `{N}`
+slots rather than starting its own. ninja reads no count from the
+environment, so once ninja is installed the image's `ninja` wrapper goes
+first in `PATH`. It joins the jobserver, or passes `-j{N}` when there is
+none (when the profile sets its own `MAKEFLAGS`, or make runs it with a
+pipe jobserver, which ninja can't join). The builder also sets
+`BUILD_JOBS={N}`, `CARGO_BUILD_JOBS={N}`, `GOMAXPROCS={N}` (go build's
+`-p`), `JOBS={N}` (node-gyp, waf), `SCONSFLAGS=-j{N}` and `MAX_JOBS={N}`
+(PyTorch extensions). The image's `makepkg.conf` replaces zstd's `-T0`
+with `-T{N}`. makepkg reads `makepkg.conf` after its environment, so a
+`MAKEFLAGS` in the profile's `makepkgConf` wins, and replaces the
+jobserver along with the count. These are defaults: a count on a tool's
+command line in the PKGBUILD (`make -j$(nproc)`, `cargo build -j8`,
+`ninja -j20`) overrides them.
 
 ### What it does
 

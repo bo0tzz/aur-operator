@@ -12,6 +12,7 @@ build() {
 	sleep 3600 &
 	echo "MAKEFLAGS=$MAKEFLAGS"
 	echo "ninja: $(command -v ninja || echo none)"
+	printf 'all:\n\t@echo "make: $$MAKEFLAGS"\n' | make -f -
 	echo "this build fails on purpose"
 	false
 }
