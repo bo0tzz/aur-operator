@@ -22,7 +22,7 @@ json-subscriber = { version = "0.3.1", features = ["env-filter", "tracing-opente
 hex = "0.4.3"
 object = { version = "0.39.1", default-features = false, features = ["elf", "read_core", "std"] }
 k8s-openapi.workspace = true
-kube = { workspace = true, features = ["client", "runtime", "rustls-tls", "ring"] }
+kube = { workspace = true, features = ["client", "runtime", "rustls-tls", "aws-lc-rs"] }
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
 pgp = "0.23.1"
 prometheus-client = "0.26"
