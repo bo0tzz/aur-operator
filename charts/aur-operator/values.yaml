@@ -47,6 +47,12 @@ metrics:
     labels: {}
     hostSilentDays: 7
 
+# JSON logs carry trace and span IDs. With an OTLP/HTTP endpoint (OTEL_EXPORTER_OTLP_ENDPOINT), the controller, publisher
+# and builds export traces to it; set other OTEL_* variables in controller.env and publisher.env.
+telemetry:
+  logFormat: text
+  otlpEndpoint: ""
+
 controller:
   replicas: 2
   maxConcurrentBuilds: 2

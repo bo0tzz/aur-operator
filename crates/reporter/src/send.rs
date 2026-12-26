@@ -16,7 +16,8 @@ pub struct Target<'a> {
 
 /// Sends the report and returns the server's lines about packages that need
 /// attention.
-pub fn send(target: &Target, report: &Report) -> Result<String> {
+/// Sends the report, with `traceparent` when it is part of a trace.
+pub fn send(target: &Target, report: &Report, traceparent: Option<&str>) -> Result<String> {
     // pacman waits on the hook, so a server that hangs mustn't hang the transaction.
     let agent: Agent = Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
@@ -33,13 +34,16 @@ pub fn send(target: &Target, report: &Report) -> Result<String> {
         paths::REPORTS,
         target.host
     );
-    let mut response = agent
+    let mut request = agent
         .put(&url)
         .query("arch", target.arch)
         .query("profile", target.profile)
         .header("Authorization", format!("Bearer {}", target.token))
-        .content_type("text/plain; charset=utf-8")
-        .send(report.to_string())?;
+        .content_type("text/plain; charset=utf-8");
+    if let Some(t) = traceparent {
+        request = request.header("traceparent", t);
+    }
+    let mut response = request.send(report.to_string())?;
     let status = response.status();
     if !status.is_success() {
         let body = response.body_mut().read_to_string().unwrap_or_default();
@@ -116,7 +120,8 @@ mod tests {
             arch: "x86_64",
             profile: "znver4",
         };
-        let answer = send(&target, &report()).unwrap();
+        let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let answer = send(&target, &report(), Some(traceparent)).unwrap();
         let (request_line, headers, body) = server.join().unwrap();
         assert_eq!(answer, "paru building: 2.0.4-1 -> 2.2.1-1");
         assert_eq!(
@@ -127,6 +132,7 @@ mod tests {
             headers.contains(&"authorization: bearer secret".to_owned()),
             "{headers:?}"
         );
+        assert!(headers.contains(&format!("traceparent: {traceparent}")), "{headers:?}");
         assert!(
             headers.contains(&"content-type: text/plain; charset=utf-8".to_owned()),
             "{headers:?}"
@@ -144,7 +150,7 @@ mod tests {
             arch: "x86_64",
             profile: "znver4",
         };
-        let err = send(&target, &report()).unwrap_err().to_string();
+        let err = send(&target, &report(), None).unwrap_err().to_string();
         server.join().unwrap();
         assert!(
             err.contains("403") && err.contains("this token is for host vishnu"),

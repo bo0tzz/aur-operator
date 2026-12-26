@@ -7,7 +7,7 @@
 //! deleted after a grace period. The PackageSets get `resolved` and
 //! `unresolved`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -34,6 +34,8 @@ use super::stale::Providers;
 use super::{FIELD_MANAGER, git};
 use crate::names::package_name;
 use crate::publisher::is_vcs;
+use crate::telemetry;
+use aur_operator_telemetry::TRACEPARENT_ANNOTATION;
 
 /// The package the built-in source always builds into every profile's repo.
 pub const REPORTER: &str = "aur-operator-reporter";
@@ -131,6 +133,10 @@ impl Planner {
         let profiles = super::usable_profiles(profiles);
         let sets = sets.state();
         let packages = packages.state();
+        let origins: BTreeMap<String, String> = sets
+            .iter()
+            .filter_map(|s| Some((s.name_any(), telemetry::annotation(s.as_ref())?.to_owned())))
+            .collect();
         self.seed_aur(&packages);
         let now = Timestamp::now();
 
@@ -163,7 +169,10 @@ impl Planner {
                     set.spec.packages.iter().map(|p| p.name.clone()).collect(),
                 );
             }
-            match self.plan_profile(profile, &reported, scanned, &packages).await {
+            match self
+                .plan_profile(profile, &reported, &origins, scanned, &packages)
+                .await
+            {
                 Ok(result) => {
                     planned_profiles.insert(name.clone());
                     desired_names.extend(result.packages);
@@ -295,6 +304,7 @@ impl Planner {
         &self,
         profile: &BuildProfile,
         reported: &BTreeMap<String, Vec<String>>,
+        origins: &BTreeMap<String, String>,
         scanned: &[ScannedSource],
         packages: &[std::sync::Arc<Package>],
     ) -> anyhow::Result<ProfileResult> {
@@ -447,9 +457,14 @@ impl Planner {
                 source,
                 review: None,
             };
+            let traceparent = package_traceparent(existing.get(pkgbase).copied(), p, &name, || {
+                origin(pkgbase, &wanted, &profile_name, origins)
+            });
+            let mut obj = Package::new(&name, spec);
+            obj.metadata.annotations = traceparent.map(|t| [(TRACEPARENT_ANNOTATION.to_owned(), t)].into());
             let result = self
                 .write_package(
-                    spec,
+                    obj,
                     wanted_by.clone(),
                     p,
                     edges.get(pkgbase).cloned().unwrap_or_default(),
@@ -651,7 +666,7 @@ impl Planner {
 
     async fn write_package(
         &self,
-        spec: PackageSpec,
+        mut obj: Package,
         wanted_by: Vec<WantedBy>,
         planned: &Planned,
         depends_on: Vec<aur_operator_api::crd::Dependency>,
@@ -659,8 +674,7 @@ impl Planner {
         providers: &Providers,
     ) -> anyhow::Result<()> {
         let api = self.packages_api();
-        let name = &package_name(&spec.profile, &spec.pkgbase);
-        let mut obj = Package::new(name, spec);
+        let name = &obj.name_any();
         obj.metadata.namespace = Some(self.namespace.clone());
         let applied = api
             .patch(name, &PatchParams::apply(FIELD_MANAGER).force(), &Patch::Apply(&obj))
@@ -737,6 +751,69 @@ impl Planner {
             .await?;
         Ok(())
     }
+}
+
+/// The trace context a Package carries: a new `package.update` span when
+/// the planner sees a new upstream state, else the one it has. A new
+/// Package's update is a child of the report that wants it; an update of an
+/// existing one starts a trace, linked to the planning round that found it.
+fn package_traceparent<'a>(
+    old: Option<&Package>,
+    planned: &Planned,
+    name: &str,
+    origin: impl FnOnce() -> Option<&'a str>,
+) -> Option<String> {
+    let kept = || old.and_then(telemetry::annotation).map(str::to_owned);
+    let Some(facts) = &planned.facts else {
+        return kept();
+    };
+    let vcs_ref = planned.vcs_ref.as_deref().unwrap_or_default();
+    let upstream = old.and_then(|p| p.status.as_ref()?.upstream.as_ref());
+    if upstream.is_some_and(|u| u.commit == facts.commit && u.vcs_ref == vcs_ref) {
+        return kept();
+    }
+    let span = tracing::info_span!(
+        parent: None,
+        "package.update",
+        package = name,
+        commit = facts.commit,
+        version = facts.version,
+    );
+    if upstream.is_none() {
+        telemetry::set_parent(&span, origin());
+    }
+    telemetry::link(&span, telemetry::traceparent(&tracing::Span::current()).as_deref());
+    telemetry::traceparent(&span).or_else(kept)
+}
+
+/// The `traceparent` of a report that wants `pkgbase`, directly or through
+/// the Packages that depend on it.
+fn origin<'a>(
+    pkgbase: &str,
+    wanted: &BTreeMap<String, Vec<WantedBy>>,
+    profile: &str,
+    reports: &'a BTreeMap<String, String>,
+) -> Option<&'a str> {
+    let base_of: HashMap<String, &String> = wanted.keys().map(|b| (package_name(profile, b), b)).collect();
+    let mut queue = VecDeque::from([pkgbase]);
+    let mut seen = HashSet::new();
+    while let Some(base) = queue.pop_front() {
+        if !seen.insert(base) {
+            continue;
+        }
+        for w in wanted.get(base).into_iter().flatten() {
+            match w.kind {
+                WantedByKind::PackageSet => {
+                    if let Some(t) = reports.get(&w.name) {
+                        return Some(t);
+                    }
+                }
+                WantedByKind::Package => queue.extend(base_of.get(&w.name).map(|b| b.as_str())),
+                WantedByKind::Operator => {}
+            }
+        }
+    }
+    None
 }
 
 /// Whether the grace period of a Package unwanted since `since` is over.
@@ -984,6 +1061,102 @@ fn srcinfo_from_package(package: &Package) -> Option<Srcinfo> {
 mod tests {
     use super::*;
     use crate::controller::schedule::tests::{package, state};
+
+    const REPORT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+    fn planned(p: &Package, commit: &str) -> Planned {
+        let up = state(commit, "1-1");
+        Planned {
+            found: FoundBase {
+                pkgbase: p.spec.pkgbase.clone(),
+                origin: Origin::Aur,
+                last_modified: None,
+            },
+            facts: Some(BaseFacts {
+                pkgbase: p.spec.pkgbase.clone(),
+                source: p.spec.source.clone(),
+                commit: up.commit,
+                version: up.version,
+                pkgnames: Vec::new(),
+                provides: Vec::new(),
+                deps: Vec::new(),
+                vcs_sources: Vec::new(),
+            }),
+            aur: None,
+            vcs_ref: None,
+            skipped: false,
+        }
+    }
+
+    fn traced<T>(f: impl FnOnce() -> T) -> T {
+        use opentelemetry::trace::TracerProvider as _;
+        use tracing_subscriber::layer::SubscriberExt;
+        let provider = aur_operator_telemetry::SdkTracerProvider::builder().build();
+        let subscriber =
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+        tracing::subscriber::with_default(subscriber, f)
+    }
+
+    fn trace_id(traceparent: &str) -> &str {
+        traceparent.split('-').nth(1).unwrap()
+    }
+
+    #[test]
+    fn a_new_package_continues_the_report_that_wants_it() {
+        let p = package("foo", None, None);
+        let t = traced(|| package_traceparent(None, &planned(&p, "a"), "p.foo", || Some(REPORT))).unwrap();
+        assert_eq!(trace_id(&t), trace_id(REPORT));
+        assert_ne!(t, REPORT);
+    }
+
+    #[test]
+    fn an_upstream_change_starts_a_trace_and_no_change_keeps_the_old_one() {
+        let mut p = package("foo", Some(state("a", "1-1")), None);
+        p.metadata.annotations = Some([(TRACEPARENT_ANNOTATION.to_owned(), REPORT.to_owned())].into());
+        let same = traced(|| package_traceparent(Some(&p), &planned(&p, "a"), "p.foo", || unreachable!()));
+        assert_eq!(same.as_deref(), Some(REPORT));
+        let new = traced(|| package_traceparent(Some(&p), &planned(&p, "b"), "p.foo", || unreachable!())).unwrap();
+        assert_ne!(trace_id(&new), trace_id(REPORT));
+    }
+
+    #[test]
+    fn untraced_planning_keeps_what_the_package_had() {
+        let mut p = package("foo", Some(state("a", "1-1")), None);
+        p.metadata.annotations = Some([(TRACEPARENT_ANNOTATION.to_owned(), REPORT.to_owned())].into());
+        let kept = package_traceparent(Some(&p), &planned(&p, "b"), "p.foo", || None);
+        assert_eq!(kept.as_deref(), Some(REPORT));
+    }
+
+    #[test]
+    fn a_dependency_traces_back_to_the_report_through_what_needs_it() {
+        let wanted: BTreeMap<String, Vec<WantedBy>> = [
+            (
+                "app".to_owned(),
+                vec![WantedBy {
+                    kind: WantedByKind::PackageSet,
+                    name: "shiva".into(),
+                }],
+            ),
+            (
+                "lib".to_owned(),
+                vec![WantedBy {
+                    kind: WantedByKind::Package,
+                    name: package_name("p", "app"),
+                }],
+            ),
+            (
+                "loner".to_owned(),
+                vec![WantedBy {
+                    kind: WantedByKind::Operator,
+                    name: "aur-operator-reporter".into(),
+                }],
+            ),
+        ]
+        .into();
+        let reports = BTreeMap::from([("shiva".to_owned(), REPORT.to_owned())]);
+        assert_eq!(origin("lib", &wanted, "p", &reports), Some(REPORT));
+        assert_eq!(origin("loner", &wanted, "p", &reports), None);
+    }
 
     #[test]
     fn stands_in_for_an_unreadable_srcinfo_from_the_package() {

@@ -12,15 +12,18 @@ alpm = "5.0.2"
 anyhow = "1.0.105"
 async-trait = "0.1.92"
 aur-operator-api = { path = "../api" }
+aur-operator-telemetry = { path = "../telemetry" }
 aur-depends = { version = "5.0.0", default-features = false, features = ["rustls-tls"] }
 axum = "0.8.9"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 flate2 = "1.1.11"
 futures-util = "0.3.34"
+json-subscriber = { version = "0.3.1", features = ["env-filter", "tracing-opentelemetry-0-34"] }
 hex = "0.4.3"
 object = { version = "0.39.1", default-features = false, features = ["elf", "read_core", "std"] }
 k8s-openapi.workspace = true
 kube = { workspace = true, features = ["client", "runtime", "rustls-tls", "ring"] }
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
 pgp = "0.23.1"
 prometheus-client = "0.26"
 rand = "0.10"
@@ -39,6 +42,7 @@ tokio-util = { version = "0.7.20", features = ["io"] }
 tower-http = { version = "0.7.1", features = ["fs", "trace"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
 zstd = "0.14.6"
 tikv-jemallocator = { version = "0.8.0", features = ["background_threads"] }
 

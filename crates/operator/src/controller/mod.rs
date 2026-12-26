@@ -36,8 +36,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use aur_operator_api::crd::{
-    BuildProfile, Host, LastBuild, Package, PackageBuild, PackageSet, PackageSource, Phase, Time, condition,
+    BuildProfile, BuildReason, Host, LastBuild, Package, PackageBuild, PackageSet, PackageSource, Phase, Time,
+    condition,
 };
+use aur_operator_telemetry::TRACEPARENT_ANNOTATION;
 use futures_util::{Stream, StreamExt};
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{ConfigMap, Pod, ServiceAccount};
@@ -48,6 +50,7 @@ use kube::runtime::reflector::{self, Store};
 use kube::runtime::{WatchStreamExt, watcher};
 use kube::{Client, Resource, ResourceExt};
 use tokio::sync::Notify;
+use tracing::Instrument;
 
 use self::job::{JobConfig, build_job, profile_config};
 use self::metrics::Metrics;
@@ -293,11 +296,27 @@ pub async fn run(
     metrics.loops_started();
     let s = stores.clone();
     let planning = tokio::spawn(async move {
+        let mut reports = HashSet::new();
         loop {
             let started = Instant::now();
-            let planned = planner.plan(&s.sets, &s.sources, &s.profiles, &s.packages).await;
+            let span = tracing::info_span!("plan", otel.status_code = tracing::field::Empty);
+            let mut seen = HashSet::new();
+            for set in s.sets.state() {
+                if let Some(t) = crate::telemetry::annotation(set.as_ref()) {
+                    if !reports.contains(t) {
+                        crate::telemetry::link(&span, Some(t));
+                    }
+                    seen.insert(t.to_owned());
+                }
+            }
+            reports = seen;
+            let planned = planner
+                .plan(&s.sets, &s.sources, &s.profiles, &s.packages)
+                .instrument(span.clone())
+                .await;
             if let Err(e) = &planned {
-                tracing::error!("planning: {e:#}");
+                span.record("otel.status_code", "ERROR");
+                span.in_scope(|| tracing::error!("planning: {e:#}"));
             }
             metrics.loop_run("planner", planned.is_ok(), started.elapsed());
             tokio::select! {
@@ -485,7 +504,10 @@ impl Controller {
                     st.message = message;
                     st
                 };
-                let job = match build_job(&build, &profile, &self.settings.job) {
+                let span = tracing::info_span!(parent: None, "build.job", build = build.name_any(), job = job_name);
+                crate::telemetry::set_parent(&span, crate::telemetry::annotation(build.as_ref()));
+                let traceparent = crate::telemetry::traceparent(&span);
+                let job = match build_job(&build, &profile, &self.settings.job, traceparent.as_deref()) {
                     Ok(j) => j,
                     Err(e) => {
                         let st = fail(format!("can't create the Job: {e:#}"));
@@ -493,7 +515,7 @@ impl Controller {
                         continue;
                     }
                 };
-                match jobs_api.create(&PostParams::default(), &job).await {
+                match jobs_api.create(&PostParams::default(), &job).instrument(span).await {
                     Ok(_) => {}
                     Err(kube::Error::Api(e)) if e.code == 409 => match jobs_api.get_opt(&job_name).await {
                         Ok(Some(j)) if owned_by(&j, build.as_ref()) => {}
@@ -690,10 +712,38 @@ impl Controller {
                 _ => continue,
             };
             let n = next_build_number(&package, &builds);
-            let Some(build) = new_build(&package, n, profile, reason, attempt) else {
+            let Some(mut build) = new_build(&package, n, profile, reason, attempt) else {
                 continue;
             };
-            match builds_api.create(&PostParams::default(), &build).await {
+            let span = tracing::info_span!(
+                parent: None,
+                "build.schedule",
+                build = build.name_any(),
+                package = package.name_any(),
+                ?reason,
+                attempt,
+            );
+            let package_trace = crate::telemetry::annotation(&package);
+            // A retry is another try at the same update; a rebuild is its own.
+            match reason {
+                BuildReason::New | BuildReason::Update | BuildReason::Vcs | BuildReason::Retry => {
+                    crate::telemetry::set_parent(&span, package_trace)
+                }
+                BuildReason::Rebuild | BuildReason::Manual => crate::telemetry::link(&span, package_trace),
+            }
+            if let Some(t) = crate::telemetry::traceparent(&span) {
+                build
+                    .metadata
+                    .annotations
+                    .get_or_insert_default()
+                    .insert(TRACEPARENT_ANNOTATION.to_owned(), t);
+            }
+            let created = builds_api
+                .create(&PostParams::default(), &build)
+                .instrument(span.clone())
+                .await;
+            let _entered = span.enter();
+            match created {
                 Ok(_) => {
                     running += 1;
                     tracing::info!(build = build.name_any(), ?reason, attempt, "started a build");

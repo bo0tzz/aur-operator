@@ -49,6 +49,7 @@ spec:
             - name: CONTROLLER_CACHE_CLAIM
               value: aur-operator-cache
             {{- end }}
+            {{- include "aur-operator.telemetryEnv" . | nindent 12 }}
             {{- with .Values.controller.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

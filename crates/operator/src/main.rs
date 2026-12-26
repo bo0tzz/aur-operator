@@ -8,13 +8,13 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use tracing_subscriber::EnvFilter;
 
 mod controller;
 mod intake;
 mod lease;
 mod names;
 mod publisher;
+mod telemetry;
 
 // glibc keeps the memory of the AUR metadata archive after a planning round
 // drops it; jemalloc's background thread gives it back to the system.
@@ -31,6 +31,9 @@ use publisher::{Config, Publisher};
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
+    /// How to write logs.
+    #[arg(long, env = "LOG_FORMAT", value_enum, default_value_t, global = true)]
+    log_format: telemetry::LogFormat,
     #[command(subcommand)]
     command: Command,
 }
@@ -90,14 +93,23 @@ fn parse_secs(s: &str) -> Result<Duration, String> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
-        .init();
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    let service = match cli.command {
+        Command::Publisher(_) => "aur-operator-publisher",
+        Command::Controller(_) => "aur-operator-controller",
+    };
+    let provider = telemetry::init(cli.log_format, service);
+    let result = match cli.command {
         Command::Publisher(args) => run_publisher(args).await,
         Command::Controller(args) => controller::cli::run(*args).await,
+    };
+    if let Some(provider) = provider {
+        let flushed = tokio::task::spawn_blocking(move || provider.shutdown()).await;
+        if let Ok(Err(e)) = flushed {
+            eprintln!("exporting the last spans: {e}");
+        }
     }
+    result
 }
 
 async fn run_publisher(args: PublisherArgs) -> anyhow::Result<()> {

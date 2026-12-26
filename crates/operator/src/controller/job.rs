@@ -40,10 +40,17 @@ pub struct JobConfig {
     pub publisher_url: String,
     /// A ReadWriteMany PVC for the source and ccache caches.
     pub cache_claim: Option<String>,
+    /// The OTLP exporter settings builds export their spans with.
+    pub telemetry_env: Vec<(String, String)>,
 }
 
-/// The Job for a build.
-pub fn build_job(build: &PackageBuild, profile: &BuildProfile, config: &JobConfig) -> anyhow::Result<Job> {
+/// The Job for a build, whose spans go under `traceparent`.
+pub fn build_job(
+    build: &PackageBuild,
+    profile: &BuildProfile,
+    config: &JobConfig,
+    traceparent: Option<&str>,
+) -> anyhow::Result<Job> {
     let name = job_name(&build.name_any());
     let labels: BTreeMap<String, String> = [
         ("app.kubernetes.io/name".to_owned(), "aur-operator-builder".to_owned()),
@@ -80,6 +87,10 @@ pub fn build_job(build: &PackageBuild, profile: &BuildProfile, config: &JobConfi
     if let Some(pkgrel) = &build.spec.pkgrel {
         envs.push(env("BUILD_PKGREL", pkgrel));
     }
+    if let Some(t) = traceparent {
+        envs.push(env("TRACEPARENT", t));
+    }
+    envs.extend(config.telemetry_env.iter().map(|(k, v)| env(k, v)));
 
     let mount = |name: &str, path: &str, sub: Option<String>, read_only: bool| VolumeMount {
         name: name.to_owned(),
@@ -325,6 +336,7 @@ mod tests {
             builder_image: "ghcr.io/bo0tzz/aur-operator-builder:latest".into(),
             publisher_url: "http://aur-operator-publisher:8080/".into(),
             cache_claim: cache.then(|| "aur-operator-cache".into()),
+            telemetry_env: Vec::new(),
         }
     }
 
@@ -336,7 +348,7 @@ mod tests {
         let p = package("paru", Some(state("a", "2.0.4-1")), None);
         let mut b = build(&p, 7, Phase::Pending, 1, None);
         b.metadata.uid = Some("build-uid".into());
-        build_job(&b, profile, &config(cache)).unwrap()
+        build_job(&b, profile, &config(cache), None).unwrap()
     }
 
     #[test]
@@ -382,9 +394,30 @@ mod tests {
         );
         assert_eq!(env["BUILD_UPLOAD_TOKEN_FILE"], "/var/run/secrets/aur-operator/token");
         assert!(!env.contains_key("BUILD_SOURCE_PATH"));
+        assert!(!env.contains_key("TRACEPARENT"));
         assert_eq!(pod["volumes"].as_array().unwrap().len(), 2);
         assert!(pod["tolerations"].is_null());
         assert!(pod["priorityClassName"].is_null());
+    }
+
+    #[test]
+    fn the_build_traces_under_its_traceparent_and_exports_like_the_controller() {
+        let p = package("paru", Some(state("a", "2.0.4-1")), None);
+        let mut b = build(&p, 7, Phase::Pending, 1, None);
+        b.metadata.uid = Some("build-uid".into());
+        let mut c = config(false);
+        c.telemetry_env = vec![("OTEL_EXPORTER_OTLP_ENDPOINT".into(), "http://otel:4318".into())];
+        let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let j = build_job(&b, &profile(), &c, Some(traceparent)).unwrap();
+        let env: BTreeMap<_, _> = j.spec.unwrap().template.spec.unwrap().containers[0]
+            .env
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|e| Some((e.name, e.value?)))
+            .collect();
+        assert_eq!(env["TRACEPARENT"], traceparent);
+        assert_eq!(env["OTEL_EXPORTER_OTLP_ENDPOINT"], "http://otel:4318");
     }
 
     #[test]
@@ -395,7 +428,7 @@ mod tests {
             let package = package("paru", Some(state("a", "2.0.4-1")), None);
             let mut b = new_build(&package, 7, &p, BuildReason::New, 1).unwrap();
             b.metadata.uid = Some("build-uid".into());
-            let j = serde_json::to_value(build_job(&b, &p, &config(false)).unwrap()).unwrap();
+            let j = serde_json::to_value(build_job(&b, &p, &config(false), None).unwrap()).unwrap();
             let env = j["spec"]["template"]["spec"]["containers"][0]["env"].clone();
             env.as_array()
                 .unwrap()
@@ -426,11 +459,11 @@ mod tests {
         let mut b = new_build(&p, 7, &old, BuildReason::New, 1).unwrap();
         b.metadata.uid = Some("build-uid".into());
         let container = |j: Job| serde_json::to_value(j).unwrap()["spec"]["template"]["spec"]["containers"][0].clone();
-        let j = container(build_job(&b, &new, &config(false)).unwrap());
+        let j = container(build_job(&b, &new, &config(false), None).unwrap());
         assert_eq!(j["resources"], resources("4"));
 
         b.spec.resources = None;
-        let j = container(build_job(&b, &new, &config(false)).unwrap());
+        let j = container(build_job(&b, &new, &config(false), None).unwrap());
         assert_eq!(j["resources"], resources("8"));
     }
 

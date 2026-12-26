@@ -16,6 +16,7 @@ pub mod vercmp;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use tracing::Instrument;
 
 use anyhow::Context;
 use aur_operator_api::crd::{
@@ -190,7 +191,14 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
     /// Either way the staged files are dropped.
     pub async fn finish(&self, up: &Uploader, req: FinishRequest) -> Result<Vec<Artifact>, PublishError> {
         let build_failed = matches!(req.result, BuildResult::Failed);
-        let result = self.finish_build(up, req).await;
+        let span = tracing::info_span!(
+            "publish",
+            build = build_name(&up.build),
+            package = up.build.spec.package,
+            result = ?req.result,
+            otel.status_code = tracing::field::Empty,
+        );
+        let result = self.finish_build(up, req).instrument(span.clone()).await;
         let label = match &result {
             Ok(_) if build_failed => "failed",
             Ok(_) => "published",
@@ -198,6 +206,9 @@ impl<C: Cluster, T: RepoTools> Publisher<C, T> {
             Err(PublishError::Forbidden(_) | PublishError::Unavailable(_) | PublishError::LeaseLost(_)) => "retry",
             Err(PublishError::Internal(_)) => "error",
         };
+        if matches!(label, "rejected" | "error") {
+            span.record("otel.status_code", "ERROR");
+        }
         self.metrics.finish(&up.build.spec.profile, label);
         result
     }
