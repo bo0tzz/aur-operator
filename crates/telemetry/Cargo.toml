@@ -1,0 +1,19 @@
+[package]
+name = "aur-operator-telemetry"
+description = "OTLP trace export configured from OTEL_* env vars, and W3C trace context helpers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait = "0.1.92"
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry-http = { version = "0.33", default-features = false }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "trace"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
+ureq = "3.6.0"
+
+[lints]
+workspace = true

@@ -18,6 +18,7 @@ use aur_operator_api::crd::{
 use aur_operator_api::report::Version;
 use aur_operator_api::report::{Report, is_valid_host};
 use aur_operator_api::{Arch, paths};
+use aur_operator_telemetry::TRACEPARENT_ANNOTATION;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -55,6 +56,7 @@ pub trait Backend: Send + Sync + 'static {
 pub fn router<B: Backend>(backend: Arc<B>, metrics: Metrics) -> Router {
     Router::new()
         .route(&format!("{}/{{host}}", paths::REPORTS), put(report::<B>))
+        .route_layer(axum::middleware::from_fn(crate::telemetry::http_server))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .with_state((backend, metrics))
 }
@@ -163,6 +165,9 @@ async fn handle<B: Backend>(
     if !unchanged {
         let mut set = PackageSet::new(host, spec);
         set.metadata.owner_references = host_obj.controller_owner_ref(&()).map(|o| vec![o]);
+        if let Some(t) = crate::telemetry::traceparent(&tracing::Span::current()) {
+            set.metadata.annotations = Some([(TRACEPARENT_ANNOTATION.to_owned(), t)].into());
+        }
         backend.write_package_set(&set).await?;
         tracing::info!(host, packages = report.len(), "stored a report");
     }

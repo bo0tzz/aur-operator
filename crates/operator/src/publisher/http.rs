@@ -28,6 +28,7 @@ pub fn router<C: Cluster, T: RepoTools>(publisher: Arc<Publisher<C, T>>) -> Rout
             publisher.metrics.clone(),
             super::metrics::track,
         ))
+        .route_layer(axum::middleware::from_fn(crate::telemetry::http_server))
         .route(paths::SETUP, get(setup::<C, T>))
         .route("/healthz", get(|| async { "ok" }))
         .nest_service(paths::REPO, repo)

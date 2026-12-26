@@ -52,6 +52,7 @@ spec:
             - name: PUBLISHER_BASE_URL
               value: {{ . | quote }}
             {{- end }}
+            {{- include "aur-operator.telemetryEnv" . | nindent 12 }}
             {{- with .Values.publisher.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

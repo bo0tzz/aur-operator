@@ -60,3 +60,12 @@ affinity:
 {{- printf "https://%s" .Values.route.hostname }}
 {{- end }}
 {{- end }}
+
+{{- define "aur-operator.telemetryEnv" -}}
+- name: LOG_FORMAT
+  value: {{ .Values.telemetry.logFormat | quote }}
+{{- with .Values.telemetry.otlpEndpoint }}
+- name: OTEL_EXPORTER_OTLP_ENDPOINT
+  value: {{ . | quote }}
+{{- end }}
+{{- end }}

@@ -359,6 +359,21 @@ pub fn new_build(
     Some(build)
 }
 
+/// The parent and the link of a new build's trace, from the Package's and
+/// the previous build's `traceparent`. A retry continues the try before it,
+/// so it stays in whichever trace that one was in; a rebuild is its own.
+pub fn trace_origin<'a>(
+    reason: BuildReason,
+    package: Option<&'a str>,
+    previous: Option<&'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    match reason {
+        BuildReason::Retry => (previous.or(package), None),
+        BuildReason::New | BuildReason::Update | BuildReason::Vcs => (package, None),
+        BuildReason::Rebuild | BuildReason::Manual => (None, package),
+    }
+}
+
 /// A label value for a name, which may be longer than a label allows.
 pub fn label_value(name: &str) -> String {
     if name.len() <= 63 {
@@ -1145,5 +1160,15 @@ pub(crate) mod tests {
         let failed2 = c2.iter().find(|c| c.type_ == condition::BUILD_FAILED).unwrap();
         assert_eq!(failed2.last_transition_time, now);
         assert!(!condition_true(&c2, condition::READY));
+    }
+
+    #[test]
+    fn a_retry_stays_in_the_trace_of_the_try_before_it() {
+        let (update, rebuild) = (Some("update"), Some("rebuild"));
+        assert_eq!(trace_origin(BuildReason::Update, update, None), (update, None));
+        assert_eq!(trace_origin(BuildReason::Rebuild, update, None), (None, update));
+        assert_eq!(trace_origin(BuildReason::Manual, update, None), (None, update));
+        assert_eq!(trace_origin(BuildReason::Retry, update, rebuild), (rebuild, None));
+        assert_eq!(trace_origin(BuildReason::Retry, update, None), (update, None));
     }
 }

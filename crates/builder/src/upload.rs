@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use ureq::Agent;
+use ureq::{Agent, RequestBuilder};
 
 const ATTEMPTS: u32 = 5;
 const RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -14,10 +14,11 @@ pub struct Publisher {
     agent: Agent,
     url: String,
     token_file: PathBuf,
+    traceparent: Option<String>,
 }
 
 impl Publisher {
-    pub fn new(url: &str, token_file: PathBuf) -> Self {
+    pub fn new(url: &str, token_file: PathBuf, traceparent: Option<String>) -> Self {
         let agent = Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_send_body(Some(Duration::from_secs(30 * 60)))
@@ -29,6 +30,7 @@ impl Publisher {
             agent,
             url: url.trim_end_matches('/').to_owned(),
             token_file,
+            traceparent,
         }
     }
 
@@ -42,9 +44,7 @@ impl Publisher {
 
     pub fn put_log_text(&self, text: &str) -> Result<()> {
         self.retry("PUT /log", || {
-            self.agent
-                .put(format!("{}/log", self.url))
-                .header("Authorization", self.auth()?)
+            self.authorized(self.agent.put(format!("{}/log", self.url)))?
                 .header("Content-Type", "text/plain; charset=utf-8")
                 .send(text)?;
             Ok(())
@@ -59,9 +59,7 @@ impl Publisher {
         })
         .to_string();
         self.retry("POST /finish", || {
-            self.agent
-                .post(format!("{}/finish", self.url))
-                .header("Authorization", self.auth()?)
+            self.authorized(self.agent.post(format!("{}/finish", self.url)))?
                 .header("Content-Type", "application/json")
                 .send(&body)?;
             Ok(())
@@ -72,9 +70,7 @@ impl Publisher {
         self.retry(&format!("PUT {path}"), || {
             let f = File::open(file).with_context(|| format!("opening {}", file.display()))?;
             let len = f.metadata()?.len();
-            self.agent
-                .put(format!("{}{path}", self.url))
-                .header("Authorization", self.auth()?)
+            self.authorized(self.agent.put(format!("{}{path}", self.url)))?
                 .header("Content-Type", content_type)
                 .header("Content-Length", len.to_string())
                 .send(f)?;
@@ -82,11 +78,15 @@ impl Publisher {
         })
     }
 
-    /// Re-read for every request, since kubelet rotates the token.
-    fn auth(&self) -> Result<String> {
+    /// The token is re-read for every request, since kubelet rotates it.
+    fn authorized<B>(&self, request: RequestBuilder<B>) -> Result<RequestBuilder<B>> {
         let token = std::fs::read_to_string(&self.token_file)
             .with_context(|| format!("reading {}", self.token_file.display()))?;
-        Ok(format!("Bearer {}", token.trim()))
+        let request = request.header("Authorization", format!("Bearer {}", token.trim()));
+        Ok(match &self.traceparent {
+            Some(t) => request.header("traceparent", t),
+            None => request,
+        })
     }
 
     /// Retries transport errors and 5xx/429 answers, not other refusals.

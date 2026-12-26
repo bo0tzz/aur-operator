@@ -160,6 +160,14 @@ pub async fn run(args: ControllerArgs) -> anyhow::Result<()> {
             builder_image: args.builder_image,
             publisher_url: args.publisher_url,
             cache_claim: args.cache_claim,
+            telemetry_env: if aur_operator_telemetry::enabled() {
+                aur_operator_telemetry::EXPORTER_ENV
+                    .iter()
+                    .filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?)))
+                    .collect()
+            } else {
+                Vec::new()
+            },
         },
         retries: Retries {
             max_attempts: args.max_attempts.max(1),

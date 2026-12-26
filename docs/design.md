@@ -818,6 +818,8 @@ podman run --env-file build.env -v ./config:/config:ro ghcr.io/bo0tzz/aur-operat
 | `/cache/srcdest` | no | if mounted, used as `SRCDEST`. The controller mounts only this pkgbase's directory |
 | `/cache/ccache` | no | if mounted, ccache/sccache directory, and `ccache` is enabled in `BUILDENV`. The controller mounts only this pkgbase's and profile's directory |
 | `/out` | no | artifacts are also written here, for local runs |
+| `TRACEPARENT` | no | the W3C trace context the build's spans go under (see [Traces](#traces)) |
+| `OTEL_EXPORTER_OTLP_*` | no | where the spans go; without an endpoint, none are exported |
 
 With `BUILD_JOBS` set, the builder creates a GNU make jobserver with `{N}`
 slots, a fifo at `/build/jobserver`, and passes it to makepkg in its
@@ -906,6 +908,8 @@ POST {BUILD_UPLOAD_URL}/finish             # last call
       "message": "..."}
 Authorization: Bearer {token}
 ```
+
+Each request carries `traceparent` when the build runs under one.
 
 The log is uploaded even when the build fails, and `finish` is sent with
 `"result": "failed"`. If the log upload fails, `finish` says `failed` too, so
@@ -1191,6 +1195,67 @@ They match on the `namespace` label that both operators add.
 | `AurOperatorAurUnreachable` | for an hour, every AUR RPC request in the hour before failed: one to two hours into an outage |
 | `AurOperatorBuildsStuck` | for an hour, builds were queued or pending and no PackageBuild had finished in the 3 hours before |
 
+### Traces
+
+With `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`)
+set, the controller, the publisher and the builds export spans over
+OTLP/HTTP with protobuf. Unset, they export nothing. The other standard
+`OTEL_*` variables apply too: `OTEL_SERVICE_NAME` (default
+`aur-operator-controller`, `aur-operator-publisher` and
+`aur-operator-builder`), `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_TRACES_SAMPLER`
+and the exporter's headers and timeout. `OTEL_SDK_DISABLED=true` or
+`OTEL_TRACES_EXPORTER=none` turns export off. The chart's
+`telemetry.otlpEndpoint` sets the endpoint on both Deployments.
+
+One package update is one trace, or one branch of its report's trace when
+a report brought the package in. The steps hand the trace on as a W3C
+`traceparent`: in HTTP headers, in the annotation
+`aur-operator.bo0tzz.me/traceparent` on the objects, and in the build pod's
+environment.
+
+| Span | Where | Parent | Hands on through |
+|---|---|---|---|
+| `PUT /pacman/reports/{host}` | intake | the report's `traceparent` header, if any | the PackageSet's annotation, when the report changed it |
+| `plan` | planner, one per round | none; links to the reports that changed since the round before | |
+| `package.update` | planner, when a Package is new or its upstream commit or VCS ref changed | for a new Package, the report that wants it (directly or through the Packages that need it); otherwise none. Links to its `plan` | the Package's annotation |
+| `build.schedule` | reconciler, creating a PackageBuild | `package.update` for a `new`, `update` or `vcs` build; for a `rebuild` or `manual` one none, with a link to it; for a `retry`, the try before it | the PackageBuild's annotation |
+| `build.job` | reconciler, creating the Job | `build.schedule` | `TRACEPARENT` in the Job's environment |
+| `build` | builder, the whole run | `TRACEPARENT` | |
+| one span per stage, e.g. `building` | builder | `build` | `traceparent` on the uploads, `finish` and the log |
+| `PUT`/`POST /api/v1/builds/...` | publisher | the request's `traceparent` | |
+| `publish` | publisher, `finish` | the request | |
+| `check`, `sign`, `repo_add` | publisher | `publish` | |
+
+The CRD hop uses parent and child within one update, and links where one
+loop serves many. A planning round or a reconciler pass covers any number of
+updates and runs on a timer, so it can't be the parent of each, and as a
+root it would hold days of unrelated builds in one trace. So the update's
+own span (`package.update`) is the root that the rest hangs from, and it
+links to the round that found it. A report that adds packages starts the
+trace one step earlier, so the trace runs from the report to the publish,
+with one `package.update` branch per package the report brought in.
+The reconciler has no span of its own: it runs every few seconds, and
+`build.schedule` and `build.job` carry what it does to a build. A retry
+stays in the update's trace; a rebuild for a stale library or on request
+starts its own and links to the update.
+
+Spans carry the object names as attributes: `package`, `build`, `job`,
+`reason` and `attempt`, and on `package.update` the upstream `commit` and
+`version`. The controller passes the exporter's endpoint, protocol and
+timeout to build Jobs, but not `OTEL_EXPORTER_OTLP_HEADERS`: those can hold
+credentials, and a build runs untrusted code. A collector that needs
+credentials has to take the builds' spans without them, or drop them. The
+builder doesn't pass `OTEL_*` or `TRACEPARENT` on to makepkg.
+
+### Logs
+
+`LOG_FORMAT=json` (the chart's `telemetry.logFormat`) writes one JSON object
+per line instead of text, with the fields of the event and its span. When
+traces are exported, a line logged inside a span carries its trace and span
+IDs (`openTelemetry.traceId` and `openTelemetry.spanId`), so a log view can
+link to the trace. `RUST_LOG` sets the level, as before; only spans at that
+level or above are exported.
+
 ## Repository layout
 
 ```
@@ -1199,6 +1264,7 @@ crates/
   operator/     the aur-operator binary: intake, controller, publisher
   reporter/     aur-operator-report, the client binary
   builder/      aur-operator-build, the builder image's entrypoint
+  telemetry/    OTLP trace export and W3C trace context, for the operator and the builder
 images/
   builder/      the builder image (Containerfile, tests)
   operator/     the aur-operator image (Arch-based: the controller links libalpm)

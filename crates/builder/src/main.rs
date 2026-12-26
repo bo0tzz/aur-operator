@@ -6,6 +6,7 @@ mod deps;
 mod install;
 mod keys;
 mod log;
+mod trace;
 mod upload;
 mod user;
 
@@ -21,6 +22,7 @@ use anyhow::{Context, Result, bail};
 use duct::cmd;
 
 use log::Log;
+use trace::Trace;
 use upload::Publisher;
 use user::Builder;
 
@@ -82,6 +84,7 @@ fn upload_from_env() -> Result<Option<(String, PathBuf)>> {
 /// One run: where it is, and what it has found so far.
 struct Build {
     log: Log,
+    trace: Trace,
     user: Builder,
     stage: &'static str,
     dir: PathBuf,
@@ -92,6 +95,7 @@ impl Build {
     fn stage(&mut self, stage: &'static str) {
         self.stage = stage;
         self.log.line(stage);
+        self.trace.stage(stage);
     }
 
     fn run(&mut self, inputs: &Inputs, upload: Option<&(String, PathBuf)>) -> Result<()> {
@@ -129,7 +133,7 @@ impl Build {
 
         if let Some((url, token)) = upload {
             self.stage("uploading packages");
-            let publisher = Publisher::new(url, token.clone());
+            let publisher = Publisher::new(url, token.clone(), self.trace.traceparent());
             for f in &self.files {
                 publisher.put_file(f, &Path::new(STATE).join("pkg").join(f))?;
             }
@@ -472,7 +476,17 @@ fn check_filename(name: &str) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let provider = aur_operator_telemetry::init("aur-operator-builder").unwrap_or_else(|e| {
+        eprintln!("==> aur-operator: WARNING: not exporting traces: {e}");
+        None
+    });
+    let result = run();
+    if let Some(provider) = provider
+        && let Err(e) = provider.shutdown()
+    {
+        eprintln!("==> aur-operator: WARNING: exporting traces: {e}");
+    }
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("==> aur-operator: ERROR: {err:#}");
@@ -493,23 +507,29 @@ fn start(log_path: &Path) -> Result<(Log, Builder)> {
 }
 
 fn run() -> Result<()> {
+    let trace = Trace::start(std::env::var("TRACEPARENT").ok().as_deref());
     let upload = upload_from_env();
     let log_path = Path::new(STATE).join("build.log");
     let (log, user) = match (start(&log_path), &upload) {
         (Ok(started), _) => started,
         (Err(err), Ok(Some((url, token)))) => {
             let message = format!("failed while starting: {err:#}");
-            let publisher = Publisher::new(url, token.clone());
+            trace.fail(&message);
+            let publisher = Publisher::new(url, token.clone(), trace.traceparent());
             if let Err(log_err) = publisher.put_log_text(&format!("{message}\n")) {
                 eprintln!("uploading the log: {log_err:#}");
             }
             publisher.finish(false, &[], &message)?;
             bail!("{message}");
         }
-        (Err(err), _) => return Err(err.context("starting")),
+        (Err(err), _) => {
+            trace.fail(&format!("failed while starting: {err:#}"));
+            return Err(err.context("starting"));
+        }
     };
     let mut build = Build {
         log,
+        trace,
         user,
         stage: "checking inputs",
         dir: PathBuf::from(SRC),
@@ -528,6 +548,7 @@ fn run() -> Result<()> {
         Err(err) => {
             let message = format!("failed while {}: {err:#}", build.stage);
             build.log.line(format_args!("ERROR: {message}"));
+            build.trace.fail(&message);
             message
         }
     };
@@ -535,6 +556,7 @@ fn run() -> Result<()> {
         (result, Ok(())) => (result, message),
         (Ok(()), Err(err)) => {
             let message = format!("writing the log failed: {err:#}");
+            build.trace.fail(&message);
             (Err(anyhow::anyhow!("{message}")), message)
         }
         (Err(e), Err(err)) => {
@@ -552,20 +574,26 @@ fn run() -> Result<()> {
 
     // The log and finish go up even when the build failed. Without its log,
     // a build doesn't count as succeeded.
-    let publisher = Publisher::new(&url, token);
+    build.trace.stage("finishing");
+    let publisher = Publisher::new(&url, token, build.trace.traceparent());
     let (succeeded, message) = match (&result, publisher.put_log(&log_path)) {
         (Ok(()), Ok(())) => (true, message),
         (Err(_), Ok(())) => (false, message),
-        (Ok(()), Err(err)) => (false, format!("uploading the log failed: {err:#}")),
+        (Ok(()), Err(err)) => {
+            let message = format!("uploading the log failed: {err:#}");
+            build.trace.fail(&message);
+            (false, message)
+        }
         (Err(_), Err(err)) => {
             eprintln!("==> aur-operator: ERROR: uploading the log failed: {err:#}");
             (false, message)
         }
     };
     let files = if succeeded { build.files.clone() } else { Vec::new() };
-    publisher
-        .finish(succeeded, &files, &message)
-        .context("the finish call failed")?;
+    if let Err(err) = publisher.finish(succeeded, &files, &message) {
+        build.trace.fail(&format!("the finish call failed: {err:#}"));
+        return Err(err.context("the finish call failed"));
+    }
     if !succeeded {
         bail!("{message}");
     }

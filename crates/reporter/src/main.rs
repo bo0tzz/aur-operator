@@ -110,7 +110,11 @@ fn report(config: &Config) -> Result<String> {
         arch: &arch,
         profile: &config.profile,
     };
-    send::send(&target, &report)
+    let traceparent = std::env::var("TRACEPARENT")
+        .ok()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty());
+    send::send(&target, &report, traceparent.as_deref())
 }
 
 #[cfg(test)]

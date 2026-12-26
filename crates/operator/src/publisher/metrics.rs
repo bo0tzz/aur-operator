@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tracing::Instrument;
 
 use axum::extract::{MatchedPath, Request, State};
 use axum::middleware::Next;
@@ -93,7 +94,15 @@ impl PublisherMetrics {
     /// Times `f` as `step`.
     pub async fn timed<T, E>(&self, step: &str, f: impl Future<Output = Result<T, E>>) -> Result<T, E> {
         let started = Instant::now();
-        let r = f.await;
+        let span = tracing::info_span!(
+            "publish step",
+            otel.name = step,
+            otel.status_code = tracing::field::Empty
+        );
+        let r = f.instrument(span.clone()).await;
+        if r.is_err() {
+            span.record("otel.status_code", "ERROR");
+        }
         self.step(step, r.is_ok(), started.elapsed());
         r
     }
