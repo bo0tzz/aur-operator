@@ -82,7 +82,11 @@ spec:
             description: "The host's packages are still built, but nothing has updated its list. Delete its Host if it's gone."
         - alert: AurOperatorPlannerFailing
           expr: |-
-            time() - max(aur_operator_loop_last_success_timestamp_seconds{namespace="{{ $.Release.Namespace }}", loop="planner"}) > 1800
+            time() - (
+              max(aur_operator_loop_last_success_timestamp_seconds{namespace="{{ $.Release.Namespace }}", loop="planner"})
+              or
+              max(aur_operator_loop_started_timestamp_seconds{namespace="{{ $.Release.Namespace }}", loop="planner"})
+            ) > 1800
             or
             (
               sum(increase(aur_operator_loop_runs_total{namespace="{{ $.Release.Namespace }}", loop="planner", result="error"}[1h])) > 0
@@ -104,13 +108,13 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: Every AUR RPC request failed for an hour
+            summary: Every AUR RPC request has failed for over an hour
             description: "aur-operator can't see AUR updates. The controller's logs say why."
         - alert: AurOperatorBuildsStuck
           expr: |-
             sum(aur_operator_builds_queued{namespace="{{ $.Release.Namespace }}"}) + sum(aur_operator_builds{namespace="{{ $.Release.Namespace }}", phase="pending"}) > 0
             and
-            (sum(increase(aur_operator_builds_finished_total{namespace="{{ $.Release.Namespace }}"}[3h])) or vector(0)) == 0
+            time() - (max(aur_operator_last_build_finished_timestamp_seconds{namespace="{{ $.Release.Namespace }}"}) or vector(0)) > 10800
           for: 1h
           labels:
             severity: warning

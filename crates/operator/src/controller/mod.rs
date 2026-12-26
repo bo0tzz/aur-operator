@@ -30,6 +30,7 @@ pub mod sources;
 pub mod stale;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -151,6 +152,8 @@ pub struct Controller {
     metrics: Metrics,
     /// The uids of the finished builds already counted in the metrics; unset before the first pass.
     finished: Mutex<Option<HashSet<String>>>,
+    /// API calls on single objects that failed in this pass; the pass carries on past them.
+    failures: AtomicUsize,
 }
 
 /// Starts the watches, waits for the Lease, then runs both loops. Returns
@@ -284,8 +287,10 @@ pub async fn run(
         settings: settings.clone(),
         metrics: metrics.clone(),
         finished: Mutex::new(None),
+        failures: AtomicUsize::new(0),
     });
 
+    metrics.loops_started();
     let s = stores.clone();
     let planning = tokio::spawn(async move {
         loop {
@@ -338,6 +343,7 @@ impl Controller {
     /// One reconciler pass. Returns when to run again at the latest.
     async fn reconcile(&self, s: &Stores) -> Duration {
         let started = Instant::now();
+        self.failures.store(0, Ordering::Relaxed);
         let mut ok = true;
         let mut next = RESYNC;
         if let Err(e) = self.profile_configs(s).await {
@@ -362,6 +368,7 @@ impl Controller {
             }
         }
         self.observe(s);
+        let ok = ok && self.failures.load(Ordering::Relaxed) == 0;
         self.metrics.loop_run("reconciler", ok, started.elapsed());
         next
     }
@@ -404,6 +411,7 @@ impl Controller {
                 match jobs_api.get_opt(&job_name).await {
                     Ok(j) => fetched = j.filter(|j| owned_by(j, build.as_ref())),
                     Err(e) => {
+                        self.failed();
                         tracing::warn!(build = build.name_any(), "getting Job {job_name}: {e:#}");
                         requeue = Some(requeue.map_or(RETRY, |r: Duration| r.min(RETRY)));
                         continue;
@@ -428,6 +436,7 @@ impl Controller {
                 let current = match packages_api.get_opt(&build.spec.package).await {
                     Ok(p) => p,
                     Err(e) => {
+                        self.failed();
                         tracing::warn!(build = build.name_any(), "reading its Package: {e:#}");
                         continue;
                     }
@@ -444,6 +453,7 @@ impl Controller {
                         Ok(Some(j)) if !owned_by(&j, build.as_ref()) => {}
                         Ok(Some(_)) => continue,
                         Err(e) => {
+                            self.failed();
                             tracing::warn!(build = build.name_any(), "getting Job {job_name}: {e:#}");
                             continue;
                         }
@@ -452,7 +462,10 @@ impl Controller {
                     match builds_api.delete(&build.name_any(), &DeleteParams::default()).await {
                         Ok(_) => {}
                         Err(kube::Error::Api(e)) if e.code == 404 => {}
-                        Err(e) => tracing::warn!(build = build.name_any(), "deleting: {e}"),
+                        Err(e) => {
+                            self.failed();
+                            tracing::warn!(build = build.name_any(), "deleting: {e}");
+                        }
                     }
                     continue;
                 }
@@ -491,6 +504,7 @@ impl Controller {
                         }
                         Ok(None) => continue,
                         Err(e) => {
+                            self.failed();
                             tracing::warn!(build = build.name_any(), "getting Job {job_name}: {e:#}");
                             continue;
                         }
@@ -512,6 +526,7 @@ impl Controller {
                         continue;
                     }
                     Err(e) => {
+                        self.failed();
                         tracing::warn!(build = build.name_any(), "creating the Job: {e}");
                         requeue = Some(requeue.map_or(RETRY, |r: Duration| r.min(RETRY)));
                         continue;
@@ -549,7 +564,10 @@ impl Controller {
             Ok(_) => {}
             // Someone else (the publisher) wrote first; the next pass sees it.
             Err(kube::Error::Api(e)) if e.code == 409 => {}
-            Err(e) => tracing::warn!(build = build.name_any(), "writing status: {e}"),
+            Err(e) => {
+                self.failed();
+                tracing::warn!(build = build.name_any(), "writing status: {e}");
+            }
         }
     }
 
@@ -612,7 +630,10 @@ impl Controller {
                 match packages_api.replace_status(&name, &PostParams::default(), &obj).await {
                     Ok(_) => {}
                     Err(kube::Error::Api(e)) if e.code == 409 => {}
-                    Err(e) => tracing::warn!(package = name, "writing status: {e}"),
+                    Err(e) => {
+                        self.failed();
+                        tracing::warn!(package = name, "writing status: {e}");
+                    }
                 }
             }
 
@@ -624,7 +645,10 @@ impl Controller {
                 match builds_api.delete(&gone, &dp).await {
                     Ok(_) => tracing::info!(build = gone, "deleted an old build"),
                     Err(kube::Error::Api(e)) if e.code == 404 => {}
-                    Err(e) => tracing::warn!(build = gone, "deleting: {e}"),
+                    Err(e) => {
+                        self.failed();
+                        tracing::warn!(build = gone, "deleting: {e}");
+                    }
                 }
             }
         }
@@ -649,6 +673,7 @@ impl Controller {
                 Ok(Some(p)) => p,
                 Ok(None) => continue,
                 Err(e) => {
+                    self.failed();
                     tracing::warn!(package = package.name_any(), "rereading before a build: {e}");
                     continue;
                 }
@@ -673,7 +698,10 @@ impl Controller {
                     running += 1;
                     tracing::info!(build = build.name_any(), ?reason, attempt, "started a build");
                 }
-                Err(e) => tracing::warn!(build = build.name_any(), "creating: {e}"),
+                Err(e) => {
+                    self.failed();
+                    tracing::warn!(build = build.name_any(), "creating: {e}");
+                }
             }
         }
         self.metrics.set_queued(
@@ -681,6 +709,10 @@ impl Controller {
             &queued,
         );
         Ok(next)
+    }
+
+    fn failed(&self) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
     }
 
     fn observe(&self, s: &Stores) {

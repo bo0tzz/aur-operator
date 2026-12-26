@@ -1136,9 +1136,11 @@ Controller:
 | `max_concurrent_builds` | | the limit |
 | `builds_finished_total` | `profile`, `result` | builds that ended: `succeeded` or `failed` |
 | `build_duration_seconds` | `profile`, `result` | histogram, `startedAt` to `finishedAt` |
+| `last_build_finished_timestamp_seconds` | | the newest `finishedAt` of any PackageBuild |
 | `loop_runs_total` | `loop`, `result` | runs of the `planner` and `reconciler`: `ok` or `error` |
 | `loop_duration_seconds` | `loop` | histogram |
 | `loop_last_success_timestamp_seconds` | `loop` | the last run without an error |
+| `loop_started_timestamp_seconds` | `loop` | when this replica took the Lease and started the loops |
 | `aur_rpc_requests_total` | `kind`, `result` | `info` or `search`; `ok`, `rate_limited` or `error` |
 | `aur_rpc_request_duration_seconds` | `kind` | histogram |
 | `aur_archive_fetches_total` | `result` | `downloaded`, `not_modified` or `error` |
@@ -1147,6 +1149,10 @@ Controller:
 | `host_created_timestamp_seconds` | `host` | the Host's creation |
 | `host_last_report_timestamp_seconds` | `host` | the Host's `status.lastReportAt` |
 | `host_packages` | `host` | the Host's `status.packages` |
+
+A planner run is an error when any profile failed to plan. A reconciler run
+is an error when any API call on an object failed, other than the conflicts
+and quota waits it expects.
 
 `reports_total` carries the host only once its token matched, so a client
 can't make up label values. An `unauthorized` report has `host=""`. A build
@@ -1181,9 +1187,9 @@ They match on the `namespace` label that both operators add.
 |---|---|
 | `AurOperatorPackageFailing` | a Package has been failing for an hour. That covers the default retries. |
 | `AurOperatorHostSilent` | a Host hasn't reported for `hostSilentDays` (default 7), counted from its creation if it never has |
-| `AurOperatorPlannerFailing` | every planner run failed for an hour, or none succeeded for 90 minutes |
-| `AurOperatorAurUnreachable` | every AUR RPC request failed for an hour |
-| `AurOperatorBuildsStuck` | for an hour, builds were queued or pending and none had finished in the 3 hours before |
+| `AurOperatorPlannerFailing` | for an hour, every planner run in the hour before failed, or none succeeded (or, before the first, started) in 30 minutes |
+| `AurOperatorAurUnreachable` | for an hour, every AUR RPC request in the hour before failed: one to two hours into an outage |
+| `AurOperatorBuildsStuck` | for an hour, builds were queued or pending and no PackageBuild had finished in the 3 hours before |
 
 ## Repository layout
 

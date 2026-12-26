@@ -25,6 +25,12 @@ pub fn snapshot(
         s.profiles.insert(p.name_any(), ProfileState::default());
     }
     for b in builds {
+        if is_terminal(phase(b))
+            && let Some(at) = b.status.as_ref().and_then(|st| st.finished_at.as_ref())
+        {
+            let at = unix_seconds(at);
+            s.last_build_finished = Some(s.last_build_finished.map_or(at, |l: f64| l.max(at)));
+        }
         let Some(p) = s.profiles.get_mut(&b.spec.profile) else {
             continue;
         };
@@ -221,7 +227,15 @@ mod tests {
             packages: Some(3),
             ..Default::default()
         });
-        let builds = [build("znver4.paru.2", "znver4", Phase::Pending, None)];
+        let builds = [
+            build("znver4.paru.2", "znver4", Phase::Pending, None),
+            build(
+                "znver4.paru.1",
+                "znver4",
+                Phase::Failed,
+                Some(("2027-01-15T07:00:00Z", "2027-01-15T08:00:00Z")),
+            ),
+        ];
 
         let s = snapshot(
             &[profile],
@@ -240,6 +254,7 @@ mod tests {
             ),
             (1, 0, 2, 1, 4096)
         );
+        assert_eq!(s.last_build_finished, Some(1_800_000_000.0));
         assert_eq!(
             s.published_at,
             vec![("znver4.paru".to_owned(), "znver4".to_owned(), 1_800_000_000.0)]

@@ -47,6 +47,8 @@ pub struct Snapshot {
     pub hosts: BTreeMap<String, HostState>,
     /// `(package, profile)` and when it was last published, as Unix seconds.
     pub published_at: Vec<(String, String, f64)>,
+    /// The newest `finishedAt` of any PackageBuild.
+    pub last_build_finished: Option<f64>,
 }
 
 /// Times are Unix seconds.
@@ -77,8 +79,10 @@ pub struct Metrics {
     loop_runs: Family<Labels, Counter>,
     loop_duration: Histograms,
     loop_last_success: Family<Labels, FloatGauge>,
+    loop_started: Family<Labels, FloatGauge>,
     builds_finished: Family<Labels, Counter>,
     build_duration: Histograms,
+    last_build_finished: Family<Labels, FloatGauge>,
     builds: Family<Labels, Gauge>,
     builds_queued: Family<Labels, Gauge>,
     max_concurrent_builds: Gauge,
@@ -105,8 +109,10 @@ impl Default for Metrics {
             loop_runs: Family::default(),
             loop_duration: histograms(loop_buckets),
             loop_last_success: Family::default(),
+            loop_started: Family::default(),
             builds_finished: Family::default(),
             build_duration: histograms(build_buckets),
+            last_build_finished: Family::default(),
             builds: Family::default(),
             builds_queued: Family::default(),
             max_concurrent_builds: Gauge::default(),
@@ -160,6 +166,11 @@ impl Default for Metrics {
             m.loop_last_success.clone(),
         );
         r.register(
+            "loop_started_timestamp_seconds",
+            "When this replica took the Lease and started the loops",
+            m.loop_started.clone(),
+        );
+        r.register(
             "builds_finished",
             "PackageBuilds that finished, by profile and result",
             m.builds_finished.clone(),
@@ -168,6 +179,11 @@ impl Default for Metrics {
             "build_duration_seconds",
             "Time from a PackageBuild's start to its end",
             m.build_duration.clone(),
+        );
+        r.register(
+            "last_build_finished_timestamp_seconds",
+            "When the newest finished PackageBuild finished",
+            m.last_build_finished.clone(),
         );
         r.register(
             "builds",
@@ -254,6 +270,13 @@ impl Metrics {
             .observe(took.as_secs_f64());
     }
 
+    pub fn loops_started(&self) {
+        let now = unix_seconds(SystemTime::now());
+        for name in ["planner", "reconciler"] {
+            self.loop_started.get_or_create(&labels([("loop", name)])).set(now);
+        }
+    }
+
     /// `name` is `planner` or `reconciler`.
     pub fn loop_run(&self, name: &str, ok: bool, took: Duration) {
         let result = if ok { "ok" } else { "error" };
@@ -307,6 +330,10 @@ impl Metrics {
             self.packages.get_or_create(&l).set(p.packages);
             self.published_packages.get_or_create(&l).set(p.published_packages);
             self.published_bytes.get_or_create(&l).set(p.published_bytes);
+        }
+        self.last_build_finished.clear();
+        if let Some(at) = s.last_build_finished {
+            self.last_build_finished.get_or_create(&Vec::new()).set(at);
         }
         self.package_published.clear();
         for (package, profile, at) in &s.published_at {
@@ -388,6 +415,7 @@ mod tests {
     #[test]
     fn exports_loops_and_builds() {
         let m = Metrics::default();
+        m.loops_started();
         m.loop_run("planner", true, Duration::from_secs(3));
         m.loop_run("reconciler", false, Duration::from_secs(1));
         m.build_finished("znver4", "succeeded", Some(Duration::from_secs(400)));
@@ -406,6 +434,7 @@ mod tests {
             assert!(text.contains(line), "{text}");
         }
         assert!(text.contains(r#"aur_operator_loop_last_success_timestamp_seconds{loop="planner"}"#));
+        assert!(text.contains(r#"aur_operator_loop_started_timestamp_seconds{loop="reconciler"}"#));
         assert!(!text.contains(r#"aur_operator_loop_last_success_timestamp_seconds{loop="reconciler"}"#));
     }
 
@@ -442,6 +471,7 @@ mod tests {
             r#"aur_operator_packages_published{profile="znver4"} 4"#,
             r#"aur_operator_published_bytes{profile="znver4"} 1000"#,
             r#"aur_operator_host_packages{host="shiva"} 12"#,
+            "aur_operator_last_build_finished_timestamp_seconds 1800000000.0",
             r#"aur_operator_host_created_timestamp_seconds{host="shiva"} 1700000000.0"#,
             r#"aur_operator_host_last_report_timestamp_seconds{host="shiva"} 1800000000.0"#,
             r#"aur_operator_package_published_timestamp_seconds{package="znver4.paru",profile="znver4"} 1800000000.0"#,
