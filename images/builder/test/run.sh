@@ -221,6 +221,17 @@ grep -q Passed < <(grep -A1 'Verifying source file signatures' "$work/out/signed
 	fail "signed: the log shows no signature check"
 echo "ok"
 
+echo "=== environment: core_perl on PATH, the locales, a machine-id and gcc -m32"
+commit=$(fixture_repo environment)
+start_publisher "$work/environment"
+mkdir -p "$work/out/environment"
+builder \
+	-e BUILD_SOURCE_URL="http://127.0.0.1:$port/git/environment.git" \
+	-e BUILD_SOURCE_COMMIT="$commit" \
+	-v "$work/out/environment:/out" ||
+	fail "environment: the builder failed: $(tail -n 20 "$work/out/environment/build.log")"
+echo "ok"
+
 # aur PKGBASE COMMIT: build PKGBASE from the AUR at COMMIT, with no upload.
 aur() {
 	local name=$1 commit=$2 url=https://aur.archlinux.org/$1.git out=$work/out/$1

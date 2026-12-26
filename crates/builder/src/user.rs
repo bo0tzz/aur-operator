@@ -58,6 +58,14 @@ impl Builder {
             })
     }
 
+    /// makepkg in a login shell, as devtools runs it, so /etc/profile.d puts
+    /// the installed dependencies' tools (core_perl, a JDK, CUDA) on PATH.
+    pub fn makepkg(&self, args: &[&str]) -> Expression {
+        let mut argv = vec!["--login", "-c", "exec makepkg \"$@\"", "makepkg"];
+        argv.extend_from_slice(args);
+        self.cmd("bash", argv)
+    }
+
     pub fn chown(&self, path: impl AsRef<Path>) -> io::Result<()> {
         std::os::unix::fs::chown(path, Some(self.uid.as_raw()), Some(self.gid.as_raw()))
     }

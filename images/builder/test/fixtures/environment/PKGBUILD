@@ -1,0 +1,21 @@
+# Test package for the builder image: the environment devtools gives a build.
+# Sourced for --printsrcinfo too, so this checks that step's PATH.
+command -v podchecker >/dev/null || exit 1
+pkgname=aur-operator-environment
+pkgver=1.0
+pkgrel=1
+arch=(x86_64)
+license=(MIT)
+
+build() {
+	command -v podchecker
+	locale -a | grep -qx en_US.utf8
+	LANG=de_DE.UTF-8 locale -k LC_NUMERIC | grep -qx 'decimal_point=","'
+	[[ -s /etc/machine-id ]]
+	echo 'int main(void) { return 0; }' | gcc -m32 -x c -o m32 -
+	./m32
+}
+
+package() {
+	:
+}
