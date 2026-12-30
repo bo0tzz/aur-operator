@@ -1,5 +1,5 @@
 # Build context: the repository root.
-FROM docker.io/archlinux/archlinux:multilib-devel@sha256:e72aee2bfe7e5749dd1469ef0931c481c80a72e9a202f42bead6a90c7ffe645d AS base
+FROM docker.io/archlinux/archlinux:multilib-devel@sha256:9c17a041f4cb4fdfa20aa8ed0939cc579a7ddb5787bca718ee518a9a9e17a40e AS base
 
 FROM base AS build
 RUN pacman -Syu --noconfirm --needed rustup
